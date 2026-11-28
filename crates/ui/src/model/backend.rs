@@ -1621,23 +1621,17 @@ async fn flush(
             history(client, key, events).await;
         }
     }
-    // Every key's queries run at the same time. A key leaves the set once
-    // its copies are sent.
-    let keys: Vec<String> = pending.dependents_of.iter().cloned().collect();
-    let found = futures::future::join_all(keys.iter().map(|k| dependents(client, k))).await;
-    let mut failed = None;
-    for (key, found) in keys.into_iter().zip(found) {
-        match found {
-            Ok(issues) => {
-                if !issues.is_empty() {
-                    send(events, Event::Dependents(issues));
-                }
-                pending.dependents_of.remove(&key);
-            }
-            Err(e) => failed = Some(e),
+    // One query covers every key, so a burst of fifty touched issues costs
+    // what one does (LLM-648). The set clears only once the copies are sent.
+    if !pending.dependents_of.is_empty() {
+        let keys: Vec<String> = pending.dependents_of.iter().cloned().collect();
+        let issues = dependents(client, keys).await?;
+        if !issues.is_empty() {
+            send(events, Event::Dependents(issues));
         }
+        pending.dependents_of.clear();
     }
-    failed.map_or(Ok(()), Err)
+    Ok(())
 }
 
 /// The keys of the live sub-issues of `parent`. An unknown key has none.
@@ -1654,30 +1648,20 @@ async fn children(client: &Client, parent: &str) -> Result<Vec<String>, String> 
     }
 }
 
-/// Fresh copies of the tasks that wait for `key`, and of the closed tasks
-/// that `key` waits for through closed tasks. A change to `key` can move
-/// the depth of the first and the `has_open_dependents` of the second
-/// (LLM-214). An unknown key has none. The two queries run at the same
-/// time.
-async fn dependents(client: &Client, key: &str) -> Result<Vec<Issue>, String> {
-    let down = IssueQuery {
-        depends_on: Some(key.to_string()),
+/// Fresh copies of the tasks that wait for any of `keys`, and of the closed
+/// tasks that any of them waits for through closed tasks. A change to a key
+/// can move the depth of the first and the `has_open_dependents` of the
+/// second (LLM-214). Unknown keys have none.
+async fn dependents(client: &Client, keys: Vec<String>) -> Result<Vec<Issue>, String> {
+    let query = IssueQuery {
+        dependents_of: keys,
         ..Default::default()
     };
-    let up = IssueQuery {
-        closed_blockers_of: Some(key.to_string()),
-        ..Default::default()
-    };
-    let (down, up) = tokio::join!(client.query_all(&down), client.query_all(&up));
-    let mut issues = Vec::new();
-    for found in [down, up] {
-        match found {
-            Ok(found) => issues.extend(found),
-            Err(e) if fatal(&e) => return Err(lost(e)),
-            Err(_) => {}
-        }
+    match client.query_all(&query).await {
+        Ok(issues) => Ok(issues),
+        Err(e) if fatal(&e) => Err(lost(e)),
+        Err(_) => Ok(Vec::new()),
     }
-    Ok(issues)
 }
 
 /// Sends the open issues first, so the list shows before the closed and
