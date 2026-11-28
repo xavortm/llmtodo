@@ -1523,6 +1523,50 @@ fn backend_reads_and_saves_a_document_on_its_version() {
     assert!(stale);
 }
 
+/// LLM-651: a new document reads the documents list again, not the whole
+/// catalog.
+#[test]
+fn a_document_event_reads_only_the_documents() {
+    use llmtodo_client::types::CreateDocument;
+
+    let live = Live::new();
+    let owner = live.client(None);
+    let create = |title: &str| {
+        let doc = serde_json::from_value::<CreateDocument>(
+            json!({"project": "app", "title": title, "body": "Text.\n"}),
+        )
+        .unwrap();
+        live.rt.block_on(owner.create_document(&doc)).unwrap();
+    };
+    live.rt
+        .block_on(
+            owner.create_project(
+                &serde_json::from_value(json!({"name": "App", "slug": "app", "teams": ["LLM"]}))
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+    create("Notes");
+    let (_backend, mut events) = live.backend();
+    live.wait(&mut events, "a snapshot", |e| match e {
+        Event::Snapshot(_) => Some(()),
+        _ => None,
+    });
+    let before = live.counts();
+
+    create("Plan");
+    let catalog = live.wait(&mut events, "the new documents", |e| match e {
+        Event::Catalog(data) if data.documents.len() == 2 => Some(data.clone()),
+        _ => None,
+    });
+    // The rest of the catalog comes from the last read.
+    assert!(catalog.projects.iter().any(|p| p.slug == "app"));
+    assert!(!catalog.teams.is_empty());
+    let after = live.counts();
+    assert_eq!(after.catalog, before.catalog, "no whole catalog read");
+    assert_eq!(after.documents, before.documents + 1);
+}
+
 /// LLM-99: closing a blocker changes the depth of every task behind it, and
 /// those tasks get no activity event of their own.
 #[test]
