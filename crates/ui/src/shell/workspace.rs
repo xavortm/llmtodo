@@ -691,8 +691,10 @@ impl Workspace {
                 let open = task.read(cx).detail().map(|d| d.issue);
                 if open != this.history_for {
                     this.history_for = open;
-                    if open.is_none() {
-                        // A task opened again asks again.
+                    if open != this.history_asked {
+                        // An answer for the task asked last is dropped now
+                        // that another one shows, so coming back to that
+                        // task asks again. So does a task opened again.
                         this.history_asked = None;
                     }
                     this.request(backend::Request::Open { id: open });
