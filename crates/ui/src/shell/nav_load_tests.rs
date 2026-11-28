@@ -189,3 +189,73 @@ fn a_click_after_a_step_loads_at_once(cx: &mut TestAppContext) {
     assert_eq!(fetched, ["LLM-105"]);
     assert_eq!(history, ["LLM-105"]);
 }
+
+/// The views and documents asked for: a saved view by name, a document by ID.
+fn scope_asks(requests: &mut UnboundedReceiver<Request>) -> Vec<String> {
+    let mut asked = Vec::new();
+    while let Ok(r) = requests.try_recv() {
+        match r {
+            Request::ViewIssues { name } => asked.push(format!("view {name}")),
+            Request::Document { id } => asked.push(format!("doc {id}")),
+            _ => {}
+        }
+    }
+    asked
+}
+
+/// LLM-644: holding j in the sidebar passes saved views and documents
+/// without asking the server for each. The scope it rests on asks once.
+#[gpui_kit::test]
+fn holding_j_in_the_sidebar_asks_only_for_where_it_stops(cx: &mut TestAppContext) {
+    let repeat = std::time::Duration::from_millis(40);
+    let (handle, view, mut requests) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| this.run_command("sidebar", window, cx))
+    })
+    .unwrap();
+    press(handle, &["h"], cx);
+    settle(cx);
+    scope_asks(&mut requests);
+
+    let mut scopes = Vec::new();
+    let mut on_the_way = Vec::new();
+    for ix in 0..30 {
+        press(handle, &["j"], cx);
+        scopes.push(cx.read(|cx| view.read(cx).scope(cx)));
+        let asked = scope_asks(&mut requests);
+        if ix > 0 {
+            on_the_way.extend(asked);
+        }
+        cx.executor().advance_clock(repeat);
+        cx.run_until_parked();
+    }
+    on_the_way.extend(scope_asks(&mut requests));
+    let passed_views = scopes
+        .iter()
+        .filter(|s| matches!(s, crate::model::scope::Scope::View(_)))
+        .count();
+    assert!(passed_views > 0, "the walk passes a saved view: {scopes:?}");
+    assert!(on_the_way.is_empty(), "{on_the_way:?}");
+
+    // Step back onto a saved view and rest there: it asks once.
+    let is_view = |cx: &mut TestAppContext| {
+        matches!(
+            cx.read(|cx| view.read(cx).scope(cx)),
+            crate::model::scope::Scope::View(_)
+        )
+    };
+    for _ in 0..scopes.len() {
+        if is_view(cx) {
+            break;
+        }
+        press(handle, &["k"], cx);
+        cx.executor().advance_clock(repeat);
+        cx.run_until_parked();
+    }
+    let crate::model::scope::Scope::View(name) = cx.read(|cx| view.read(cx).scope(cx)) else {
+        panic!("rests on a saved view");
+    };
+    scope_asks(&mut requests);
+    settle(cx);
+    assert_eq!(scope_asks(&mut requests), [format!("view {name}")]);
+}

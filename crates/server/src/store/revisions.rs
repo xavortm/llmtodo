@@ -149,6 +149,17 @@ pub async fn revisions(
     bodies: bool,
 ) -> ApiResult<Vec<Revision>> {
     let actors = actors::all(conn).await?;
+    revisions_with(conn, entity_type, entity_id, bodies, &actors).await
+}
+
+/// [`revisions`] with the actors already loaded.
+pub async fn revisions_with(
+    conn: &mut Conn,
+    entity_type: &str,
+    entity_id: &str,
+    bodies: bool,
+    actors: &std::collections::HashMap<String, llmtodo_api_types::Actor>,
+) -> ApiResult<Vec<Revision>> {
     let mut texts = if bodies {
         rebuild(stored_rows(conn, entity_type, entity_id).await?)?
     } else {

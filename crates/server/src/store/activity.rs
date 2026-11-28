@@ -25,9 +25,15 @@ const SELECT: &str = "SELECT a.seq, a.entity_type, a.entity_id, i.key AS issue_k
 
 async fn build(conn: &mut Conn, rows: Vec<Row>) -> ApiResult<Vec<ActivityEvent>> {
     let actors = actors::all(conn).await?;
+    Ok(build_with(rows, &actors))
+}
+
+fn build_with(
+    rows: Vec<Row>,
+    actors: &std::collections::HashMap<String, llmtodo_api_types::Actor>,
+) -> Vec<ActivityEvent> {
     let parse = |s: Option<String>| s.and_then(|s| serde_json::from_str(&s).ok());
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|r| ActivityEvent {
             seq: r.seq,
             entity_type: EntityType::parse(&r.entity_type),
@@ -40,7 +46,7 @@ async fn build(conn: &mut Conn, rows: Vec<Row>) -> ApiResult<Vec<ActivityEvent>>
             session_id: r.session_id,
             created_at: parse_ts(&r.created_at),
         })
-        .collect())
+        .collect()
 }
 
 pub async fn by_seqs(pool: &Pool, seqs: &[i64]) -> ApiResult<Vec<ActivityEvent>> {
@@ -82,12 +88,22 @@ pub async fn after(
 }
 
 pub async fn for_issue(conn: &mut Conn, issue_id: &str) -> ApiResult<Vec<ActivityEvent>> {
+    let actors = actors::all(conn).await?;
+    for_issue_with(conn, issue_id, &actors).await
+}
+
+/// [`for_issue`] with the actors already loaded.
+pub async fn for_issue_with(
+    conn: &mut Conn,
+    issue_id: &str,
+    actors: &std::collections::HashMap<String, llmtodo_api_types::Actor>,
+) -> ApiResult<Vec<ActivityEvent>> {
     let rows =
         backend::query_as::<Row>(crate::sql!("{SELECT} WHERE a.issue_id = ? ORDER BY a.seq"))
             .bind(issue_id)
             .fetch_all(&mut *conn)
             .await?;
-    build(conn, rows).await
+    Ok(build_with(rows, actors))
 }
 
 pub async fn for_entity(conn: &mut Conn, entity_id: &str) -> ApiResult<Vec<ActivityEvent>> {
