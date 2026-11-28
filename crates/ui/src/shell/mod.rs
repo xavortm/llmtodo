@@ -32,6 +32,8 @@ mod cache_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]
+mod nav_load_tests;
+#[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
 mod redraw_tests;
