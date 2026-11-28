@@ -125,7 +125,27 @@ impl Live {
             read_only,
             cache: false,
             slow_flush,
+            slow_fetch: Duration::ZERO,
         })
+    }
+
+    /// A backend whose `Fetch` requests each wait `slow_fetch` after their
+    /// read, before they send.
+    fn backend_with_slow_fetch(&self, slow_fetch: Duration) -> (Backend, UnboundedReceiver<Event>) {
+        Backend::start(Target {
+            data_dir: self.dir.path().to_path_buf(),
+            spawn: None,
+            read_only: false,
+            cache: false,
+            slow_flush: Duration::ZERO,
+            slow_fetch,
+        })
+    }
+
+    /// The details, git runs and history reads the backend made on this
+    /// server so far.
+    fn counts(&self) -> crate::model::backend::counts::Counts {
+        crate::model::backend::counts::get(&self.server.as_ref().unwrap().url())
     }
 
     /// The next event that `pick` accepts. Other events are skipped.
@@ -252,7 +272,7 @@ fn issue_event(event: &Event) -> Option<llmtodo_client::types::Issue> {
 /// Every fresh issue copy an event carries. Snapshots do not count.
 fn issues_in(event: &Event) -> Vec<llmtodo_client::types::Issue> {
     match event {
-        Event::Issue(issue) => vec![(**issue).clone()],
+        Event::Issue(issue) | Event::WriteRow(issue) => vec![(**issue).clone()],
         Event::Issues(issues) => issues.clone(),
         Event::IssueDetail(parts) => vec![parts.issue.clone()],
         _ => Vec::new(),
@@ -2336,6 +2356,7 @@ fn a_full_load_is_cached_and_the_next_start_sends_it_first() {
         read_only: false,
         cache: true,
         slow_flush: Duration::ZERO,
+        slow_fetch: Duration::ZERO,
     };
     let path = crate::model::cache::path(live.dir.path());
     {
@@ -2367,4 +2388,211 @@ fn a_full_load_is_cached_and_the_next_start_sends_it_first() {
     live.wait(&mut events, "the live snapshot", |e| {
         matches!(e, Event::Snapshot(_)).then_some(())
     });
+}
+
+/// The status name of LLM-1 in an event that carries a fresh copy of it.
+fn llm_1_status(event: &Event) -> Option<String> {
+    issues_in(event)
+        .into_iter()
+        .find(|i| i.key.to_string() == "LLM-1")
+        .map(|i| i.status.name)
+}
+
+/// Every event that comes within `quiet` of the one before it.
+fn drain(live: &Live, events: &mut UnboundedReceiver<Event>, quiet: Duration) -> Vec<Event> {
+    live.rt.block_on(async {
+        let mut out = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout(quiet, events.next()).await {
+            out.push(event);
+        }
+        out
+    })
+}
+
+/// LLM-649: a slow fetch runs on its own task, so the owner's write
+/// reaches the server at once. The fetch read before the write, so its
+/// copy is older than the write's answer and never overwrites it.
+#[test]
+fn a_write_does_not_wait_behind_a_slow_fetch() {
+    let live = Live::new();
+    let (backend, mut events) = live.backend_with_slow_fetch(Duration::from_secs(1));
+    let id = live.wait(&mut events, "snapshot", |e| match e {
+        Event::Snapshot(s) => Some(s.raw.issues[0].id),
+        _ => None,
+    });
+    backend.request(Request::Open { id: Some(id) });
+    backend.fetch("LLM-1");
+    // The fetch has read LLM-1 and now waits before it sends.
+    std::thread::sleep(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let status = UpdateIssue {
+        status: Some("In Progress".into()),
+        ..Default::default()
+    };
+    backend.write("LLM-1", Write::Update(Box::new(status)), WriteKind::Status);
+    let mut seen = Vec::new();
+    live.wait(&mut events, "the write", |e| {
+        if let Some(status) = llm_1_status(e) {
+            seen.push(status);
+        }
+        matches!(e, Event::WriteDone { .. }).then_some(())
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the write waited {:?}",
+        started.elapsed()
+    );
+    // The fetch reads again after the write and sends the new status. No
+    // copy of the old status follows the write's answer.
+    seen.extend(
+        drain(&live, &mut events, Duration::from_secs(3))
+            .iter()
+            .filter_map(llm_1_status),
+    );
+    // The write's answer, then the fetch's second read.
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|s| s == "In Progress"), "{seen:?}");
+}
+
+/// LLM-649: reloads that queue up make one snapshot, and a fetch for a key
+/// already on its way is not sent again.
+#[test]
+fn queued_reloads_merge_and_a_repeated_fetch_goes_once() {
+    let live = Live::new();
+    let (backend, mut events) = live.backend_with_slow_fetch(Duration::from_millis(500));
+    live.wait(&mut events, "snapshot", |e| {
+        matches!(e, Event::SnapshotRest(_)).then_some(())
+    });
+    let before = live.counts();
+    for _ in 0..3 {
+        backend.reload();
+        backend.fetch("LLM-1");
+    }
+    let got = drain(&live, &mut events, Duration::from_secs(2));
+    let snapshots = got
+        .iter()
+        .filter(|e| matches!(e, Event::Snapshot(_)))
+        .count();
+    let details = got
+        .iter()
+        .filter(|e| matches!(e, Event::IssueDetail(_)))
+        .count();
+    assert_eq!(snapshots, 1);
+    assert_eq!(details, 1);
+    assert_eq!(live.counts().detail - before.detail, 1);
+}
+
+/// LLM-650: one owner write on the open task costs its answer's detail and
+/// one git run. The write's own live events read the history, but no
+/// detail and no git run more.
+#[test]
+fn one_owner_write_on_the_open_task_loads_its_detail_once() {
+    let live = Live::new();
+    let (backend, mut events) = live.backend();
+    let id = live.wait(&mut events, "snapshot", |e| match e {
+        Event::Snapshot(s) => Some(s.raw.issues[0].id),
+        _ => None,
+    });
+    backend.request(Request::Open { id: Some(id) });
+    drain(&live, &mut events, Duration::from_millis(300));
+    let before = live.counts();
+    let status = UpdateIssue {
+        status: Some("In Progress".into()),
+        ..Default::default()
+    };
+    backend.write("LLM-1", Write::Update(Box::new(status)), WriteKind::Status);
+    live.wait(&mut events, "the history after the write", |e| {
+        matches!(e, Event::History { .. }).then_some(())
+    });
+    drain(&live, &mut events, Duration::from_millis(500));
+    let after = live.counts();
+    assert_eq!(after.detail - before.detail, 0, "{before:?} {after:?}");
+    assert_eq!(after.git - before.git, 1, "{before:?} {after:?}");
+    assert_eq!(after.history - before.history, 1, "{before:?} {after:?}");
+}
+
+/// LLM-650: a Release answers with a row, which keeps the detail the app
+/// holds. Neither the answer nor its echo fetches the detail again.
+#[test]
+fn a_release_on_the_open_task_fetches_no_detail() {
+    let live = Live::new();
+    let agent = live.client(Some("agent-650"));
+    let (backend, mut events) = live.backend();
+    let id = live.wait(&mut events, "snapshot", |e| match e {
+        Event::Snapshot(s) => Some(s.raw.issues[0].id),
+        _ => None,
+    });
+    backend.request(Request::Open { id: Some(id) });
+    live.rt
+        .block_on(agent.claim("LLM-1", &ClaimRequest::default()))
+        .unwrap();
+    live.wait(&mut events, "the claim's history", |e| {
+        matches!(e, Event::History { .. }).then_some(())
+    });
+    drain(&live, &mut events, Duration::from_millis(300));
+    let before = live.counts();
+    backend.write("LLM-1", Write::Release, WriteKind::Release);
+    let row = live.wait(&mut events, "the release's row", |e| match e {
+        Event::WriteRow(issue) => Some(issue.clone()),
+        Event::IssueDetail(_) => panic!("a detail for a release"),
+        _ => None,
+    });
+    assert!(row.claim.is_none());
+    let got = drain(&live, &mut events, Duration::from_millis(500));
+    assert!(!got.iter().any(|e| matches!(e, Event::IssueDetail(_))));
+    let after = live.counts();
+    assert_eq!(after.detail - before.detail, 0, "{before:?} {after:?}");
+    assert_eq!(after.git - before.git, 0, "{before:?} {after:?}");
+    assert!(after.history - before.history <= 1, "{before:?} {after:?}");
+}
+
+/// LLM-650: while an agent writes to the open task in a stream, its detail
+/// refreshes at most once per gap, and the last write still arrives.
+#[test]
+fn an_agent_stream_on_the_open_task_refreshes_it_once_per_gap() {
+    let live = Live::new();
+    let agent = live.client(Some("agent-650b"));
+    let (backend, mut events) = live.backend();
+    let id = live.wait(&mut events, "snapshot", |e| match e {
+        Event::Snapshot(s) => Some(s.raw.issues[0].id),
+        _ => None,
+    });
+    backend.request(Request::Open { id: Some(id) });
+    drain(&live, &mut events, Duration::from_millis(300));
+    let before = live.counts();
+    let writes = 60;
+    let writer = live.rt.spawn(async move {
+        for n in 0..writes {
+            let rename = UpdateIssue {
+                title: Some(format!("Title {n}")),
+                ..Default::default()
+            };
+            agent.update_issue("LLM-1", &rename).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let started = std::time::Instant::now();
+    let mut details = Vec::new();
+    let last = format!("Title {}", writes - 1);
+    live.wait(&mut events, "the last title", |e| match e {
+        Event::IssueDetail(parts) => {
+            details.push(started.elapsed());
+            (parts.issue.title == last).then_some(())
+        }
+        _ => None,
+    });
+    live.rt.block_on(writer).unwrap();
+    drain(&live, &mut events, Duration::from_millis(300));
+    let stream = started.elapsed();
+    for pair in details.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(gap >= Duration::from_millis(900), "{details:?}");
+    }
+    // About 3 s of writes, one refresh per second at most, and one after.
+    assert!(details.len() <= 6, "{details:?} over {stream:?}");
+    let after = live.counts();
+    let fetched = (after.detail - before.detail) as usize;
+    assert_eq!(fetched, details.len(), "{before:?} {after:?}");
+    assert_eq!((after.git - before.git) as usize, details.len());
+    assert_eq!((after.history - before.history) as usize, details.len());
 }

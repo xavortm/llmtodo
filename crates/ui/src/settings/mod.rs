@@ -358,6 +358,9 @@ pub struct SettingsStore {
     seen: Option<SystemTime>,
     /// False until the first `check_file`.
     checked: bool,
+    /// LLM-652: edits not written yet. A held stepper changes the file at
+    /// key-repeat rate, so its edits wait here until `flush`.
+    draft: Option<toml_edit::DocumentMut>,
 }
 
 impl SettingsStore {
@@ -369,6 +372,7 @@ impl SettingsStore {
             problem: None,
             seen: None,
             checked: false,
+            draft: None,
         }
     }
 
@@ -395,6 +399,7 @@ impl SettingsStore {
             problem: None,
             seen: None,
             checked: false,
+            draft: None,
         }
     }
 
@@ -429,7 +434,11 @@ impl SettingsStore {
 
     /// `None` without a file, `Err` for a file that does not parse.
     fn read_preferences(&self) -> Option<Result<Preferences, ParseError>> {
-        match self.config.as_ref()?.read() {
+        let config = self.config.as_ref()?;
+        if let Some(doc) = &self.draft {
+            return Some(config::from_doc::<AppFile>(doc).map(|f| f.app));
+        }
+        match config.read() {
             ConfigRead::Missing => None,
             ConfigRead::Parsed(doc) => Some(config::from_doc::<AppFile>(&doc).map(|f| f.app)),
             ConfigRead::Invalid(err) => Some(Err(err)),
@@ -472,30 +481,90 @@ impl SettingsStore {
             write_json(path, &state)?;
         }
         let changed = Preferences::of(new).changed_since(&Preferences::of(old));
+        if self.config.is_none() || changed.is_empty() || self.problem.is_some() {
+            // A held stepper's edits still go out with this save.
+            return self.flush();
+        }
+        let result = self.edit_config(
+            |doc| {
+                let app = config::table_mut(doc, APP_TABLE);
+                for (key, value) in changed {
+                    config::set_value(app, &key, value);
+                }
+            },
+            true,
+        );
+        self.note_write(result).map(|_| ())
+    }
+
+    /// LLM-652: writes the edits that wait in memory, if any.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        if self.draft.is_none() {
+            return Ok(());
+        }
+        let result = self.write_draft();
+        self.note_write(result).map(|_| ())
+    }
+
+    /// Whether edits wait in memory, for tests.
+    #[cfg(test)]
+    pub fn has_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// Lets `edit` change the document. `now` writes the file at once;
+    /// otherwise the edit waits in memory for `flush`. A waiting edit
+    /// makes every later edit wait on top of it, so none is lost.
+    fn edit_config(
+        &mut self,
+        edit: impl FnOnce(&mut toml_edit::DocumentMut),
+        now: bool,
+    ) -> Result<(), WriteError> {
         let Some(config) = &self.config else {
             return Ok(());
         };
-        if changed.is_empty() || self.problem.is_some() {
+        if now && self.draft.is_none() {
+            config.update(edit)?;
+            self.seen = config.modified();
             return Ok(());
         }
-        let result = config.update(|doc| {
-            let app = config::table_mut(doc, APP_TABLE);
-            for (key, value) in changed {
-                config::set_value(app, &key, value);
-            }
-        });
+        let mut doc = match self.draft.take() {
+            Some(doc) => doc,
+            None => match config.read() {
+                ConfigRead::Missing => toml_edit::DocumentMut::new(),
+                ConfigRead::Parsed(doc) => doc,
+                ConfigRead::Invalid(err) => return Err(WriteError::Invalid(err)),
+            },
+        };
+        edit(&mut doc);
+        self.draft = Some(doc);
+        if now {
+            self.write_draft()?;
+        }
+        Ok(())
+    }
+
+    fn write_draft(&mut self) -> Result<(), WriteError> {
+        let (Some(config), Some(doc)) = (&self.config, self.draft.take()) else {
+            return Ok(());
+        };
+        config.update(|file| *file = doc)?;
+        self.seen = config.modified();
+        Ok(())
+    }
+
+    /// Notes why a write failed. `Ok(false)` when it wrote nothing for a
+    /// reason the settings view shows.
+    fn note_write(&mut self, result: Result<(), WriteError>) -> std::io::Result<bool> {
         match result {
-            Ok(()) => {
-                self.seen = config.modified();
-                Ok(())
-            }
+            Ok(()) => Ok(true),
             Err(WriteError::Invalid(err)) => {
                 self.problem = Some(ConfigProblem::Invalid(err));
-                Ok(())
+                Ok(false)
             }
             Err(err) if err.is_read_only() => {
                 self.problem = Some(ConfigProblem::ReadOnly);
-                Ok(())
+                Ok(false)
             }
             Err(WriteError::Io(err)) => Err(err),
         }
@@ -521,83 +590,37 @@ impl SettingsStore {
         slot: &str,
         changes: Vec<(String, Option<BackgroundValue>)>,
     ) -> std::io::Result<Option<crate::shell::backdrop::BackgroundsConfig>> {
-        let Some(config) = &self.config else {
-            return Ok(None);
-        };
-        if self.problem.is_some() {
+        self.change_background(slot, changes, true)
+    }
+
+    /// LLM-652: as `set_background_keys`, but the file waits for `flush`.
+    /// A held stepper changes the background at key-repeat rate; it shows
+    /// at once and the file is written once it rests.
+    pub fn set_background_keys_soon(
+        &mut self,
+        slot: &str,
+        changes: Vec<(String, Option<BackgroundValue>)>,
+    ) -> std::io::Result<Option<crate::shell::backdrop::BackgroundsConfig>> {
+        self.change_background(slot, changes, false)
+    }
+
+    fn change_background(
+        &mut self,
+        slot: &str,
+        changes: Vec<(String, Option<BackgroundValue>)>,
+        now: bool,
+    ) -> std::io::Result<Option<crate::shell::backdrop::BackgroundsConfig>> {
+        if self.config.is_none() || self.problem.is_some() {
             return Ok(None);
         }
-        let result = config.update(|doc| {
-            let app = config::table_mut(doc, APP_TABLE);
-            if !app.get("background").is_some_and(toml_edit::Item::is_table) {
-                let mut table = toml_edit::Table::new();
-                // `[app.background.window]` needs no `[app.background]`.
-                table.set_implicit(true);
-                app["background"] = toml_edit::Item::Table(table);
-            }
-            let background = app["background"].as_table_mut().expect("a table");
-            for (key, value) in changes {
-                let key = key.as_str();
-                match value {
-                    None => {
-                        if let Some(t) = background.get_mut(slot).and_then(|t| t.as_table_mut()) {
-                            t.remove(key);
-                        }
-                    }
-                    Some(value) => {
-                        if !background.get(slot).is_some_and(toml_edit::Item::is_table) {
-                            background[slot] = toml_edit::table();
-                        }
-                        let table = background[slot].as_table_mut().expect("a table");
-                        let value = match value {
-                            BackgroundValue::Text(t) => toml_edit::Value::from(t),
-                            BackgroundValue::Bool(b) => toml_edit::Value::from(b),
-                            // f32 to f64 adds noise: 0.35 would read 0.3499999940395355.
-                            BackgroundValue::Number(n) => {
-                                toml_edit::Value::from((f64::from(n) * 1e4).round() / 1e4)
-                            }
-                        };
-                        config::set_value(table, key, value);
-                    }
-                }
-            }
-            const SOURCES: [&str; 6] = [
-                "image",
-                "image_dark",
-                "image_light",
-                "shader",
-                "shader_dark",
-                "shader_light",
-            ];
-            let empty = background
-                .get(slot)
-                .and_then(|t| t.as_table())
-                .is_some_and(|t| !SOURCES.iter().any(|k| t.contains_key(k)));
-            if empty {
-                background.remove(slot);
-            }
-            if background.is_empty() {
-                app.remove("background");
-            }
-        });
-        match result {
-            Ok(()) => {
-                self.seen = config.modified();
-                Ok(match self.read_preferences() {
-                    Some(Ok(prefs)) => Some(prefs.background),
-                    _ => Some(Default::default()),
-                })
-            }
-            Err(WriteError::Invalid(err)) => {
-                self.problem = Some(ConfigProblem::Invalid(err));
-                Ok(None)
-            }
-            Err(err) if err.is_read_only() => {
-                self.problem = Some(ConfigProblem::ReadOnly);
-                Ok(None)
-            }
-            Err(WriteError::Io(err)) => Err(err),
+        let result = self.edit_config(|doc| edit_background(doc, slot, changes), now);
+        if !self.note_write(result)? {
+            return Ok(None);
         }
+        Ok(match self.read_preferences() {
+            Some(Ok(prefs)) => Some(prefs.background),
+            _ => Some(Default::default()),
+        })
     }
 
     /// Moves `ui.json` over when `ui-state.json` does not exist yet.
@@ -646,6 +669,65 @@ impl SettingsStore {
                 config.path().display()
             );
         }
+    }
+}
+
+/// Writes `changes` into `[app.background.<slot>]` of `doc`.
+fn edit_background(
+    doc: &mut toml_edit::DocumentMut,
+    slot: &str,
+    changes: Vec<(String, Option<BackgroundValue>)>,
+) {
+    let app = config::table_mut(doc, APP_TABLE);
+    if !app.get("background").is_some_and(toml_edit::Item::is_table) {
+        let mut table = toml_edit::Table::new();
+        // `[app.background.window]` needs no `[app.background]`.
+        table.set_implicit(true);
+        app["background"] = toml_edit::Item::Table(table);
+    }
+    let background = app["background"].as_table_mut().expect("a table");
+    for (key, value) in changes {
+        let key = key.as_str();
+        match value {
+            None => {
+                if let Some(t) = background.get_mut(slot).and_then(|t| t.as_table_mut()) {
+                    t.remove(key);
+                }
+            }
+            Some(value) => {
+                if !background.get(slot).is_some_and(toml_edit::Item::is_table) {
+                    background[slot] = toml_edit::table();
+                }
+                let table = background[slot].as_table_mut().expect("a table");
+                let value = match value {
+                    BackgroundValue::Text(t) => toml_edit::Value::from(t),
+                    BackgroundValue::Bool(b) => toml_edit::Value::from(b),
+                    // f32 to f64 adds noise: 0.35 would read 0.3499999940395355.
+                    BackgroundValue::Number(n) => {
+                        toml_edit::Value::from((f64::from(n) * 1e4).round() / 1e4)
+                    }
+                };
+                config::set_value(table, key, value);
+            }
+        }
+    }
+    const SOURCES: [&str; 6] = [
+        "image",
+        "image_dark",
+        "image_light",
+        "shader",
+        "shader_dark",
+        "shader_light",
+    ];
+    let empty = background
+        .get(slot)
+        .and_then(|t| t.as_table())
+        .is_some_and(|t| !SOURCES.iter().any(|k| t.contains_key(k)));
+    if empty {
+        background.remove(slot);
+    }
+    if background.is_empty() {
+        app.remove("background");
     }
 }
 

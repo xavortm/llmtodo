@@ -13,14 +13,13 @@ pub async fn page(c: &mut Conn, q: &ActivityQuery) -> ApiResult<ActivityPage> {
         None => None,
     };
     let after = q.after_seq.unwrap_or(0);
-    let first = activity::first_seq(c).await?;
+    let limit = q.limit.unwrap_or(500).clamp(1, MAX_ACTIVITY_PAGE) as i64;
+    let page = activity::page(c, after, issue_id.as_deref(), limit).await?;
+    let first = page.first_seq;
     let reload = q.after_seq.is_some() && first > 0 && after < first - 1;
-    let limit = q.limit.unwrap_or(500).clamp(1, 5000) as i64;
-    let events = activity::after(c, after, issue_id.as_deref(), limit).await?;
-    let last_seq = activity::last_seq(c).await?;
     Ok(ActivityPage {
-        events,
-        last_seq,
+        events: page.events,
+        last_seq: page.last_seq,
         reload,
     })
 }

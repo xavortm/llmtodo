@@ -969,3 +969,50 @@ fn only_sizes_that_leave_room_glide() {
     assert!(!fills_panel(&with(BgSize::Scale(1.))));
     assert!(!fills_panel(&with(BgSize::Width(320.))));
 }
+
+// LLM-652: idle costs.
+
+/// A scope change looks at no file the app already shows: it keeps the
+/// time read before. A file it does not show yet is looked at.
+#[test]
+fn a_scope_change_reuses_the_times_of_files_it_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.png"), png(4, 4)).unwrap();
+    std::fs::write(dir.path().join("b.png"), png(4, 4)).unwrap();
+    let config: BackgroundsConfig =
+        toml::from_str("[window]\nimage = \"a.png\"\n[project.app.list]\nimage = \"b.png\"")
+            .unwrap();
+    let base = Some(dir.path());
+    let (known, _) = Shown::resolve(&config, base, &Pick::default());
+    let stamp = known.light.window.clone().unwrap().stamp;
+    assert!(stamp.is_some());
+    // Gone from disk: only a fresh look would see it.
+    std::fs::remove_file(dir.path().join("a.png")).unwrap();
+    let app = Pick {
+        project: Some("app".into()),
+        teams: Vec::new(),
+    };
+    let (shown, _) = Shown::resolve_reusing(&config, base, &app, &known);
+    assert_eq!(shown.light.window.as_ref().unwrap().stamp, stamp);
+    assert_eq!(shown.dark.window.as_ref().unwrap().stamp, stamp);
+    assert!(
+        shown.light.list.as_ref().unwrap().stamp.is_some(),
+        "b.png is new"
+    );
+    // `resolve` still looks.
+    let (fresh, _) = Shown::resolve(&config, base, &app);
+    assert!(fresh.light.window.unwrap().stamp.is_none());
+}
+
+#[test]
+fn a_shader_stops_in_a_hidden_window() {
+    assert_eq!(shader_fps(30., true, false, true), 30.);
+    assert_eq!(
+        shader_fps(30., true, false, false),
+        2.,
+        "behind another app"
+    );
+    assert_eq!(shader_fps(30., true, true, true), 0., "hidden");
+    assert_eq!(shader_fps(30., true, true, false), 0., "hidden");
+    assert_eq!(shader_fps(30., false, false, true), 0., "Animations off");
+}

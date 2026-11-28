@@ -21,23 +21,25 @@ use crate::store::revisions::{self, add_revision};
 use crate::store::{self, activity, actors, deps, issue_detail, labels, projects, teams};
 
 /// Runs an issue query. A saved view named in `q` gives the base filters.
+/// The statuses and actors load beside the page query, and the first page
+/// counts its matches in the same statement, so a page costs two round
+/// trips after its filters resolve (LLM-651).
 pub async fn query(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Page<Issue>> {
-    let q = with_view(c, q).await?;
-    let (found, next) = issues::query(c, actor, &q).await?;
-    let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
-    let mut items = issues::load(c, &ids, q.include_description).await?;
-    for (item, (_, score)) in items.iter_mut().zip(found.iter()) {
+    let ((q, found), lookup) = issues::Lookup::beside(c, async |c: &mut Conn| {
+        let q = with_view(c, q).await?;
+        let found = issues::query(c, actor, &q).await?;
+        Ok((q, found))
+    })
+    .await?;
+    let ids: Vec<String> = found.items.iter().map(|(id, _)| id.clone()).collect();
+    let mut items = issues::load_with(c, &ids, q.include_description, &lookup).await?;
+    for (item, (_, score)) in items.iter_mut().zip(found.items.iter()) {
         item.score = *score;
     }
-    // Only the first page counts. A later page has the count already.
-    let total = match (q.with_total, &q.cursor) {
-        (true, None) => Some(issues::count(c, actor, &q).await?),
-        _ => None,
-    };
     Ok(Page {
         items,
-        next_cursor: next,
-        total,
+        next_cursor: found.next,
+        total: found.total,
     })
 }
 
@@ -63,29 +65,34 @@ async fn with_view(c: &mut Conn, mut q: IssueQuery) -> ApiResult<IssueQuery> {
 
 /// The open, unblocked issues under a root issue or inside a project.
 pub async fn frontier(c: &mut Conn, q: &FrontierQuery) -> ApiResult<Vec<Issue>> {
-    let root = match &q.issue {
-        Some(r) => Some(issues::resolve_live(c, r).await?.id),
-        None => None,
-    };
-    let project = match &q.project {
-        Some(p) => Some(projects::resolve(c, p).await?.id),
-        None => None,
-    };
-    let ids = issues::frontier(
-        c,
-        root.as_deref(),
-        project.as_deref(),
-        q.depth.unwrap_or(1),
-        q.for_executor.as_ref(),
-    )
+    let (ids, lookup) = issues::Lookup::beside(c, async |c: &mut Conn| {
+        let root = match &q.issue {
+            Some(r) => Some(issues::resolve_live(c, r).await?.id),
+            None => None,
+        };
+        let project = match &q.project {
+            Some(p) => Some(projects::resolve(c, p).await?.id),
+            None => None,
+        };
+        issues::frontier(
+            c,
+            root.as_deref(),
+            project.as_deref(),
+            q.depth.unwrap_or(1),
+            q.for_executor.as_ref(),
+        )
+        .await
+    })
     .await?;
-    issues::load(c, &ids, q.include_description).await
+    issues::load_with(c, &ids, q.include_description, &lookup).await
 }
 
 /// The full detail of an issue by key, alias or ID.
 pub async fn view(c: &mut Conn, r: &str) -> ApiResult<IssueDetail> {
-    let id = issues::resolve_id(c, r).await?;
-    issue_detail::load(c, &id).await
+    // The statuses and actors load beside the key lookup (LLM-651).
+    let (id, lookup) =
+        issues::Lookup::beside(c, async |c: &mut Conn| issues::resolve_id(c, r).await).await?;
+    issue_detail::load_with(c, &id, Some(&lookup)).await
 }
 
 /// The dependency tree of an issue.

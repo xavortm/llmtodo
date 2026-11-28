@@ -605,6 +605,10 @@ fn settings_are_saved_and_restored(cx: &mut TestAppContext) {
     assert_eq!(saved.group, "status");
     assert_eq!(saved.sort, "added");
     assert_eq!(saved.collapsed_groups, ["status:In Progress"]);
+    // LLM-652: a repeatable change saves once it rests.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     assert!(path.exists(), "saved on change, not only on quit");
 
     // A new window starts from the saved file.
@@ -3472,6 +3476,9 @@ fn the_heading_menu_hides_a_column_and_saves_the_choice(cx: &mut TestAppContext)
     })
     .unwrap();
     cx.read(|cx| assert_eq!(view.read(cx).current_settings(cx).hidden_columns, ["key"]));
+    // LLM-652: a repeatable change saves once it rests.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     let saved = crate::settings::SettingsStore::at(path.clone()).load();
     assert_eq!(saved.hidden_columns, ["key"]);

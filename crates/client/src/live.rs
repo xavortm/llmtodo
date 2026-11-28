@@ -173,10 +173,14 @@ pub async fn catch_up<F>(
 where
     F: FnMut(Caught<'_>) -> ControlFlow<()>,
 {
+    let limit = q
+        .limit
+        .unwrap_or(CATCH_UP_PAGE)
+        .clamp(1, llmtodo_api_types::MAX_ACTIVITY_PAGE);
     loop {
         let page = client
             .activity(&ActivityQuery {
-                limit: q.limit.or(Some(CATCH_UP_PAGE)),
+                limit: Some(limit),
                 ..q.clone()
             })
             .await?;
@@ -191,6 +195,11 @@ where
             if each(Caught::Event(e)).is_break() {
                 return Ok(ControlFlow::Break(()));
             }
+        }
+        // A short page is the last one, so no empty page needs to confirm
+        // it (LLM-651). Events written after it come on the live stream.
+        if page.events.len() < limit as usize {
+            return Ok(ControlFlow::Continue(()));
         }
     }
 }

@@ -71,8 +71,12 @@ fn cmd_and_ctrl_keys_zoom_and_the_level_is_saved(cx: &mut TestAppContext) {
     })
     .unwrap();
     assert_eq!(zoom(cx), 1.1);
+    // LLM-652: a repeatable change saves once it rests.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     let saved = SettingsStore::at(path.clone()).load();
-    assert_eq!(saved.zoom, 1.1, "saved on change");
+    assert_eq!(saved.zoom, 1.1, "saved once the keys rest");
 
     // A theme change keeps the zoom.
     cx.update(|cx| crate::shell::theme::set_mode(gpui_kit::component::ThemeMode::Light, cx));

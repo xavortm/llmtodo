@@ -4619,6 +4619,87 @@ async fn an_issue_query_counts_its_matches_on_the_first_page() {
     t.stop().await;
 }
 
+/// LLM-651: a query's teams, projects and labels each resolve in one
+/// statement, by any name they take, and an unknown one still fails.
+#[tokio::test]
+async fn an_issue_query_resolves_its_lists_of_names() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(
+        &o,
+        "POST",
+        "/v1/teams",
+        json!({ "key": "XYZ", "name": "Other" }),
+    )
+    .await;
+    for name in ["App", "Web"] {
+        t.ok(
+            &o,
+            "POST",
+            "/v1/projects",
+            json!({ "name": name, "teams": ["ABC", "XYZ"] }),
+        )
+        .await;
+    }
+    for name in ["bug", "ui"] {
+        t.ok(&o, "POST", "/v1/labels", json!({ "name": name }))
+            .await;
+    }
+    let a = t
+        .issue(
+            "A",
+            json!({ "team": "ABC", "project": "app", "labels": ["bug"] }),
+        )
+        .await;
+    let b = t
+        .issue(
+            "B",
+            json!({ "team": "XYZ", "project": "web", "labels": ["ui", "bug"] }),
+        )
+        .await;
+    t.issue("C", json!({ "team": "XYZ", "labels": ["bug"] }))
+        .await;
+    t.issue("D", json!({ "team": "ABC", "project": "web" }))
+        .await;
+    let keys = |body: Value| {
+        let t = &t;
+        let o = &o;
+        async move {
+            let page = t.ok(o, "POST", "/v1/issues/query", body).await;
+            let mut keys: Vec<String> = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["key"].as_str().unwrap().to_string())
+                .collect();
+            keys.sort();
+            (keys, page["total"].clone())
+        }
+    };
+    let (found, total) = keys(json!({
+        "teams": ["abc", " xyz "],
+        "projects": ["App", "web"],
+        "labels": ["BUG"],
+        "with_total": true,
+    }))
+    .await;
+    assert_eq!(found, [a.clone(), b.clone()]);
+    assert_eq!(total, 2);
+    let (found, _) = keys(json!({ "labels": ["bug", "ui"] })).await;
+    assert_eq!(found, [b]);
+    for bad in [
+        json!({ "teams": ["ABC", "NOPE"] }),
+        json!({ "projects": ["app", "nope"] }),
+        json!({ "teams": ["ABC"], "labels": ["nope"] }),
+    ] {
+        assert_eq!(
+            t.err(&o, "POST", "/v1/issues/query", bad).await,
+            "not_found"
+        );
+    }
+    t.stop().await;
+}
+
 /// LLM-524: the owner orders projects. Until then they sort by name. The
 /// listed ones come first, the rest keep their order after them, and a new
 /// project goes last.

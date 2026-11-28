@@ -203,6 +203,19 @@ pub struct DayChart {
     /// The strip's bounds at the last paint. The day list opens on its top
     /// edge.
     bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
+    /// LLM-652: the days by store revision, project and date, so a hover
+    /// or any other redraw does not count the whole store again.
+    cache: std::cell::RefCell<Option<DaysCache>>,
+    /// How often the strip counted its days from the store, for tests.
+    #[cfg(test)]
+    pub builds: std::cell::Cell<usize>,
+}
+
+struct DaysCache {
+    revision: u64,
+    slug: SharedString,
+    today: civil::Date,
+    days: std::rc::Rc<Vec<Day>>,
 }
 
 impl EventEmitter<DayChartEvent> for DayChart {}
@@ -224,6 +237,9 @@ impl DayChart {
             drawn: None,
             hovered: None,
             bounds: Default::default(),
+            cache: Default::default(),
+            #[cfg(test)]
+            builds: Default::default(),
         }
     }
 
@@ -231,12 +247,32 @@ impl DayChart {
         project_of(&self.list, cx)
     }
 
-    pub fn days(&self, cx: &App) -> Vec<Day> {
+    /// The project's days, counted again only after a store change, for
+    /// another project, or on a new day.
+    pub fn days(&self, cx: &App) -> std::rc::Rc<Vec<Day>> {
         let Some(slug) = self.slug(cx) else {
-            return Vec::new();
+            return Default::default();
         };
         let today = local_date(jiff::Timestamp::now());
-        days(self.store.read(cx).iter(), &slug, today)
+        let store = self.store.read(cx);
+        let revision = store.revision();
+        if let Some(c) = &*self.cache.borrow()
+            && c.revision == revision
+            && c.slug == slug
+            && c.today == today
+        {
+            return c.days.clone();
+        }
+        #[cfg(test)]
+        self.builds.set(self.builds.get() + 1);
+        let days = std::rc::Rc::new(days(store.iter(), &slug, today));
+        *self.cache.borrow_mut() = Some(DaysCache {
+            revision,
+            slug,
+            today,
+            days: days.clone(),
+        });
+        days
     }
 }
 

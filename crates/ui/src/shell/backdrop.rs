@@ -326,13 +326,24 @@ impl Backdrops {
         pick: &Pick,
         dark: bool,
     ) -> (Self, Vec<String>) {
+        Self::resolve_with(config, base, pick, dark, &mut stamp_of)
+    }
+
+    /// As `resolve`, with `stamp` giving each file's modification time.
+    fn resolve_with(
+        config: &BackgroundsConfig,
+        base: Option<&Path>,
+        pick: &Pick,
+        dark: bool,
+        stamp: &mut dyn FnMut(&Path) -> Option<SystemTime>,
+    ) -> (Self, Vec<String>) {
         let mut out = Self::default();
         let mut problems = Vec::new();
         for slot in Slot::ALL {
             let Some(c) = config.pick(slot, pick) else {
                 continue;
             };
-            *out.get_mut(slot) = resolve_slot(slot, c, base, dark, &mut problems);
+            *out.get_mut(slot) = resolve_slot(slot, c, base, dark, stamp, &mut problems);
         }
         (out, problems)
     }
@@ -366,8 +377,35 @@ impl Shown {
         base: Option<&Path>,
         pick: &Pick,
     ) -> (Self, Vec<String>) {
-        let (light, mut problems) = Backdrops::resolve(config, base, pick, false);
-        let (dark, more) = Backdrops::resolve(config, base, pick, true);
+        Self::resolve_reusing(config, base, pick, &Self::default())
+    }
+
+    /// LLM-652: as `resolve`, but a file `known` already shows keeps the
+    /// time `known` read, so a scope change looks at no file it knows.
+    /// `check_files` looks at them again when the window comes forward.
+    /// Each other file is looked at once, for both modes.
+    pub fn resolve_reusing(
+        config: &BackgroundsConfig,
+        base: Option<&Path>,
+        pick: &Pick,
+        known: &Shown,
+    ) -> (Self, Vec<String>) {
+        let mut seen: Vec<(PathBuf, Option<SystemTime>)> = known
+            .each()
+            .iter()
+            .flat_map(|mode| Slot::ALL.into_iter().filter_map(|s| mode.get(s)))
+            .map(|b| (b.image.clone(), b.stamp))
+            .collect();
+        let mut stamp = |path: &Path| {
+            if let Some((_, at)) = seen.iter().find(|(p, _)| p == path) {
+                return *at;
+            }
+            let at = stamp_of(path);
+            seen.push((path.to_path_buf(), at));
+            at
+        };
+        let (light, mut problems) = Backdrops::resolve_with(config, base, pick, false, &mut stamp);
+        let (dark, more) = Backdrops::resolve_with(config, base, pick, true, &mut stamp);
         for p in more {
             if !problems.contains(&p) {
                 problems.push(p);
@@ -409,6 +447,7 @@ fn resolve_slot(
     c: &BackgroundConfig,
     base: Option<&Path>,
     dark: bool,
+    stamp_of: &mut dyn FnMut(&Path) -> Option<SystemTime>,
     problems: &mut Vec<String>,
 ) -> Option<Backdrop> {
     let (image, opacity, shader) = if dark {
@@ -1679,6 +1718,19 @@ const MAX_SHADER_SIDE: f32 = 4096.;
 /// The frame rate while another app is in front.
 const BACKGROUND_FPS: f32 = 2.;
 
+/// The frames per second a shader asks for. With Animations off it draws
+/// once, behind another app it drops to `BACKGROUND_FPS`, and in a hidden
+/// window it stops, since no frame shows (LLM-652). 0 asks for none.
+pub(crate) fn shader_fps(fps: f32, animate: bool, hidden: bool, active: bool) -> f32 {
+    if !animate || hidden {
+        0.
+    } else if active {
+        fps
+    } else {
+        fps.min(BACKGROUND_FPS)
+    }
+}
+
 fn rgba_of(color: Hsla) -> [f32; 4] {
     let c = color.to_rgb();
     [c.r, c.g, c.b, c.a]
@@ -1726,13 +1778,8 @@ fn paint_shader(
     );
     let mouse = window.mouse_position();
     let animate = crate::shell::motion::on(cx);
-    let fps = if !animate {
-        0.
-    } else if window.is_window_active() {
-        spec.fps
-    } else {
-        spec.fps.min(BACKGROUND_FPS)
-    };
+    let hidden = window.visibility() == gpui_kit::WindowVisibility::Hidden;
+    let fps = shader_fps(spec.fps, animate, hidden, window.is_window_active());
 
     let runs = cx.default_global::<Runs>();
     let epoch = *runs.1.get_or_insert(now);

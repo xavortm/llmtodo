@@ -51,6 +51,32 @@ pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     .ok_or_else(|| ApiError::not_found("project", r))
 }
 
+/// The IDs of projects named by slug, ID or name, in the order of `refs`,
+/// in one statement. Picks as [`resolve`] does: a live project before a
+/// trashed one, and an ID match first. Fails on the first ref that names no
+/// project (LLM-651).
+pub async fn resolve_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<String>> {
+    let trimmed: Vec<&str> = refs.iter().map(|r| r.trim()).collect();
+    let found: Vec<(String, String, Option<String>)> = backend::query_as(
+        "SELECT r.value, p.id, p.deleted_at FROM json_each(?) r JOIN projects p
+         ON p.id = r.value OR p.slug = r.value COLLATE NOCASE OR p.name = r.value COLLATE NOCASE",
+    )
+    .bind(serde_json::to_string(&trimmed)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    trimmed
+        .iter()
+        .map(|t| {
+            found
+                .iter()
+                .filter(|(v, _, _)| v == t)
+                .min_by_key(|(v, id, deleted)| (deleted.is_some(), id != v))
+                .map(|(_, id, _)| id.clone())
+                .ok_or_else(|| ApiError::not_found("project", t))
+        })
+        .collect()
+}
+
 pub async fn rows(conn: &mut Conn, include_deleted: bool) -> ApiResult<Vec<ProjectRow>> {
     Ok(backend::query_as::<ProjectRow>(crate::sql!(
         "SELECT {COLS} FROM projects WHERE (? = 1 OR deleted_at IS NULL) ORDER BY position, name COLLATE NOCASE"

@@ -51,8 +51,13 @@ pub async fn all(conn: &mut Conn) -> ApiResult<Vec<LabelRow>> {
 /// Resolves an ID, `Group/name`, or a name. A bare name must match exactly
 /// one label. Groups never match: they cannot go on an issue.
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<LabelRow> {
+    resolve_in(&all(conn).await?, r)
+}
+
+/// [`resolve`] against labels already loaded, so a list of names costs one
+/// query (LLM-651).
+pub fn resolve_in(labels: &[LabelRow], r: &str) -> ApiResult<LabelRow> {
     let r = r.trim();
-    let labels = all(conn).await?;
     if let Some(l) = labels.iter().find(|l| l.id == r && l.is_group == 0) {
         return Ok(l.clone());
     }

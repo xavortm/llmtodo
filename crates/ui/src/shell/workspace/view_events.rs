@@ -92,6 +92,9 @@ impl Workspace {
             }
             ViewEvent::ChooseBackground(slot) => self.choose_background(slot, cx),
             ViewEvent::EditBackgroundsLive => self.open_background_panel(window, cx),
+            ViewEvent::Step(event) => {
+                self.stepping(|this| this.on_view_event(*event, window, cx));
+            }
         }
     }
 

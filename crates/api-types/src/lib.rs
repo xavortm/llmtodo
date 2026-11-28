@@ -1433,6 +1433,10 @@ pub struct ActivityEvent {
     pub created_at: Timestamp,
 }
 
+/// The most events one activity page holds. A page with fewer than it asked
+/// for is the last one.
+pub const MAX_ACTIVITY_PAGE: u32 = 5000;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ActivityQuery {
     pub after_seq: Option<i64>,

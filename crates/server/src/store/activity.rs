@@ -75,7 +75,66 @@ pub async fn after(
     issue_id: Option<&str>,
     limit: i64,
 ) -> ApiResult<Vec<ActivityEvent>> {
-    let rows = backend::query_as::<Row>(crate::sql!(
+    let rows = after_rows(conn, after_seq, issue_id, limit).await?;
+    build(conn, rows).await
+}
+
+/// One page of events after `after_seq`, with the oldest and newest seq.
+pub struct Page {
+    pub events: Vec<ActivityEvent>,
+    pub first_seq: i64,
+    pub last_seq: i64,
+}
+
+/// [`after`], with the seq bounds. On Postgres, outside a transaction, the
+/// events, the bounds and the actors read at once on their own
+/// connections, so a catch-up page costs one round trip (LLM-651).
+pub async fn page(
+    conn: &mut Conn,
+    after_seq: i64,
+    issue_id: Option<&str>,
+    limit: i64,
+) -> ApiResult<Page> {
+    let (rows, (first_seq, last_seq), mut actors) = match conn.read_pool() {
+        Some(pool) => {
+            let c = || async { pool.acquire().await.map_err(crate::error::ApiError::from) };
+            tokio::try_join!(
+                async { after_rows(&mut c().await?, after_seq, issue_id, limit).await },
+                async { bounds(&mut c().await?).await },
+                async { actors::all(&mut c().await?).await },
+            )?
+        }
+        None => (
+            after_rows(conn, after_seq, issue_id, limit).await?,
+            bounds(conn).await?,
+            actors::all(conn).await?,
+        ),
+    };
+    // The bounds read on their own connection, maybe before the events
+    // did, so the newest seq is at least the last event's.
+    let last_seq = last_seq.max(rows.last().map_or(0, |r| r.seq));
+    // An actor made after the actors read, and before its first event, is
+    // missing then. Read them again.
+    if rows
+        .iter()
+        .any(|r| r.actor_id.as_ref().is_some_and(|a| !actors.contains_key(a)))
+    {
+        actors = actors::all(conn).await?;
+    }
+    Ok(Page {
+        events: build_with(rows, &actors),
+        first_seq,
+        last_seq,
+    })
+}
+
+async fn after_rows(
+    conn: &mut Conn,
+    after_seq: i64,
+    issue_id: Option<&str>,
+    limit: i64,
+) -> ApiResult<Vec<Row>> {
+    Ok(backend::query_as::<Row>(crate::sql!(
         "{SELECT} WHERE a.seq > ? AND (? IS NULL OR a.issue_id = ?) ORDER BY a.seq LIMIT ?"
     ))
     .bind(after_seq)
@@ -83,8 +142,17 @@ pub async fn after(
     .bind(issue_id)
     .bind(limit)
     .fetch_all(&mut *conn)
-    .await?;
-    build(conn, rows).await
+    .await?)
+}
+
+/// The oldest and newest seq in one statement, or 0 and 0 when there is
+/// no activity.
+async fn bounds(conn: &mut Conn) -> ApiResult<(i64, i64)> {
+    Ok(
+        backend::query_as("SELECT coalesce(min(seq), 0), coalesce(max(seq), 0) FROM activity")
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
 
 pub async fn for_issue(conn: &mut Conn, issue_id: &str) -> ApiResult<Vec<ActivityEvent>> {
@@ -118,14 +186,6 @@ pub async fn for_entity(conn: &mut Conn, entity_id: &str) -> ApiResult<Vec<Activ
 pub async fn last_seq(conn: &mut Conn) -> ApiResult<i64> {
     Ok(
         backend::query_scalar("SELECT coalesce(max(seq), 0) FROM activity")
-            .fetch_one(&mut *conn)
-            .await?,
-    )
-}
-
-pub async fn first_seq(conn: &mut Conn) -> ApiResult<i64> {
-    Ok(
-        backend::query_scalar("SELECT coalesce(min(seq), 0) FROM activity")
             .fetch_one(&mut *conn)
             .await?,
     )

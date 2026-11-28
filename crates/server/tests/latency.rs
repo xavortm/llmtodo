@@ -193,6 +193,18 @@ async fn requests_on_a_remote_database() {
         json!({ "key": "LLM", "name": "llmtodo" }),
     )
     .await;
+    call(
+        reqwest::Method::POST,
+        "/v1/labels".into(),
+        json!({ "name": "bench" }),
+    )
+    .await;
+    call(
+        reqwest::Method::POST,
+        "/v1/projects".into(),
+        json!({ "name": "Bench", "slug": "bench", "teams": ["LLM"] }),
+    )
+    .await;
 
     use llmtodo_server::store::backend;
     let start = Instant::now();
@@ -221,6 +233,21 @@ async fn requests_on_a_remote_database() {
         .execute(&direct)
         .await
         .unwrap();
+    // Every seventh issue has the label, and every third is in the project,
+    // for the filtered list (LLM-651).
+    backend::query(
+        "INSERT INTO issue_labels (issue_id, label_id)
+         SELECT i.id, l.id FROM issues i, labels l WHERE l.name = 'bench' AND i.number % 7 = 0",
+    )
+    .execute(&direct)
+    .await
+    .unwrap();
+    backend::query(
+        "UPDATE issues SET project_id = (SELECT id FROM projects WHERE slug = 'bench') WHERE number % 3 = 0",
+    )
+    .execute(&direct)
+    .await
+    .unwrap();
     backend::query("INSERT INTO issue_keys (key, issue_id) SELECT key, id FROM issues")
         .execute(&direct)
         .await
@@ -286,6 +313,33 @@ async fn requests_on_a_remote_database() {
         .await
     })
     .await;
+    timed(&mut out, "issue query: first 100, with total", async {
+        call(
+            post.clone(),
+            "/v1/issues/query".into(),
+            json!({ "limit": 100, "with_total": true }),
+        )
+        .await
+    })
+    .await;
+    // The app's filtered list: a team, a project and a label, with the
+    // count (LLM-651).
+    timed(&mut out, "issue query: filtered, with total", async {
+        call(
+            post.clone(),
+            "/v1/issues/query".into(),
+            json!({
+                "limit": 100,
+                "with_total": true,
+                "teams": ["LLM"],
+                "projects": ["bench"],
+                "labels": ["bench"],
+                "open": true,
+            }),
+        )
+        .await
+    })
+    .await;
     timed(&mut out, "issue query: text search", async {
         call(
             post.clone(),
@@ -341,6 +395,40 @@ async fn requests_on_a_remote_database() {
         })
         .await;
     }
+
+    // A live catch-up: the app reads the events it missed after a
+    // reconnect, in pages of 500, until a page comes back short (LLM-651).
+    timed(&mut out, "catch-up: events since start", async {
+        let mut after = 0i64;
+        let mut n = 0;
+        loop {
+            let page = call(
+                get.clone(),
+                format!("/v1/activity?after_seq={after}&limit=500"),
+                Value::Null,
+            )
+            .await;
+            let events = page["events"].as_array().unwrap();
+            n += events.len();
+            if let Some(last) = events.last() {
+                after = last["seq"].as_i64().unwrap();
+            }
+            if events.len() < 500 {
+                break;
+            }
+        }
+        json!(n)
+    })
+    .await;
+    timed(&mut out, "catch-up: one page, nothing new", async {
+        call(
+            get.clone(),
+            "/v1/activity?after_seq=1000000000&limit=500".into(),
+            Value::Null,
+        )
+        .await
+    })
+    .await;
 
     eprintln!("\nround trip {:?}, {issues} issues", rtt);
     eprintln!(
