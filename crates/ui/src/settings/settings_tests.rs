@@ -43,6 +43,13 @@ fn run(handle: AnyWindowHandle, view: &Entity<Workspace>, command: &str, cx: &mu
     cx.run_until_parked();
 }
 
+/// Waits until a run of steps rests, so its save goes out (LLM-652).
+fn rest(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+}
+
 fn press(handle: AnyWindowHandle, keys: &[&str], cx: &mut TestAppContext) {
     for key in keys {
         cx.update_window(handle, |_, window, cx| {
@@ -212,8 +219,10 @@ fn the_appearance_control_picks_dark_auto_or_light(cx: &mut TestAppContext) {
 
     // h and l step along the control and stop at its ends.
     press(handle, &["l"], cx);
+    rest(cx);
     assert_eq!(store.load().theme, "auto");
     press(handle, &["l", "l"], cx);
+    rest(cx);
     assert_eq!(store.load().theme, "light");
     press(handle, &["enter"], cx);
     assert_eq!(store.load().theme, "dark", "enter wraps around");
@@ -240,13 +249,16 @@ fn the_keyboard_moves_flips_and_steps(cx: &mut TestAppContext) {
     press(handle, &["j"], cx);
     assert_eq!(selected(cx), Row::Theme);
     press(handle, &["l"], cx);
+    rest(cx);
     assert_eq!(store.load().color_theme, "gruvbox");
     press(handle, &["h"], cx);
+    rest(cx);
     assert_eq!(store.load().color_theme, "default");
 
     press(handle, &["j", "j"], cx);
     assert_eq!(selected(cx), Row::Zoom);
     press(handle, &["l"], cx);
+    rest(cx);
     assert!((store.load().zoom - 1.1).abs() < 0.001);
     let text = cx.read(|cx| {
         view.read(cx)
@@ -350,7 +362,7 @@ fn the_zoom_field_follows_a_zoom_from_elsewhere(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn typing_days_applies_at_once(cx: &mut TestAppContext) {
+fn typing_days_saves_once_the_typing_rests(cx: &mut TestAppContext) {
     let settings = UiSettings {
         hide_closed: true,
         ..Default::default()
@@ -365,6 +377,14 @@ fn typing_days_applies_at_once(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
+    // LLM-652: the value applies at once; the file waits for the typing
+    // to rest.
+    assert_eq!(
+        cx.read(|cx| view.read(cx).current_settings(cx).hide_closed_days),
+        30
+    );
+    assert_eq!(store.load().hide_closed_days, 14);
+    rest(cx);
     assert_eq!(store.load().hide_closed_days, 30);
 }
 
@@ -439,6 +459,7 @@ fn zero_days_saves_and_hides_a_task_closed_just_now(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
+    rest(cx);
     assert_eq!(store.load().hide_closed_days, 0);
     assert!(!visible_keys(&view, cx).contains(&recent));
     // The stepper stays at 0 below it.
@@ -1318,7 +1339,11 @@ fn the_background_section_writes_each_slot(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
+    // LLM-652: the step shows at once, and the file waits until it rests.
     assert_eq!(shown(cx).list.unwrap().opacity, 0.55);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("opacity_dark = 0.55\n"), "{text}");
+    rest(cx);
     let text = std::fs::read_to_string(&config).unwrap();
     // The app is in dark mode: the opacity is dark mode's (LLM-580).
     assert!(text.contains("opacity_dark = 0.55\n"), "{text}");
@@ -1802,4 +1827,34 @@ fn simplify_ui_hides_the_extras_and_off_brings_them_back(cx: &mut TestAppContext
         );
     })
     .unwrap();
+}
+
+/// LLM-652: held arrows step the zoom at key-repeat rate. Each step shows
+/// at once; the file is written once the steps rest. A picked value still
+/// saves at once.
+#[gpui_kit::test]
+fn held_steps_save_once_they_rest_and_a_pick_saves_at_once(cx: &mut TestAppContext) {
+    let (_dir, store) = saved_store();
+    let (handle, view) = open_with(UiSettings::default(), store.clone(), cx);
+    run(handle, &view, "settings", cx);
+    press(handle, &["ctrl-n", "j", "j", "j", "j"], cx);
+    assert_eq!(
+        cx.read(|cx| view.read(cx).settings_view().read(cx).selected_row()),
+        Row::Zoom
+    );
+    press(handle, &["l", "l", "l"], cx);
+    let zoom = cx.read(crate::shell::theme::zoom);
+    assert!(zoom > 1.2, "each step shows at once: {zoom}");
+    assert_eq!(store.load().zoom, 1.0, "the file waits");
+    rest(cx);
+    assert_eq!(store.load().zoom, zoom);
+
+    // List settings that a held key repeats wait too.
+    run(handle, &view, "sort added", cx);
+    assert_ne!(store.load().sort, "added");
+    rest(cx);
+    assert_eq!(store.load().sort, "added");
+
+    click(handle, "settings-appearance-light", cx);
+    assert_eq!(store.load().theme, "light", "a pick saves at once");
 }

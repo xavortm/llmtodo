@@ -130,6 +130,9 @@ pub enum ViewEvent {
     EditBackgroundsLive,
     /// LLM-567: asks for an image file for a slot.
     ChooseBackground(crate::shell::backdrop::Slot),
+    /// LLM-652: a change that repeats, such as a held stepper or a typed
+    /// digit. It shows at once, and saves once the steps rest.
+    Step(Box<ViewEvent>),
 }
 
 /// A view's handle for sending events to whatever owns the window.

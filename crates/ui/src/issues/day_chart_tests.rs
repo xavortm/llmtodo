@@ -488,3 +488,54 @@ fn the_card_stays_inside_a_narrow_window(cx: &mut TestAppContext) {
         card.right()
     );
 }
+
+/// LLM-652: the strip counts the store once per change, not on each
+/// draw, as the inbox does.
+#[gpui_kit::test]
+fn the_strip_counts_once_per_store_change(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let chart = cx.read(|cx| view.read(cx).day_chart().clone());
+    let builds = |cx: &TestAppContext| cx.read(|cx| chart.read(cx).builds.get());
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.set_scope(Scope::Project("app".into()), cx)
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let first = builds(cx);
+    assert!(first >= 1);
+
+    // Draws with no store change count nothing.
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..3 {
+            chart.update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+    assert_eq!(builds(cx), first);
+
+    // A store change counts once, however often it draws after.
+    let renamed = cx.read(|cx| {
+        let mut issue = view
+            .read(cx)
+            .store()
+            .read(cx)
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        issue.title = "Renamed".into();
+        issue
+    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| this.upsert_issue(renamed, cx));
+        window.render_frame(cx);
+        chart.update(cx, |_, cx| cx.notify());
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(builds(cx), first + 1);
+}
