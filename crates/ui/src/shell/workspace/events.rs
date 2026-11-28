@@ -142,6 +142,12 @@ impl Workspace {
                     .is_some_and(|b| data.project_writes < b.project_writes()) => {}
             backend::Event::Catalog(data) => self.apply_catalog(data.catalog(), cx),
             backend::Event::Issue(issue) => self.receive_rows(vec![*issue], cx),
+            // A Trash or a Release: the detail the store holds stays
+            // current, so the open task asks for no fetch (LLM-650).
+            backend::Event::WriteRow(issue) => {
+                let issue = Issue::from_api(&issue, &self.store.read(cx).catalog);
+                self.receive_issue(issue, cx);
+            }
             backend::Event::Issues(issues) => self.receive_rows(issues, cx),
             backend::Event::IssueDetail(parts) => {
                 let backend::DetailParts {
