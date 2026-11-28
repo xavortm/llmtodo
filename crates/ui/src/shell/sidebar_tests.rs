@@ -1237,6 +1237,10 @@ fn the_chevron_closes_a_team_group_until_it_opens_again(cx: &mut TestAppContext)
         Scope::Team("LLM".into()),
         "still the team"
     );
+    // LLM-652: a repeatable change saves once it rests.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(store.load().sidebar_collapsed, vec!["LLM".to_string()]);
     // App and Server are hidden, so j skips to the saved view.
     press(handle, &["h", "j"], cx);
@@ -1253,6 +1257,9 @@ fn the_chevron_closes_a_team_group_until_it_opens_again(cx: &mut TestAppContext)
     run(handle, &view, "sidebar", cx);
     run(handle, &view, "sidebar", cx);
     click_chevron(handle, cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     assert!(store.load().sidebar_collapsed.is_empty());
     press(handle, &["h", "j"], cx);
     assert_eq!(scope(&view, cx), Scope::Project("app".into()));

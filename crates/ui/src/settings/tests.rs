@@ -281,3 +281,74 @@ fn the_activity_strip_is_on_by_default_and_saves() {
     store.save(&UiSettings::default(), &hidden).unwrap();
     assert!(!store.load().activity_strip);
 }
+
+/// LLM-652: a held background stepper changes the file at key-repeat
+/// rate. Its edits wait in memory, read back at once, and go out in one
+/// write with `flush` or with the next write.
+#[test]
+fn background_steps_wait_in_memory_until_a_flush() {
+    let dir = Dir::new();
+    std::fs::write(dir.config(), "# mine\n[app]\nmascot = true\n").unwrap();
+    let mut store = dir.store();
+    // The app's first check, at the start, only notes the file.
+    assert!(store.check_file().is_none());
+    let image = |v: &str| vec![("image".to_string(), Some(BackgroundValue::Text(v.into())))];
+    store.set_background_keys("list", image("a.png")).unwrap();
+    for n in [0.5, 0.55, 0.6] {
+        let shown = store
+            .set_background_keys_soon(
+                "list",
+                vec![("opacity".into(), Some(BackgroundValue::Number(n)))],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.list.unwrap().opacity, Some(n), "reads back at once");
+    }
+    assert!(store.has_draft());
+    assert!(
+        !dir.read_config().contains("opacity"),
+        "{}",
+        dir.read_config()
+    );
+    store.flush().unwrap();
+    assert!(!store.has_draft());
+    let text = dir.read_config();
+    assert!(text.starts_with("# mine\n[app]\nmascot = true\n"), "{text}");
+    assert!(text.contains("opacity = 0.6\n"), "{text}");
+    // The write leaves the file looking unchanged to the hand-edit check.
+    assert!(store.check_file().is_none(), "not a hand edit");
+
+    // A step then a pick: the pick writes both.
+    store
+        .set_background_keys_soon(
+            "list",
+            vec![("blur".into(), Some(BackgroundValue::Number(4.)))],
+        )
+        .unwrap();
+    store.set_background_keys("list", image("b.png")).unwrap();
+    assert!(!store.has_draft());
+    let text = dir.read_config();
+    assert!(
+        text.contains("blur = 4.0\n") && text.contains("image = \"b.png\""),
+        "{text}"
+    );
+
+    // A step then a preference save: the save writes both.
+    store
+        .set_background_keys_soon(
+            "list",
+            vec![("blur".into(), Some(BackgroundValue::Number(8.)))],
+        )
+        .unwrap();
+    let old = store.load();
+    let new = UiSettings {
+        mascot: false,
+        ..old.clone()
+    };
+    store.save(&old, &new).unwrap();
+    let text = dir.read_config();
+    assert!(
+        text.contains("blur = 8.0\n") && text.contains("mascot = false"),
+        "{text}"
+    );
+}

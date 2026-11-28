@@ -365,8 +365,11 @@ pub struct Workspace {
     /// LLM-592: the ticket key when this app is a preview build of it.
     preview: Option<SharedString>,
     _events: Option<gpui_kit::Task<()>>,
-    /// Redraws the claim timers once a minute.
-    _clock: gpui_kit::Task<()>,
+    /// Redraws the claim timers every `CLOCK_TICK`. `None` while the
+    /// window is hidden (LLM-652).
+    clock: Option<gpui_kit::Task<()>>,
+    #[cfg(test)]
+    ticks: usize,
     /// `LLMTODO_PROJECT_DIR`: a development run names its folder, and
     /// the title bar shows it in place of the scope's project.
     project_dir: Option<std::path::PathBuf>,
@@ -384,6 +387,11 @@ pub struct Workspace {
     saved: UiSettings,
     /// A save that waits until the window stops moving.
     save_soon: Option<gpui_kit::Task<()>>,
+    /// LLM-652: set while a repeated step runs, such as a held stepper.
+    /// Its save, and its list rebuild, wait until the steps rest.
+    stepping: bool,
+    /// The list rebuild a closed-days step left waiting.
+    hide_closed_soon: Option<gpui_kit::Task<()>>,
     /// The views the owner visited, for back and forward.
     views: ViewHistory<View>,
     /// The open owner questions at the last store change. `None` until the
@@ -495,21 +503,62 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Self::CLOCK_TICK).await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.store.read(cx).iter().any(|i| i.claim.is_some()) {
-                        this.list.update(cx, |_, cx| cx.notify());
-                        this.task.update(cx, |_, cx| cx.notify());
-                    }
-                    // An Analyzing mark expires without a server event.
-                    if this.list.read(cx).reads_llm_status() {
-                        this.list_do(cx, |list, cx| list.refilter(cx));
-                    }
-                });
-                if alive.is_err() {
+                if this.update(cx, |this, cx| this.clock_tick(cx)).is_err() {
                     break;
                 }
             }
         })
+    }
+
+    /// One tick of the clock.
+    fn clock_tick(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.ticks += 1;
+        }
+        if self.store.read(cx).iter().any(|i| i.claim.is_some()) {
+            self.list.update(cx, |_, cx| cx.notify());
+            self.task.update(cx, |_, cx| cx.notify());
+        }
+        // An Analyzing mark expires without a server event.
+        if self.list.read(cx).reads_llm_status() {
+            self.list_do(cx, |list, cx| list.refilter(cx));
+        }
+    }
+
+    /// LLM-652: no frame shows while the window is hidden, so the clock
+    /// stops. Shown again, it catches up at once and ticks on.
+    fn set_clock_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        if running == self.clock.is_some() {
+            return;
+        }
+        if running {
+            self.clock_tick(cx);
+            self.clock = Some(Self::start_clock(cx));
+        } else {
+            self.clock = None;
+        }
+    }
+
+    /// How many clock ticks ran, for tests.
+    #[cfg(test)]
+    pub(crate) fn clock_ticks(&self) -> usize {
+        self.ticks
+    }
+
+    /// Whether the clock runs, for tests.
+    #[cfg(test)]
+    pub(crate) fn clock_running(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    /// LLM-652: runs `change` as a repeated step. Its save, and a
+    /// closed-days list rebuild, wait until the steps rest.
+    pub(crate) fn stepping<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let was = std::mem::replace(&mut self.stepping, true);
+        let out = change(self);
+        self.stepping = was;
+        out
     }
 
     /// A workspace that starts from `settings` and saves changes to `store`.
@@ -717,10 +766,15 @@ impl Workspace {
         }
         // No frame shows while the window is hidden, so the cat rests.
         subscriptions.push(
-            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            cx.observe_window_visibility(window, |this, visibility, window, cx| {
                 let hidden = visibility == gpui_kit::WindowVisibility::Hidden;
                 this.mascot
                     .update(cx, |mascot, cx| mascot.set_paused(hidden, cx));
+                // Nor the claim timers, nor a shader (LLM-652).
+                this.set_clock_running(!hidden, cx);
+                if !hidden {
+                    window.refresh();
+                }
             }),
         );
         // Nor while another app is in front: an idle window asks for no
@@ -817,7 +871,9 @@ impl Workspace {
             update: None,
             preview: crate::model::preview::ticket_from_env().map(SharedString::from),
             _events: None,
-            _clock: Self::start_clock(cx),
+            clock: Some(Self::start_clock(cx)),
+            #[cfg(test)]
+            ticks: 0,
             project_dir: std::env::var_os("LLMTODO_PROJECT_DIR")
                 .filter(|d| !d.is_empty())
                 .map(std::path::PathBuf::from),
@@ -829,6 +885,8 @@ impl Workspace {
             background_missing: Vec::new(),
             saved: settings.clone(),
             save_soon: None,
+            stepping: false,
+            hide_closed_soon: None,
             view_refresh: None,
             not_primary: None,
             history_for: None,
@@ -2037,7 +2095,14 @@ impl Workspace {
         if self.bg_panel_open && self.bg_panel_at.is_none() {
             self.bg_panel_at = Some(self.bg_panel_bounds.get().origin);
         }
-        match self.settings.set_background_keys(slot.key(), changes) {
+        // LLM-652: a step shows at once, and the file waits until the
+        // steps rest.
+        let result = if self.stepping {
+            self.settings.set_background_keys_soon(slot.key(), changes)
+        } else {
+            self.settings.set_background_keys(slot.key(), changes)
+        };
+        match result {
             Ok(Some(config)) => {
                 self.apply_backgrounds(&config, cx);
                 self.persist(cx);
@@ -2161,7 +2226,13 @@ impl Workspace {
         use crate::shell::backdrop;
         let base = self.settings.config_path().and_then(|p| p.parent());
         let pick = self.background_pick(cx);
-        let (backdrops, _) = backdrop::Shown::resolve(&self.background, base, &pick);
+        // LLM-652: the files the app shows now are not looked at again.
+        let known = cx
+            .try_global::<backdrop::Shown>()
+            .cloned()
+            .unwrap_or_default();
+        let (backdrops, _) =
+            backdrop::Shown::resolve_reusing(&self.background, base, &pick, &known);
         self.show_backgrounds(backdrops, cx);
         // A project may name a shader the app has not compiled yet.
         let problems = backdrop::prepare_shaders(cx);
@@ -2283,6 +2354,10 @@ impl Workspace {
     /// closing the app, or a crash, keeps them. Only the window frame and
     /// the open task wait; see `window_moved` and `remember_open_task`.
     fn persist(&mut self, cx: &mut Context<Self>) {
+        if self.stepping {
+            self.persist_soon(cx);
+            return;
+        }
         self.save_soon = None;
         let now = self.current_settings(cx);
         self.settings_values.update(cx, |shown, cx| {
@@ -2292,6 +2367,11 @@ impl Workspace {
             }
         });
         if now == self.saved {
+            // A held background stepper's edits wait in the store.
+            if let Err(err) = self.settings.flush() {
+                self.message = format!("Could not save config.toml: {err}").into();
+            }
+            self.show_config_problem(cx);
             return;
         }
         if let Err(err) = self.settings.save(&self.saved, &now) {
@@ -2305,6 +2385,10 @@ impl Workspace {
     /// hand edit. The workspace checks when the window gets focus: a cheap
     /// look at the file's modification time, not a file watcher.
     pub fn reload_config_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Edits still waiting go out first, so the check compares with them.
+        if let Err(err) = self.settings.flush() {
+            self.message = format!("Could not save config.toml: {err}").into();
+        }
         let Some(prefs) = self.settings.check_file() else {
             self.show_config_problem(cx);
             // A background image may have changed on its own (LLM-568).
@@ -2652,17 +2736,18 @@ impl Workspace {
     fn toggle_column(&mut self, action: &ToggleColumn, _: &mut Window, cx: &mut Context<Self>) {
         let column = action.0;
         self.list_do(cx, |list, cx| list.toggle_column(column, cx));
-        self.persist(cx);
+        // LLM-652: a held key repeats these, so they save once it rests.
+        self.persist_soon(cx);
     }
 
     pub fn sort_by(&mut self, key: SortKey, cx: &mut Context<Self>) {
         self.list_do(cx, |list, cx| list.sort_by(key, cx));
-        self.persist(cx);
+        self.persist_soon(cx);
     }
 
     pub fn group_by(&mut self, group: GroupBy, cx: &mut Context<Self>) {
         self.list_do(cx, |list, cx| list.group_by(group, cx));
-        self.persist(cx);
+        self.persist_soon(cx);
     }
 
     fn cycle_group(&mut self, _: &CycleGroup, _: &mut Window, cx: &mut Context<Self>) {
@@ -2674,7 +2759,7 @@ impl Workspace {
         self.list_do(cx, |list, cx| {
             list.set_group_collapsed(title, collapsed, cx)
         });
-        self.persist(cx);
+        self.persist_soon(cx);
     }
 
     fn toggle_group(&mut self, _: &ToggleGroup, _: &mut Window, cx: &mut Context<Self>) {
@@ -2697,12 +2782,12 @@ impl Workspace {
 
     pub fn close_all_groups(&mut self, _: &CloseAllGroups, _: &mut Window, cx: &mut Context<Self>) {
         self.list_do(cx, |list, cx| list.close_all_groups(cx));
-        self.persist(cx);
+        self.persist_soon(cx);
     }
 
     pub fn open_all_groups(&mut self, _: &OpenAllGroups, _: &mut Window, cx: &mut Context<Self>) {
         self.list_do(cx, |list, cx| list.open_all_groups(cx));
-        self.persist(cx);
+        self.persist_soon(cx);
     }
 
     // Moving in the list.
@@ -3027,7 +3112,7 @@ impl Workspace {
         self.sync_mascot(cx);
         self.leave_hidden_sidebar(window, cx);
         cx.notify();
-        self.persist(cx);
+        self.persist_soon(cx);
     }
 
     /// Hides the sidebar when the window gets narrower than
@@ -3136,7 +3221,7 @@ impl Workspace {
                 cx.notify();
             }
         });
-        self.persist(cx);
+        self.persist_soon(cx);
     }
 
     fn sidebar_top(&mut self, _: &SidebarTop, _: &mut Window, cx: &mut Context<Self>) {
@@ -3237,12 +3322,25 @@ impl Workspace {
 
     fn apply_hide_closed(&mut self, cx: &mut Context<Self>) {
         let after = self.hide_closed.then_some(self.hide_closed_days);
-        let selected = self.selected_issue(cx);
-        self.list_do(cx, |list, cx| {
-            list.hide_closed_after = after;
-            list.reload(selected, cx);
-        });
+        self.list
+            .update(cx, |list, _| list.hide_closed_after = after);
+        if self.stepping {
+            // LLM-652: a held stepper rebuilds the list once it rests.
+            self.hide_closed_soon = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SAVE_FRAME_AFTER).await;
+                this.update(cx, |this, cx| this.reload_hidden_closed(cx))
+                    .ok();
+            }));
+        } else {
+            self.reload_hidden_closed(cx);
+        }
         self.persist(cx);
+    }
+
+    fn reload_hidden_closed(&mut self, cx: &mut Context<Self>) {
+        self.hide_closed_soon = None;
+        let selected = self.selected_issue(cx);
+        self.list_do(cx, |list, cx| list.reload(selected, cx));
     }
 
     pub fn set_vim_editor(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -4863,18 +4961,16 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Cmd-plus and Cmd-minus repeat while held, so they save once they
+    /// rest (LLM-652).
     fn zoom_in(&mut self, _: &app_menus::ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_zoom(
-            crate::shell::theme::zoom_step(crate::shell::theme::zoom(cx), true),
-            cx,
-        );
+        let level = crate::shell::theme::zoom_step(crate::shell::theme::zoom(cx), true);
+        self.stepping(|this| this.set_zoom(level, cx));
     }
 
     fn zoom_out(&mut self, _: &app_menus::ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
-        self.set_zoom(
-            crate::shell::theme::zoom_step(crate::shell::theme::zoom(cx), false),
-            cx,
-        );
+        let level = crate::shell::theme::zoom_step(crate::shell::theme::zoom(cx), false);
+        self.stepping(|this| this.set_zoom(level, cx));
     }
 
     fn zoom_reset(&mut self, _: &app_menus::ZoomReset, _: &mut Window, cx: &mut Context<Self>) {

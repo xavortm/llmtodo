@@ -586,7 +586,13 @@ impl BackgroundEditor {
         }
         .clamp(0, i64::from(key.max())) as u32;
         if next as i64 != now {
-            self.set(slot, key.key(), Some(key.value(next)), window, cx);
+            // LLM-652: a held step saves once it rests.
+            let event = ViewEvent::SetBackground {
+                slot,
+                key: key.key(),
+                value: Some(key.value(next)),
+            };
+            self.write(ViewEvent::Step(Box::new(event)), window, cx);
         }
         // The − and + buttons focus the field, and `sync` leaves a focused
         // field alone so typing is not overwritten. A step is not typing,

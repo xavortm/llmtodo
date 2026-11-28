@@ -570,3 +570,33 @@ fn touch_store(view: &Entity<Workspace>, cx: &mut TestAppContext) {
         this.receive_issue(issue, cx);
     });
 }
+
+/// LLM-652: the claim timers' clock stops while the window is hidden, and
+/// catches up at once when it shows again.
+#[gpui_kit::test]
+fn the_clock_stops_while_the_window_is_hidden(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let ticks = |cx: &TestAppContext| cx.read(|cx| view.read(cx).clock_ticks());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    cx.run_until_parked();
+    let before = ticks(cx);
+    assert!(before >= 1, "the clock ticks while shown");
+
+    cx.simulate_window_visibility_change(handle, WindowVisibility::Hidden);
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| view.read(cx).clock_running()));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(120));
+    cx.run_until_parked();
+    assert_eq!(ticks(cx), before, "nothing ticks while hidden");
+
+    cx.simulate_window_visibility_change(handle, WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert!(cx.read(|cx| view.read(cx).clock_running()));
+    assert_eq!(ticks(cx), before + 1, "it catches up at once");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(16));
+    cx.run_until_parked();
+    assert_eq!(ticks(cx), before + 2);
+}

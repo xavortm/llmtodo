@@ -317,6 +317,10 @@ fn a_new_window_opens_on_its_own_tracker(cx: &mut TestAppContext) {
         })
     })
     .unwrap();
+    // LLM-652: a repeatable change saves once it rests.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     let saved = store.load();
     assert_eq!(saved.sort, "status", "the settings were saved");
     let (_, view) = open_window(saved, cx);

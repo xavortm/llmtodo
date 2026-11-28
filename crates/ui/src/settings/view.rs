@@ -400,11 +400,17 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// A change that repeats, which saves once the steps rest (LLM-652).
+    fn step_to(&mut self, event: ViewEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.write(ViewEvent::Step(Box::new(event)), window, cx);
+    }
+
     fn apply_typed_days(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(days) = self.days.read(cx).value().parse::<u32>() else {
             return;
         };
-        self.write(ViewEvent::SetHideClosedDays(days), window, cx);
+        // Each digit is a step: typing 12 passes through 1.
+        self.step_to(ViewEvent::SetHideClosedDays(days), window, cx);
     }
 
     /// Replaces an empty or out-of-range entry with the value in use.
@@ -455,21 +461,21 @@ impl SettingsView {
                     values.hide_closed_days.saturating_sub(1)
                 }
                 .min(MAX_HIDE_DAYS);
-                self.write(ViewEvent::SetHideClosedDays(days), window, cx);
+                self.step_to(ViewEvent::SetHideClosedDays(days), window, cx);
                 self.show_saved_days(window, cx);
             }
             Row::Zoom => {
                 let level = theme::zoom_step(theme::zoom(cx), up);
-                self.write(ViewEvent::SetZoom(level), window, cx);
+                self.step_to(ViewEvent::SetZoom(level), window, cx);
                 self.show_zoom(window, cx);
             }
             Row::Theme => {
                 let next = theme::color_theme(cx).next(up);
-                self.write(ViewEvent::SetColorTheme(next), window, cx);
+                self.step_to(ViewEvent::SetColorTheme(next), window, cx);
             }
             Row::Appearance => {
                 let next = theme::appearance(cx).step(up);
-                self.write(ViewEvent::SetAppearance(next), window, cx);
+                self.step_to(ViewEvent::SetAppearance(next), window, cx);
             }
             _ => {}
         }
