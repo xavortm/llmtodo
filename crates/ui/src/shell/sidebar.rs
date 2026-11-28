@@ -475,9 +475,11 @@ impl Render for Sidebar {
         let hover = theme.list_hover;
         let pressed = crate::shell::theme::row_pressed(theme);
         let active_hover = crate::shell::theme::selection_hover(theme);
-        // Like the list: the active row is a filled background, drawn
-        // fainter while focus is elsewhere. No left border: the owner's rule.
-        let active_bg = crate::shell::theme::selection_bg(theme, focused);
+        // The active row is a filled background, drawn fainter while focus
+        // is elsewhere. No left border: the owner's rule. The fill is a
+        // neutral gray, not the list's selection color, so a window shader
+        // behind the sidebar does not wash it out (LLM-654).
+        let active_bg = crate::shell::theme::sidebar_selection_bg(theme, focused);
         // The Locked badge's yellow, so both mean an agent works there.
         let (locked_fill, _) = crate::shell::theme::locked_badge(theme);
         let mut column = v_flex()
