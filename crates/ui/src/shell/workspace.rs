@@ -114,6 +114,11 @@ pub(crate) struct Flash {
 pub(crate) const FLASH_FOR: std::time::Duration = std::time::Duration::from_millis(1200);
 /// How long issues must stay unchanged before a saved view is read again.
 const VIEW_REFRESH_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long the selection must rest before the task it stopped on loads
+/// from the server, after a first step that loaded at once (LLM-643).
+/// Holding Down repeats faster than this, so the tasks passed on the way
+/// never ask the server.
+pub(crate) const LOAD_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// What the status bar says while the conflict view is open.
 fn conflict_help(key: &str) -> String {
@@ -389,6 +394,14 @@ pub struct Workspace {
     dock_bounces: usize,
     /// The task whose history was asked for last, so each open asks once.
     history_for: Option<IssueId>,
+    /// The task whose history went to the server last. It trails
+    /// `history_for` while the selection moves (LLM-643).
+    history_asked: Option<IssueId>,
+    /// Runs while the selection moves. A step that finds it running only
+    /// restarts it, and the task the selection rests on loads when it ends.
+    load_gate: Option<gpui_kit::Task<()>>,
+    /// A step came while the gate ran, so its end loads the open task.
+    load_owed: bool,
     /// Set while this machine is not the primary copy: the host that holds
     /// the sync lock, if the server knows it.
     not_primary: Option<Option<SharedString>>,
@@ -667,8 +680,14 @@ impl Workspace {
                 let open = task.read(cx).detail().map(|d| d.issue);
                 if open != this.history_for {
                     this.history_for = open;
+                    if open != this.history_asked {
+                        // An answer for the task asked last is dropped now
+                        // that another one shows, so coming back to that
+                        // task asks again. So does a task opened again.
+                        this.history_asked = None;
+                    }
                     this.request(backend::Request::Open { id: open });
-                    this.request_history(cx);
+                    this.load_soon(cx);
                     this.show_sessions(cx);
                 }
             }),
@@ -802,6 +821,9 @@ impl Workspace {
             view_refresh: None,
             not_primary: None,
             history_for: None,
+            history_asked: None,
+            load_gate: None,
+            load_owed: false,
             views: ViewHistory::default(),
             questions_seen: None,
             #[cfg(test)]
@@ -1014,6 +1036,9 @@ impl Workspace {
         self.doc_stale = false;
         self.not_primary = None;
         self.history_for = None;
+        self.history_asked = None;
+        self.load_gate = None;
+        self.load_owed = false;
         self.views = ViewHistory::default();
         self.view_refresh = None;
         self.task.update(cx, |task, cx| task.close(cx));
@@ -1137,7 +1162,7 @@ impl Workspace {
             self.list_do(cx, |list, cx| list.select(row, cx));
         }
         self.task.update(cx, |task, cx| task.show(id, cx));
-        self.fetch_open_details(cx);
+        self.load_open_task(cx);
     }
 
     /// Shows the open owner questions on the Dock icon, and bounces it when
@@ -1265,9 +1290,54 @@ impl Workspace {
         });
         let selected = self.list.read(cx).selected_issue();
         self.task.update(cx, |task, cx| task.follow(selected, cx));
-        self.fetch_open_details(cx);
+        self.load_after_step(cx);
         cx.notify();
         out
+    }
+
+    /// A step of the selection with a task open loads it from the server,
+    /// unless the selection is on the move: then the task it rests on
+    /// loads once it settles. The first step loads at once, so one press
+    /// or click never waits (LLM-643).
+    fn load_after_step(&mut self, cx: &mut Context<Self>) {
+        if self.task.read(cx).detail().is_none() {
+            return;
+        }
+        if self.load_gate.is_some() {
+            self.load_owed = true;
+        } else {
+            self.load_open_task(cx);
+        }
+        self.load_gate = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOAD_SETTLE).await;
+            this.update(cx, |this, cx| {
+                this.load_gate = None;
+                if std::mem::take(&mut this.load_owed) {
+                    this.load_open_task(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Loads the open task now, or when the selection settles, if it moves.
+    fn load_soon(&mut self, cx: &mut Context<Self>) {
+        if self.load_gate.is_some() {
+            self.load_owed = true;
+        } else {
+            self.load_open_task(cx);
+        }
+    }
+
+    /// Asks the server for what the open task lacks: its text and git
+    /// panel, and its history when no ask for it went out yet.
+    fn load_open_task(&mut self, cx: &mut Context<Self>) {
+        self.fetch_open_details(cx);
+        let open = self.task.read(cx).detail().map(|d| d.issue);
+        if open.is_some() && open != self.history_asked {
+            self.history_asked = open;
+            self.request_history(open, cx);
+        }
     }
 
     /// The store may lack issues and views the server has: it holds a
@@ -1501,7 +1571,9 @@ impl Workspace {
         if refilter {
             self.list_do(cx, |list, cx| list.refilter(cx));
         } else {
-            self.fetch_open_details(cx);
+            // While the selection moves, an answer for a task passed on
+            // the way must not ask for the task selected now (LLM-643).
+            self.load_soon(cx);
         }
     }
 
@@ -2686,7 +2758,7 @@ impl Workspace {
             self.list_do(cx, |list, cx| list.select(row, cx));
         }
         self.task.update(cx, |task, cx| task.show(id, cx));
-        self.fetch_open_details(cx);
+        self.load_open_task(cx);
         self.message = format!("Opened {key}").into();
         cx.notify();
     }
@@ -2712,6 +2784,8 @@ impl Workspace {
                     list.select(row, cx);
                 });
                 self.open_selected(cx);
+                // A click is deliberate: it never waits for a step gate.
+                self.load_open_task(cx);
             }
             // A mark click selects the row but keeps the open task, so a
             // run of clicks does not reload the right panel.
@@ -2758,7 +2832,7 @@ impl Workspace {
             return;
         }
         self.task.update(cx, |task, cx| task.show(id, cx));
-        self.fetch_open_details(cx);
+        self.load_open_task(cx);
         cx.notify();
     }
 
@@ -2782,7 +2856,7 @@ impl Workspace {
             self.save_editor(cx);
         }
         self.task.update(cx, |task, cx| task.show(id, cx));
-        self.fetch_open_details(cx);
+        self.load_open_task(cx);
         cx.notify();
     }
 
@@ -3180,9 +3254,8 @@ impl Workspace {
 
     /// Asks for the open task's history. Without a server, as in tests on
     /// demo data, there is none, and the task view has no Activity tab.
-    fn request_history(&self, cx: &App) {
-        let Some(key) = self
-            .history_for
+    fn request_history(&self, id: Option<IssueId>, cx: &App) {
+        let Some(key) = id
             .and_then(|id| self.store.read(cx).get(id))
             .map(|i| i.key.to_string())
         else {
@@ -3560,7 +3633,7 @@ impl Workspace {
         self.list_do(cx, |list, cx| list.select(row, cx));
         if open {
             self.task.update(cx, |task, cx| task.show(id, cx));
-            self.fetch_open_details(cx);
+            self.load_open_task(cx);
         }
     }
 
@@ -4176,7 +4249,7 @@ impl Workspace {
                 }
                 self.task.update(cx, |task, cx| task.show(id, cx));
                 self.set_tab(tab, cx);
-                self.fetch_open_details(cx);
+                self.load_open_task(cx);
             }
             None => self.task.update(cx, |task, cx| task.close(cx)),
         }
@@ -4298,7 +4371,7 @@ impl Workspace {
         }
         if !self.editing(cx) {
             self.task.update(cx, |task, cx| task.show(id, cx));
-            self.fetch_open_details(cx);
+            self.load_open_task(cx);
         }
         self.focus_list(window, cx);
         cx.notify();
