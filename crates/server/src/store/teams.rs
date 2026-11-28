@@ -159,6 +159,29 @@ pub async fn team_row(conn: &mut Conn, r: &str) -> ApiResult<TeamRow> {
     .ok_or_else(|| ApiError::not_found("team", r))
 }
 
+/// The IDs of teams named by key or ID, in the order of `refs`, in one
+/// statement. Matches as [`team_row`] does, and fails on the first ref that
+/// names no team (LLM-651).
+pub async fn team_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<String>> {
+    let trimmed: Vec<&str> = refs.iter().map(|r| r.trim()).collect();
+    let found: Vec<(String, String)> = backend::query_as(
+        "SELECT r.value, t.id FROM json_each(?) r JOIN teams t ON t.id = r.value OR t.key = r.value COLLATE NOCASE",
+    )
+    .bind(serde_json::to_string(&trimmed)?)
+    .fetch_all(&mut *conn)
+    .await?;
+    refs.iter()
+        .zip(&trimmed)
+        .map(|(r, t)| {
+            found
+                .iter()
+                .find(|(v, _)| v == t)
+                .map(|(_, id)| id.clone())
+                .ok_or_else(|| ApiError::not_found("team", r))
+        })
+        .collect()
+}
+
 pub async fn team_rows(conn: &mut Conn) -> ApiResult<Vec<TeamRow>> {
     Ok(
         backend::query_as::<TeamRow>(crate::sql!("SELECT {TEAM_COLS} FROM teams ORDER BY key"))

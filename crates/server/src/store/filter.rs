@@ -5,20 +5,22 @@ use crate::store::backend::{Conn, QueryBuilder};
 use llmtodo_api_types::{Actor, IssueFilter};
 
 use crate::error::ApiResult;
-use crate::store::{actors, labels};
+use crate::store::actors;
 
 use super::issues::analyzing_cutoff;
 
 /// Pushes every condition of `f`. The query must name the issue `i` and its
-/// status `s`.
+/// status `s`. `label_ids` are the labels of `f`, resolved by the caller
+/// beside its other names (LLM-651).
 pub async fn push(
     b: &mut QueryBuilder,
     conn: &mut Conn,
     me: &Actor,
     f: &IssueFilter,
+    label_ids: &[String],
 ) -> ApiResult<()> {
     push_status(b, f)?;
-    push_labels(b, conn, f).await?;
+    push_labels(b, label_ids);
     push_assignee(b, conn, me, f).await?;
     push_llm_status(b, f);
     Ok(())
@@ -45,12 +47,10 @@ fn push_status(b: &mut QueryBuilder, f: &IssueFilter) -> ApiResult<()> {
     Ok(())
 }
 
-async fn push_labels(b: &mut QueryBuilder, conn: &mut Conn, f: &IssueFilter) -> ApiResult<()> {
-    for l in &f.labels {
-        let label = labels::resolve(conn, l).await?;
-        b.push(" AND EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id AND il.label_id = ").push_bind(label.id).push(")");
+fn push_labels(b: &mut QueryBuilder, label_ids: &[String]) {
+    for id in label_ids {
+        b.push(" AND EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id AND il.label_id = ").push_bind(id.clone()).push(")");
     }
-    Ok(())
 }
 
 async fn push_assignee(

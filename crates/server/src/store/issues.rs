@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::store::backend::Row as DbRow;
-use crate::store::backend::{Backend, Conn, QueryBuilder};
+use crate::store::backend::{Backend, Conn, Pool, QueryBuilder};
 use base64::Engine;
 use llmtodo_api_types::{
     ANALYZING_EXPIRY_SECS, Actor, AnalyzingSummary, ClaimSummary, Issue, IssueKey, IssueLink,
@@ -236,16 +236,38 @@ pub struct Lookup {
 impl Lookup {
     pub async fn load(conn: &mut Conn) -> ApiResult<Self> {
         if let Some(pool) = conn.read_pool() {
-            let (statuses, actors) = tokio::try_join!(
-                async { teams::status_map(&mut pool.acquire().await?).await },
-                async { actors::all(&mut pool.acquire().await?).await },
-            )?;
-            return Ok(Self { statuses, actors });
+            return Self::load_from(&pool).await;
         }
         Ok(Self {
             statuses: teams::status_map(conn).await?,
             actors: actors::all(conn).await?,
         })
+    }
+
+    /// Loads both parts at once on connections of `pool`. A read starts it
+    /// beside its first query, so it costs no round trip of its own
+    /// (LLM-651).
+    pub async fn load_from(pool: &Pool) -> ApiResult<Self> {
+        let (statuses, actors) = tokio::try_join!(
+            async { teams::status_map(&mut pool.acquire().await?).await },
+            async { actors::all(&mut pool.acquire().await?).await },
+        )?;
+        Ok(Self { statuses, actors })
+    }
+
+    /// Runs `first` on `conn` and loads the lookup at the same time, on
+    /// Postgres outside a transaction. Elsewhere it runs them in turn.
+    pub async fn beside<T>(
+        conn: &mut Conn,
+        first: impl AsyncFnOnce(&mut Conn) -> ApiResult<T>,
+    ) -> ApiResult<(T, Self)> {
+        match conn.read_pool() {
+            Some(pool) => tokio::try_join!(first(conn), Self::load_from(&pool)),
+            None => {
+                let t = first(conn).await?;
+                Ok((t, Self::load(conn).await?))
+            }
+        }
     }
 }
 
@@ -708,10 +730,15 @@ fn push_matches(
 /// Pushes the start of the two nested selects. The inner query filters. The
 /// outer one pages by the sort keys, so a write between two pages never
 /// shifts the rows after the cursor.
-fn push_select(b: &mut QueryBuilder, keys: &[SortKey], ranked: bool, trashed: bool) {
+/// With `total`, each row also carries the count of every matched row,
+/// before paging (LLM-651).
+fn push_select(b: &mut QueryBuilder, keys: &[SortKey], ranked: bool, trashed: bool, total: bool) {
     b.push("SELECT id, score");
     for n in 0..keys.len() {
         b.push(format_args!(", k{n}"));
+    }
+    if total {
+        b.push(", count(*) OVER () AS total");
     }
     b.push(" FROM (SELECT i.id AS id, ");
     b.push(if ranked { SCORE } else { "NULL" });
@@ -734,9 +761,10 @@ async fn push_filters(
     me: &Actor,
     q: &IssueQuery,
 ) -> ApiResult<()> {
+    let refs = Refs::resolve(conn, q).await?;
     push_key_filter(b, q)?;
-    push_org_filters(b, conn, q).await?;
-    filter::push(b, conn, me, &q.filter).await?;
+    push_org_filters(b, &refs)?;
+    filter::push(b, conn, me, &q.filter, &refs.labels).await?;
     push_link_filters(b, conn, q).await?;
     push_waiting_on(b, q)?;
     if let Some(d) = &q.depends_on {
@@ -800,23 +828,99 @@ fn push_key_filter(b: &mut QueryBuilder, q: &IssueQuery) -> ApiResult<()> {
     Ok(())
 }
 
-async fn push_org_filters(b: &mut QueryBuilder, conn: &mut Conn, q: &IssueQuery) -> ApiResult<()> {
-    if !q.teams.is_empty() {
-        let mut ids = Vec::new();
-        for t in &q.teams {
-            ids.push(teams::team_row(conn, t).await?.id);
-        }
+/// The team, project and label IDs a query names. Each list resolves in
+/// one statement, and on Postgres the lists resolve at once on their own
+/// connections (LLM-651).
+struct Refs {
+    teams: Vec<String>,
+    projects: Vec<String>,
+    labels: Vec<String>,
+}
+
+impl Refs {
+    async fn resolve(conn: &mut Conn, q: &IssueQuery) -> ApiResult<Self> {
+        let labels_of = async |c: &mut Conn| -> ApiResult<Vec<String>> {
+            let all = crate::store::labels::all(c).await?;
+            q.filter
+                .labels
+                .iter()
+                .map(|l| crate::store::labels::resolve_in(&all, l).map(|l| l.id))
+                .collect()
+        };
+        let lists = [
+            !q.teams.is_empty(),
+            !q.projects.is_empty(),
+            !q.filter.labels.is_empty(),
+        ];
+        let pool = match lists.iter().filter(|x| **x).count() {
+            0 => {
+                return Ok(Self {
+                    teams: Vec::new(),
+                    projects: Vec::new(),
+                    labels: Vec::new(),
+                });
+            }
+            1 => None,
+            _ => conn.read_pool(),
+        };
+        // Every list finishes before the errors are read, so a query with
+        // several bad names fails on the same one each time.
+        let (teams, projects, labels) = match pool {
+            Some(pool) => {
+                let c = || async { pool.acquire().await.map_err(ApiError::from) };
+                tokio::join!(
+                    async {
+                        match lists[0] {
+                            true => teams::team_ids(&mut c().await?, &q.teams).await,
+                            false => Ok(Vec::new()),
+                        }
+                    },
+                    async {
+                        match lists[1] {
+                            true => projects::resolve_ids(&mut c().await?, &q.projects).await,
+                            false => Ok(Vec::new()),
+                        }
+                    },
+                    async {
+                        match lists[2] {
+                            true => labels_of(&mut c().await?).await,
+                            false => Ok(Vec::new()),
+                        }
+                    },
+                )
+            }
+            None => (
+                match lists[0] {
+                    true => teams::team_ids(conn, &q.teams).await,
+                    false => Ok(Vec::new()),
+                },
+                match lists[1] {
+                    true => projects::resolve_ids(conn, &q.projects).await,
+                    false => Ok(Vec::new()),
+                },
+                match lists[2] {
+                    true => labels_of(conn).await,
+                    false => Ok(Vec::new()),
+                },
+            ),
+        };
+        Ok(Self {
+            teams: teams?,
+            projects: projects?,
+            labels: labels?,
+        })
+    }
+}
+
+fn push_org_filters(b: &mut QueryBuilder, refs: &Refs) -> ApiResult<()> {
+    if !refs.teams.is_empty() {
         b.push(" AND i.team_id IN (SELECT value FROM json_each(")
-            .push_bind(serde_json::to_string(&ids)?)
+            .push_bind(serde_json::to_string(&refs.teams)?)
             .push("))");
     }
-    if !q.projects.is_empty() {
-        let mut ids = Vec::new();
-        for p in &q.projects {
-            ids.push(projects::resolve(conn, p).await?.id);
-        }
+    if !refs.projects.is_empty() {
         b.push(" AND i.project_id IN (SELECT value FROM json_each(")
-            .push_bind(serde_json::to_string(&ids)?)
+            .push_bind(serde_json::to_string(&refs.projects)?)
             .push("))");
     }
     Ok(())
@@ -892,25 +996,38 @@ fn push_page(b: &mut QueryBuilder, keys: &[SortKey], after: Option<&Cursor>) -> 
     Ok(())
 }
 
-/// Runs an issue query. Returns IDs, scores and the next cursor.
-pub async fn query(
-    conn: &mut Conn,
-    me: &Actor,
-    q: &IssueQuery,
-) -> ApiResult<(Vec<(String, Option<f64>)>, Option<String>)> {
-    let (mut b, keys, limit) = build_query(conn, me, q, "", true).await?;
+/// One page of an issue query.
+pub struct Found {
+    /// IDs and scores, in the query's order.
+    pub items: Vec<(String, Option<f64>)>,
+    pub next: Option<String>,
+    /// How many issues all pages hold, when the query asked for it on its
+    /// first page.
+    pub total: Option<u64>,
+}
+
+/// Runs an issue query. The first page with `with_total` counts every match
+/// in the same statement, so the count costs no second round trip and no
+/// second pass over the filters (LLM-651).
+pub async fn query(conn: &mut Conn, me: &Actor, q: &IssueQuery) -> ApiResult<Found> {
+    let with_total = q.with_total && q.cursor.is_none();
+    let (mut b, keys, limit) = build_query(conn, me, q, "", true, with_total).await?;
     let rows: Vec<DbRow> = b.build().fetch_all(&mut *conn).await?;
+    let total = match rows.first() {
+        Some(r) if with_total => Some(r.try_get::<i64>("total")?.max(0) as u64),
+        _ => with_total.then_some(0),
+    };
     let more = rows.len() as i64 > limit;
     let rows = &rows[..rows.len().min(limit as usize)];
     let next = match rows.last() {
         Some(last) if more => Some(Cursor::of(last, &keys)?.encode()),
         _ => None,
     };
-    let mut found: Vec<(String, Option<f64>)> = Vec::with_capacity(rows.len());
+    let mut items: Vec<(String, Option<f64>)> = Vec::with_capacity(rows.len());
     for r in rows {
-        found.push((r.try_get("id")?, r.try_get("score")?));
+        items.push((r.try_get("id")?, r.try_get("score")?));
     }
-    Ok((found, next))
+    Ok(Found { items, next, total })
 }
 
 /// The IDs of every issue a query matches, in the query's order, in one SQL
@@ -921,35 +1038,23 @@ pub async fn query_ids(conn: &mut Conn, me: &Actor, q: &IssueQuery) -> ApiResult
         limit: None,
         ..q.clone()
     };
-    let (mut b, _, _) = build_query(conn, me, &q, "", false).await?;
+    let (mut b, _, _) = build_query(conn, me, &q, "", false, false).await?;
     let rows: Vec<DbRow> = b.build().fetch_all(&mut *conn).await?;
     rows.iter()
         .map(|r| r.try_get("id").map_err(Into::into))
         .collect()
 }
 
-/// How many issues a query matches on all its pages, in one statement
-/// (LLM-470). It reads no cursor and no limit.
-pub async fn count(conn: &mut Conn, me: &Actor, q: &IssueQuery) -> ApiResult<u64> {
-    let q = IssueQuery {
-        cursor: None,
-        limit: None,
-        ..q.clone()
-    };
-    let (mut b, _, _) = build_query(conn, me, &q, "SELECT count(*) FROM (", false).await?;
-    b.push(") AS matched");
-    let n: i64 = b.build_query_scalar().fetch_one(&mut *conn).await?;
-    Ok(n.max(0) as u64)
-}
-
 /// Builds the SQL of an issue query after `prefix`. Returns it with the sort
-/// keys and the page size. Without `paged`, the SQL has no limit.
+/// keys and the page size. Without `paged`, the SQL has no limit. With
+/// `total`, each row carries the count of every match.
 async fn build_query(
     conn: &mut Conn,
     me: &Actor,
     q: &IssueQuery,
     prefix: &str,
     paged: bool,
+    total: bool,
 ) -> ApiResult<(QueryBuilder, Vec<SortKey>, i64)> {
     let (ranked_text, ranked_similar) = search_terms(q)?;
     let mut b: QueryBuilder = QueryBuilder::new(prefix);
@@ -967,7 +1072,7 @@ async fn build_query(
     {
         return Err(ApiError::bad_request("bad cursor"));
     }
-    push_select(&mut b, &keys, ranked, q.trashed);
+    push_select(&mut b, &keys, ranked, q.trashed, total);
     push_filters(&mut b, conn, me, q).await?;
     if ranked {
         b.push(" AND i.id IN (SELECT issue_id FROM fts)");
@@ -1578,7 +1683,7 @@ mod tests {
         me: &llmtodo_api_types::Actor,
         q: IssueQuery,
     ) -> String {
-        let (mut b, _, _) = super::build_query(c, me, &q, "EXPLAIN QUERY PLAN ", true)
+        let (mut b, _, _) = super::build_query(c, me, &q, "EXPLAIN QUERY PLAN ", true, false)
             .await
             .unwrap();
         let rows = b.build().fetch_all(&mut *c).await.unwrap();
