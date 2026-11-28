@@ -1827,6 +1827,8 @@ struct Pending {
     children_of: BTreeSet<String>,
     /// Statuses, labels, teams, projects or views changed.
     catalog: bool,
+    /// Only documents changed. A catalog read already covers them.
+    documents: bool,
     reload: bool,
     /// The keys in `keys` that only the echo of the app's own writes put
     /// there. See [`State::is_echo`].
@@ -1856,16 +1858,17 @@ impl Pending {
                 }
             }
             // Statuses, labels and teams change how every issue shows.
-            // Projects, saved views and documents change the sidebar.
+            // Projects and saved views change the sidebar.
             (
                 None,
                 EntityType::Team
                 | EntityType::Status
                 | EntityType::Label
                 | EntityType::Project
-                | EntityType::View
-                | EntityType::Document,
+                | EntityType::View,
             ) => self.catalog = true,
+            // A document changes only the documents list (LLM-651).
+            (None, EntityType::Document) => self.documents = true,
             _ => {}
         }
     }
@@ -1884,6 +1887,7 @@ impl Pending {
             && self.dependents_of.is_empty()
             && self.children_of.is_empty()
             && !self.catalog
+            && !self.documents
             && !self.reload
     }
 
@@ -1902,6 +1906,7 @@ impl Pending {
         self.dependents_of.extend(other.dependents_of);
         self.children_of.extend(other.children_of);
         self.catalog |= other.catalog;
+        self.documents |= other.documents;
         self.reload |= other.reload;
     }
 }
@@ -1930,7 +1935,7 @@ async fn catch_up(client: &Client, after: i64, pending: &mut Pending) -> Result<
     .map_err(|e| e.to_string())
 }
 
-/// Tests: how many details, git runs and history reads the thread made, by
+/// Tests: how many details, git runs, history and catalog reads the thread made, by
 /// server URL, so parallel tests each count their own (LLM-650).
 #[cfg(test)]
 pub(crate) mod counts {
@@ -1945,6 +1950,10 @@ pub(crate) mod counts {
         pub git: u32,
         /// History reads.
         pub history: u32,
+        /// Whole catalog reads: teams, labels, projects, views, documents.
+        pub catalog: u32,
+        /// Reads of the documents list alone.
+        pub documents: u32,
     }
 
     static COUNTS: Mutex<Option<HashMap<String, Counts>>> = Mutex::new(None);
@@ -1987,6 +1996,7 @@ async fn flush(
         snapshot(client, events, cache).await?;
         pending.reload = false;
         pending.catalog = false;
+        pending.documents = false;
         // The snapshot settles every other key. The owed ones still need
         // their text, so they refresh below.
         pending.keys = pending.owed.clone();
@@ -1997,6 +2007,11 @@ async fn flush(
     if pending.catalog {
         catalog(client, events, project_writes).await?;
         pending.catalog = false;
+        pending.documents = false;
+    }
+    if pending.documents {
+        documents(client, events, project_writes).await?;
+        pending.documents = false;
     }
     // An order change gives the parent's sub-issues new steps, depths and
     // open blockers. Each one then refreshes like a touched issue, and the
@@ -2231,6 +2246,8 @@ async fn query_counted(
 }
 
 async fn catalog_data(client: &Client) -> llmtodo_client::Result<CatalogData> {
+    #[cfg(test)]
+    counts::bump(client, |c| c.catalog += 1);
     let (teams, labels, projects, views, documents) = tokio::try_join!(
         client.teams(),
         client.labels(),
@@ -2239,14 +2256,51 @@ async fn catalog_data(client: &Client) -> llmtodo_client::Result<CatalogData> {
         client.documents(None, false, None),
     )?;
     remember_folders(client, &projects);
-    Ok(CatalogData {
+    let data = CatalogData {
         teams,
         labels,
         projects,
         views,
         documents,
         project_writes: 0,
-    })
+    };
+    remember_catalog(client, &data);
+    Ok(data)
+}
+
+/// The catalog this process read last, by server URL. A change to
+/// documents alone then reads only the documents (LLM-651).
+static CATALOGS: std::sync::Mutex<Option<std::collections::HashMap<String, CatalogData>>> =
+    std::sync::Mutex::new(None);
+
+fn remember_catalog(client: &Client, data: &CatalogData) {
+    if let Ok(mut all) = CATALOGS.lock() {
+        all.get_or_insert_with(Default::default)
+            .insert(client.base_url().to_string(), data.clone());
+    }
+}
+
+fn known_catalog(client: &Client) -> Option<CatalogData> {
+    let all = CATALOGS.lock().ok()?;
+    all.as_ref()?.get(client.base_url()).cloned()
+}
+
+/// Sends the catalog with fresh documents. With no catalog read yet, it
+/// reads the whole catalog.
+async fn documents(client: &Client, events: &Events, project_writes: u64) -> Result<(), String> {
+    let Some(mut data) = known_catalog(client) else {
+        return catalog(client, events, project_writes).await;
+    };
+    #[cfg(test)]
+    counts::bump(client, |c| c.documents += 1);
+    data.documents = client
+        .documents(None, false, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    remember_catalog(client, &data);
+    data.project_writes = project_writes;
+    send(events, Event::Catalog(Box::new(data)));
+    Ok(())
 }
 
 /// Each project's local folder, by server URL and then project slug, from
