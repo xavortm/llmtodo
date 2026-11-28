@@ -1569,7 +1569,9 @@ impl Workspace {
         if refilter {
             self.list_do(cx, |list, cx| list.refilter(cx));
         } else {
-            self.fetch_open_details(cx);
+            // While the selection moves, an answer for a task passed on
+            // the way must not ask for the task selected now (LLM-643).
+            self.load_soon(cx);
         }
     }
 
@@ -2780,6 +2782,8 @@ impl Workspace {
                     list.select(row, cx);
                 });
                 self.open_selected(cx);
+                // A click is deliberate: it never waits for a step gate.
+                self.load_open_task(cx);
             }
             // A mark click selects the row but keeps the open task, so a
             // run of clicks does not reload the right panel.

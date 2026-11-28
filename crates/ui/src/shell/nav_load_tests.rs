@@ -118,3 +118,74 @@ fn one_step_loads_at_once(cx: &mut TestAppContext) {
     assert!(fetched.is_empty(), "{fetched:?}");
     assert_eq!(history, [back]);
 }
+
+/// Key repeat at 40 ms, down and back up, for longer than `LOAD_SETTLE`
+/// in all. The answer for the first task arrives mid-hold, as it does from
+/// a real server, and must not ask for the task selected then.
+#[gpui_kit::test]
+fn a_held_key_with_answers_arriving_loads_only_where_it_stops(cx: &mut TestAppContext) {
+    let repeat = std::time::Duration::from_millis(40);
+    let (handle, view, mut requests) = open(cx);
+    press(handle, &["enter"], cx);
+    settle(cx);
+    loads(&mut requests);
+
+    let mut fetched_on_the_way = Vec::new();
+    let mut history_on_the_way = Vec::new();
+    let mut first = String::new();
+    for (ix, key) in ["j", "j", "j", "j", "k", "k", "j", "j"].iter().enumerate() {
+        press(handle, &[key], cx);
+        if ix == 1 {
+            // The first step's answer arrives a step later, while the key
+            // is still held, as a round trip to a real server does.
+            view.update(cx, |this, cx| {
+                let issue = this.issue_by_key(&first, cx).clone();
+                this.upsert_issue(issue, cx);
+            });
+        }
+        let (fetched, history) = loads(&mut requests);
+        if ix == 0 {
+            // The first step loads at once.
+            assert_eq!(fetched.len(), 1, "{fetched:?}");
+            assert_eq!(history.len(), 1, "{history:?}");
+            first = fetched[0].clone();
+        } else {
+            fetched_on_the_way.extend(fetched);
+            history_on_the_way.extend(history);
+        }
+        cx.executor().advance_clock(repeat);
+        cx.run_until_parked();
+    }
+    let (fetched, history) = loads(&mut requests);
+    fetched_on_the_way.extend(fetched);
+    history_on_the_way.extend(history);
+    assert!(fetched_on_the_way.is_empty(), "{fetched_on_the_way:?}");
+    assert!(history_on_the_way.is_empty(), "{history_on_the_way:?}");
+
+    let stop = open_key(&view, cx);
+    settle(cx);
+    let (fetched, history) = loads(&mut requests);
+    assert_eq!(fetched, std::slice::from_ref(&stop));
+    assert_eq!(history, [stop]);
+}
+
+/// A click right after a step loads at once: it never waits for the gate.
+#[gpui_kit::test]
+fn a_click_after_a_step_loads_at_once(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    press(handle, &["enter"], cx);
+    settle(cx);
+    press(handle, &["j"], cx);
+    loads(&mut requests);
+
+    let id = cx.read(|cx| view.read(cx).issue_by_key("LLM-105", cx).id);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.click_row(id, crate::issues::list::RowClick::Plain, window, cx)
+        });
+    })
+    .unwrap();
+    let (fetched, history) = loads(&mut requests);
+    assert_eq!(fetched, ["LLM-105"]);
+    assert_eq!(history, ["LLM-105"]);
+}
