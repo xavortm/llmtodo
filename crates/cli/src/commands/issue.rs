@@ -218,6 +218,11 @@ pub struct QueryArgs {
     /// closed issues.
     #[arg(long)]
     pub closed_blockers_of: Option<String>,
+    /// Issues whose depth or open dependents a change to this issue can
+    /// move: `--depends-on` and `--closed-blockers-of` together. Repeat for
+    /// several. Unknown keys are skipped.
+    #[arg(long)]
+    pub dependents_of: Vec<String>,
     /// Only issues an agent has claimed. With `--analyzing`, keeps either.
     #[arg(long)]
     pub claimed: bool,
@@ -292,6 +297,7 @@ impl QueryArgs {
             waiting_on: self.waiting_on,
             depends_on: self.depends_on,
             closed_blockers_of: self.closed_blockers_of,
+            dependents_of: self.dependents_of,
             text: self.text,
             similar: self.similar,
             trashed: self.trashed,

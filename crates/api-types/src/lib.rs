@@ -1221,6 +1221,12 @@ pub struct IssueQuery {
     /// this issue opens, closes or gets a new relation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_blockers_of: Option<String>,
+    /// Issues whose `depth` or `has_open_dependents` a change to any of
+    /// these issues can move: `depends_on` and `closed_blockers_of` of every
+    /// key, together. Keys that name no issue are skipped, so one query
+    /// covers every issue a burst of live events touched (LLM-648).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependents_of: Vec<String>,
     /// Full-text search over titles, descriptions and comments.
     pub text: Option<String>,
     /// Duplicate search: issues whose title and description look like this

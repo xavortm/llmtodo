@@ -753,6 +753,12 @@ async fn push_filters(
             .push_bind(serde_json::to_string(&ids)?)
             .push("))");
     }
+    if !q.dependents_of.is_empty() {
+        let ids = deps::dependents_of(conn, &q.dependents_of).await?;
+        b.push(" AND i.id IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(&ids)?)
+            .push("))");
+    }
     push_field_filters(b, q)?;
     Ok(())
 }

@@ -400,6 +400,81 @@ pub async fn dependents(conn: &mut Conn, start: &str) -> ApiResult<Vec<String>> 
     Ok(found)
 }
 
+/// [`dependents`] and [`closed_blockers`] of every issue in `refs`, in one
+/// list. `refs` holds keys or issue IDs, and those that name no issue are
+/// skipped. The cost does not grow with the number of refs: one statement
+/// resolves them, the graph costs its token, and one more statement reads
+/// the edges of starts outside the graph, only when there are some
+/// (LLM-648).
+pub async fn dependents_of(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<String>> {
+    let starts = resolve_refs(conn, refs).await?;
+    if starts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let graph = Graph::current(conn).await?;
+    let (mut down, mut up) = (Vec::new(), Vec::new());
+    let mut outside = Vec::new();
+    for s in &starts {
+        match graph.of(s) {
+            Some(i) => {
+                down.extend_from_slice(&graph.down[i]);
+                up.extend_from_slice(&graph.up[i]);
+            }
+            None => outside.push(s.clone()),
+        }
+    }
+    if !outside.is_empty() {
+        // A trashed start still has its edges in `relations`. `true` marks
+        // an issue that waits for the start, `false` one it waits for.
+        let edges: Vec<(String, bool)> = backend::query_as(
+            "SELECT to_id, TRUE FROM relations WHERE type = 'blocks' AND from_id IN (SELECT value FROM json_each(?))
+             UNION ALL
+             SELECT from_id, FALSE FROM relations WHERE type = 'blocks' AND to_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&outside)?)
+        .bind(serde_json::to_string(&outside)?)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (id, waits) in edges {
+            if let Some(&n) = graph.index.get(&id) {
+                if waits { down.push(n) } else { up.push(n) }
+            }
+        }
+    }
+    // The first walk visits only open issues and the second only closed
+    // ones, so no issue comes twice. A start comes back only when another
+    // start's walk reaches it, as it would in that start's own query: the
+    // graph has no cycles, so no walk reaches its own start.
+    let mut found = graph.reach(&down, &graph.down, true);
+    found.extend(graph.reach(&up, &graph.up, false));
+    Ok(found)
+}
+
+/// The issue IDs that `refs` name, as [`issues::resolve_id`] reads each
+/// one, in one statement. Refs that name no issue are left out.
+async fn resolve_refs(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<String>> {
+    let (mut keys, mut ids) = (Vec::new(), Vec::new());
+    for r in refs {
+        let r = r.trim();
+        match r.parse::<IssueKey>() {
+            Ok(key) => keys.push(key.to_string()),
+            Err(_) => ids.push(r.to_string()),
+        }
+    }
+    if keys.is_empty() && ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(backend::query_scalar(
+        "SELECT issue_id FROM issue_keys WHERE key IN (SELECT value FROM json_each(?))
+         UNION
+         SELECT id FROM issues WHERE id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(&keys)?)
+    .bind(serde_json::to_string(&ids)?)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
 /// The direct neighbors of `start` in the graph, in one direction. An issue
 /// outside the graph, such as a trashed one, still has its edges in
 /// `relations`, so those are read directly.
