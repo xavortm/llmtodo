@@ -277,6 +277,10 @@ pub enum Event {
     /// A fresh list copy of one issue, after a write that returns no
     /// detail.
     Issue(Box<Issue>),
+    /// A fresh list copy after a Trash or a Release (LLM-650). Those writes
+    /// change no part of the detail, so the detail the app holds for the
+    /// issue stays current and needs no fetch.
+    WriteRow(Box<Issue>),
     /// Fresh list copies of the issues live events touched, with their
     /// text. The open task comes as [`Event::IssueDetail`] instead.
     Issues(Vec<Issue>),
@@ -395,6 +399,10 @@ pub struct Target {
     /// slow one.
     #[cfg(test)]
     pub slow_flush: Duration,
+    /// Tests: each `Fetch` waits this long after its read, before it sends
+    /// the copy, to stand in for a slow git run.
+    #[cfg(test)]
+    pub slow_fetch: Duration,
 }
 
 impl Target {
@@ -421,6 +429,8 @@ impl Target {
             cache: true,
             #[cfg(test)]
             slow_flush: Duration::ZERO,
+            #[cfg(test)]
+            slow_fetch: Duration::ZERO,
         }
     }
 }
@@ -710,6 +720,8 @@ impl Backoff {
 async fn run(target: Target, mut requests: tmpsc::UnboundedReceiver<Request>, events: Events) {
     let mut state = State {
         cache: target.cache_path(),
+        #[cfg(test)]
+        slow_fetch: target.slow_fetch,
         ..Default::default()
     };
     // The cache shows while the thread connects. It is read first, so it
@@ -731,6 +743,7 @@ async fn run(target: Target, mut requests: tmpsc::UnboundedReceiver<Request>, ev
         if let Some(work) = state.flushing.take() {
             state.pending.merge(work);
         }
+        state.end_session();
         match ended {
             Ok(()) => return,
             Err(reason) => {
@@ -821,7 +834,7 @@ fn refuse(request: Request, state: &mut State, events: &Events) {
             }
         }
         Request::Fetch { key } => state.pending.owe(key),
-        Request::Open { id } => state.open = id,
+        Request::Open { id } => state.set_open(id),
         Request::ViewIssues { name } | Request::DeleteView { name } => {
             send(
                 events,
@@ -906,10 +919,142 @@ struct State {
     /// The project writes the server answered or the thread refused, in
     /// the order the app sent them. Each catalog read notes it.
     project_writes_done: u64,
+    /// The open task's key, once a copy of it named it. Live refreshes
+    /// then leave it out of the row query (LLM-650).
+    open_key: Option<String>,
+    /// When a flush last fetched the open task's detail.
+    open_refreshed: Option<tokio::time::Instant>,
+    /// The open task's refresh, held back because the last one was less
+    /// than [`OPEN_GAP`] ago. It runs once the gap is over.
+    deferred: Option<Pending>,
+    /// Issues whose write the server answered with a copy that holds the
+    /// whole detail, and when. The write's own live events on the open task
+    /// then fetch no detail (LLM-650).
+    answered: std::collections::HashMap<String, tokio::time::Instant>,
+    /// Which answer came after which, so an older one never overwrites a
+    /// write's answer (LLM-649).
+    answers: Answers,
+    /// Tests: see [`Target::slow_fetch`].
+    #[cfg(test)]
+    slow_fetch: Duration,
+    /// `Fetch` requests that run on their own task, by key (LLM-649).
+    fetches: tokio::task::JoinSet<(String, Result<(), String>)>,
+    /// The keys those fetches are for. A `Fetch` for one of them is not
+    /// sent again.
+    fetching: BTreeSet<String>,
+}
+
+/// How long a live refresh of the open task waits after the last one, while
+/// an agent writes to it in a stream (LLM-650). The first refresh after a
+/// quiet spell runs at once.
+const OPEN_GAP: Duration = if cfg!(test) {
+    Duration::from_millis(1000)
+} else {
+    Duration::from_secs(3)
+};
+
+/// How long after a write's answer the owner's live events on that issue
+/// count as the write's own echo.
+const ECHO_WINDOW: Duration = Duration::from_secs(10);
+
+/// The order of the copies the thread sends. A write's answer is newer
+/// than any read that started before it, so such a read is sent only when
+/// no write on its issue answered meanwhile (LLM-649). Cloning it is cheap.
+#[derive(Clone, Default)]
+struct Answers(Arc<std::sync::Mutex<AnswerClock>>);
+
+#[derive(Default)]
+struct AnswerClock {
+    now: u64,
+    /// The tick of each issue's last write answer.
+    written: std::collections::HashMap<String, u64>,
+}
+
+impl Answers {
+    /// The tick a read takes before it starts.
+    fn mark(&self) -> u64 {
+        self.0.lock().map_or(0, |c| c.now)
+    }
+
+    /// Sends a write's answer on `keys`.
+    fn send_written<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+        events: &Events,
+        event: Event,
+    ) {
+        if let Ok(mut clock) = self.0.lock() {
+            clock.now += 1;
+            let now = clock.now;
+            for key in keys {
+                clock.written.insert(key.to_string(), now);
+            }
+            // Sent under the lock, so a read's check and send cannot fall
+            // between the tick and the send.
+            send(events, event);
+        } else {
+            send(events, event);
+        }
+    }
+
+    /// Sends a read's copy of `key`, unless a write on it answered after
+    /// `mark`. Returns whether it sent.
+    fn send_read(&self, key: &str, mark: u64, events: &Events, event: Event) -> bool {
+        let Ok(clock) = self.0.lock() else {
+            send(events, event);
+            return true;
+        };
+        if clock.written.get(key).is_some_and(|&at| at > mark) {
+            return false;
+        }
+        send(events, event);
+        true
+    }
+
+    /// Sends the rows a read found, without the ones a write answered
+    /// after `mark`. Returns the keys it left out.
+    fn send_rows(&self, rows: Vec<Issue>, mark: u64, events: &Events) -> Vec<String> {
+        let Ok(clock) = self.0.lock() else {
+            send(events, Event::Issues(rows));
+            return Vec::new();
+        };
+        let (rows, stale): (Vec<Issue>, Vec<Issue>) = rows.into_iter().partition(|i| {
+            clock
+                .written
+                .get(&i.key.to_string())
+                .is_none_or(|&at| at <= mark)
+        });
+        if !rows.is_empty() {
+            send(events, Event::Issues(rows));
+        }
+        stale.into_iter().map(|i| i.key.to_string()).collect()
+    }
+}
+
+/// The task the panel shows, as a flush sees it.
+#[derive(Clone, Default)]
+struct OpenTask {
+    id: Option<IssueId>,
+    /// Its key, when known.
+    key: Option<String>,
+}
+
+/// What a flush did, for the session to note.
+#[derive(Default)]
+struct Flushed {
+    /// The task that was open when the flush began.
+    open_id: Option<IssueId>,
+    /// The open task's key, when the flush touched it.
+    open_key: Option<String>,
+    /// The flush fetched the open task's detail.
+    detail: bool,
+    /// Keys whose copy a write answered while the flush read them. They
+    /// are read again.
+    again: Vec<String>,
 }
 
 /// A flush running on its own task. Dropping it stops the task.
-struct FlushTask(tokio::task::JoinHandle<Result<(), String>>);
+struct FlushTask(tokio::task::JoinHandle<Result<Flushed, String>>);
 
 impl Drop for FlushTask {
     fn drop(&mut self) {
@@ -918,6 +1063,109 @@ impl Drop for FlushTask {
 }
 
 impl State {
+    /// Takes back the work a session left running, so the next connect
+    /// does it: the fetches still on their way and a held-back refresh.
+    fn end_session(&mut self) {
+        self.fetches.abort_all();
+        self.fetches.detach_all();
+        for key in std::mem::take(&mut self.fetching) {
+            self.pending.owe(key);
+        }
+        if let Some(work) = self.deferred.take() {
+            self.pending.merge(work);
+        }
+    }
+
+    /// Another task opens, or none. A refresh held back for the old one
+    /// runs now, as any row does.
+    fn set_open(&mut self, id: Option<IssueId>) {
+        if self.open == id {
+            return;
+        }
+        self.open = id;
+        self.open_key = None;
+        self.open_refreshed = None;
+        if let Some(work) = self.deferred.take() {
+            self.pending.merge(work);
+        }
+    }
+
+    fn open_task(&self) -> OpenTask {
+        OpenTask {
+            id: self.open,
+            key: self.open_key.clone(),
+        }
+    }
+
+    /// Notes that a write's answer carried the whole detail of `key`.
+    fn note_answered(&mut self, key: &str) {
+        let now = tokio::time::Instant::now();
+        self.answered.retain(|_, at| now - *at < ECHO_WINDOW);
+        self.answered.insert(key.to_string(), now);
+    }
+
+    /// Whether `event` is the echo of a write the app made and whose answer
+    /// already carried the detail: the owner's event, with no session, on an
+    /// issue such an answer came for a moment ago.
+    fn is_echo(&self, event: &ActivityEvent) -> bool {
+        let Some(key) = &event.issue else {
+            return false;
+        };
+        event.session_id.is_none()
+            && event.actor.as_ref().is_some_and(|a| a.is_owner)
+            && self
+                .answered
+                .get(&key.to_string())
+                .is_some_and(|at| at.elapsed() < ECHO_WINDOW)
+    }
+
+    /// Notes what a finished flush did.
+    fn flushed(&mut self, done: Flushed) {
+        // A flush that began before another task opened says nothing about
+        // the task open now.
+        if done.open_id == self.open {
+            if let Some(key) = done.open_key {
+                self.open_key = Some(key);
+            }
+            if done.detail {
+                self.open_refreshed = Some(tokio::time::Instant::now());
+            }
+        }
+        for key in done.again {
+            self.pending.keys.insert(key.clone());
+            self.pending.echoes.remove(&key);
+        }
+    }
+
+    /// Takes the work that is due. The open task's refresh waits when the
+    /// last one was less than [`OPEN_GAP`] ago and it brings more than its
+    /// own echo. It then waits in `deferred`.
+    fn take_due(&mut self) -> Pending {
+        let mut work = std::mem::take(&mut self.pending);
+        if let Some(key) = self.open_key.clone()
+            && work.keys.contains(&key)
+            && !work.owed.contains(&key)
+            && !work.echoes.contains(&key)
+            && self
+                .open_refreshed
+                .is_some_and(|at| at.elapsed() < OPEN_GAP)
+        {
+            work.keys.remove(&key);
+            let held = self.deferred.get_or_insert_with(Pending::default);
+            held.keys.insert(key);
+        }
+        work
+    }
+
+    /// When the held-back refresh of the open task is due.
+    fn deferred_due(&self) -> Option<tokio::time::Instant> {
+        self.deferred.as_ref()?;
+        Some(
+            self.open_refreshed
+                .map_or_else(tokio::time::Instant::now, |at| at + OPEN_GAP),
+        )
+    }
+
     /// The offline event for a failed try, or none when the app already
     /// shows this reason. Each event makes the app redraw.
     fn offline(&mut self, reason: Lost) -> Option<Event> {
@@ -1026,7 +1274,8 @@ async fn session(
     // A pull or push on this machine reopens the database, which drops the
     // live connection, so a reconnect is the moment the role can change.
     // The role and the snapshot are read at the same time.
-    let open = state.open;
+    let open = state.open_task();
+    let answers = state.answers.clone();
     let load = async {
         match state.last_seq {
             Some(after) if after <= hello_seq => {
@@ -1038,10 +1287,11 @@ async fn session(
         flush(
             &client,
             &mut state.pending,
-            open,
+            &open,
             events,
             state.cache.as_deref(),
             state.project_writes_done,
+            &answers,
         )
         .await
     };
@@ -1050,11 +1300,12 @@ async fn session(
     // after the client's request timeout (LLM-475). Work the load did not
     // finish stays in `pending` for the next connect.
     let mut held = Held::default();
-    watched(&mut live, &mut held, async {
+    let ((), done) = watched(&mut live, &mut held, async {
         tokio::try_join!(primary(&client, events), load)
     })
     .await?
     .map_err(Lost::from)?;
+    state.flushed(done);
     state.last_seq = Some(hello_seq);
 
     // Refreshes run on their own task, so the owner's writes never wait
@@ -1077,6 +1328,9 @@ async fn session(
             due = Some(tokio::time::Instant::now() + SETTLE);
         }
         let settle = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now));
+        let deferred_due = state.deferred_due();
+        let held_back =
+            tokio::time::sleep_until(deferred_due.unwrap_or_else(tokio::time::Instant::now));
         tokio::select! {
             // The owner's requests come first.
             biased;
@@ -1115,27 +1369,58 @@ async fn session(
                 match done {
                     // A failed flush leaves its work in `state.flushing`,
                     // and the next connect does it.
-                    Ok(Ok(())) => state.flushing = None,
+                    Ok(Ok(done)) => {
+                        state.flushing = None;
+                        state.flushed(done);
+                    }
                     Ok(Err(e)) => return Err(e.into()),
                     Err(e) => return Err(format!("refresh task: {e}").into()),
+                }
+            }
+            Some(fetched) = state.fetches.join_next(), if !state.fetches.is_empty() => {
+                // A fetch that failed still owes its key. One that was cut
+                // stays in `fetching` and is owed when the session ends.
+                if let Ok((key, result)) = fetched {
+                    state.fetching.remove(&key);
+                    if result.is_err() {
+                        state.pending.owe(key);
+                    }
                 }
             }
             signal = live.next() => {
                 on_signal(signal?, &mut live, &mut held, &client, state, events).await?;
             }
+            _ = held_back, if deferred_due.is_some() && flushing.is_none() => {
+                if let Some(work) = state.deferred.take() {
+                    state.pending.merge(work);
+                }
+            }
             _ = settle, if due.is_some() && flushing.is_none() => {
                 due = None;
-                let mut work = std::mem::take(&mut state.pending);
+                let mut work = state.take_due();
+                if work.is_empty() {
+                    continue;
+                }
                 state.flushing = Some(work.clone());
-                let (client, events, open) = (client.clone(), events.clone(), state.open);
+                let (client, events, open) = (client.clone(), events.clone(), state.open_task());
                 let cache = state.cache.clone();
                 let writes = state.project_writes_done;
+                let answers = state.answers.clone();
                 #[cfg(test)]
                 let slow = target.slow_flush;
                 flushing = Some(FlushTask(tokio::spawn(async move {
                     #[cfg(test)]
                     tokio::time::sleep(slow).await;
-                    flush(&client, &mut work, open, &events, cache.as_deref(), writes).await
+                    flush(
+                        &client,
+                        &mut work,
+                        &open,
+                        &events,
+                        cache.as_deref(),
+                        writes,
+                        &answers,
+                    )
+                    .await
                 })));
             }
         }
@@ -1205,7 +1490,8 @@ async fn on_signal(
     match signal {
         live::Signal::Event(event) => {
             state.last_seq = Some(event.seq);
-            state.pending.add(&event);
+            let echo = state.is_echo(&event);
+            state.pending.add(&event, echo);
         }
         live::Signal::Reload => state.pending.reload = true,
         live::Signal::Sync(sync) => send(events, Event::Sync(sync)),
@@ -1236,32 +1522,76 @@ async fn handle(
     settled: &mut bool,
 ) -> Result<(), Lost> {
     match request {
-        Request::Reload => snapshot(client, events, state.cache.as_deref()).await?,
+        // A reload runs as a flush, on its own task (LLM-649). Reloads that
+        // queue up, and the one a live signal asks for, make one snapshot.
+        Request::Reload => state.pending.reload = true,
         Request::Fetch { key } => {
-            if let Err(e) = refresh(client, &key, events).await {
-                state.pending.owe(key);
-                return Err(e.into());
+            // Its own task, so a slow detail or git run does not hold up
+            // the owner's writes (LLM-649). A key already on its way is not
+            // fetched twice.
+            if state.fetching.insert(key.clone()) {
+                let (client, events, answers) =
+                    (client.clone(), events.clone(), state.answers.clone());
+                #[cfg(test)]
+                let slow = state.slow_fetch;
+                #[cfg(not(test))]
+                let slow = Duration::ZERO;
+                state.fetches.spawn(async move {
+                    let result = fetch(&client, &key, &events, &answers, slow).await;
+                    (key, result)
+                });
             }
         }
-        Request::Open { id } => state.open = id,
+        Request::Open { id } => state.set_open(id),
         Request::Write { key, write, kind } => {
-            let open = state.open;
-            if let Err(e) = apply_write(client, &key, write, kind, open, events, settled).await {
-                state.pending.owe(key);
-                return Err(e.into());
+            let open = state.open_task();
+            let answers = state.answers.clone();
+            match apply_write(client, &key, write, kind, &open, events, settled, &answers).await {
+                Ok(Some(open_key)) => {
+                    state.open_key = Some(open_key.clone());
+                    state.note_answered(&open_key);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    state.pending.owe(key);
+                    return Err(e.into());
+                }
             }
         }
         Request::Reviews(answers) => {
             let keys: Vec<String> = answers.iter().map(|(k, _)| k.clone()).collect();
-            let open = state.open;
-            if let Err(e) = apply_reviews(client, answers, open, events, settled).await {
-                for key in keys {
-                    state.pending.owe(key);
+            let open = state.open_task();
+            let clock = state.answers.clone();
+            match apply_reviews(client, answers, &open, events, settled, &clock).await {
+                Ok(Some(open_key)) => {
+                    state.open_key = Some(open_key.clone());
+                    state.note_answered(&open_key);
                 }
-                return Err(e.into());
+                Ok(None) => {}
+                Err(e) => {
+                    for key in keys {
+                        state.pending.owe(key);
+                    }
+                    return Err(e.into());
+                }
             }
         }
-        Request::ViewIssues { name } => view_issues(client, name, events).await?,
+        Request::ViewIssues { name } => {
+            // Its own task, like a fetch. A lost connection ends the
+            // session through the live socket.
+            let (client, events) = (client.clone(), events.clone());
+            tokio::spawn(async move {
+                if view_issues(&client, name.clone(), &events).await.is_err() {
+                    send(
+                        &events,
+                        Event::ViewFailed {
+                            name,
+                            message: "the server is offline".into(),
+                        },
+                    );
+                }
+            });
+        }
         Request::ProbeTeams { data_dir } => probe_teams(data_dir, events),
         Request::SyncStatus => primary(client, events).await?,
         Request::Document { id } => match client.document(&id.to_string()).await {
@@ -1436,6 +1766,8 @@ async fn handle(
 /// text of each version. A trashed or moved issue sends nothing: the next
 /// open asks again.
 async fn history(client: &Client, key: String, events: &Events) {
+    #[cfg(test)]
+    counts::bump(client, |c| c.history += 1);
     if let Ok(history) = client.issue_history(&key, &HistoryQuery::default()).await {
         send(
             events,
@@ -1496,12 +1828,25 @@ struct Pending {
     /// Statuses, labels, teams, projects or views changed.
     catalog: bool,
     reload: bool,
+    /// The keys in `keys` that only the echo of the app's own writes put
+    /// there. See [`State::is_echo`].
+    echoes: BTreeSet<String>,
 }
 
 impl Pending {
-    fn add(&mut self, event: &ActivityEvent) {
+    /// Adds the work of one event. `echo` marks the echo of the app's own
+    /// write: a key that only echoes touched fetches no detail.
+    fn add(&mut self, event: &ActivityEvent, echo: bool) {
         match (&event.issue, &event.entity_type) {
             (Some(key), _) => {
+                let key_s = key.to_string();
+                if echo {
+                    if !self.keys.contains(&key_s) {
+                        self.echoes.insert(key_s);
+                    }
+                } else {
+                    self.echoes.remove(&key_s);
+                }
                 self.keys.insert(key.to_string());
                 if CHANGES_DEPENDENTS.contains(&event.field) {
                     self.dependents_of.insert(key.to_string());
@@ -1529,6 +1874,7 @@ impl Pending {
     /// when a reload comes first.
     fn owe(&mut self, key: String) {
         self.owed.insert(key.clone());
+        self.echoes.remove(&key);
         self.keys.insert(key);
     }
 
@@ -1543,6 +1889,14 @@ impl Pending {
 
     /// Adds the work in `other`.
     fn merge(&mut self, other: Pending) {
+        // A key stays an echo only when neither side has it for another
+        // reason.
+        let fresh =
+            |p: &Pending| -> BTreeSet<String> { p.keys.difference(&p.echoes).cloned().collect() };
+        let (mine, theirs) = (fresh(self), fresh(&other));
+        self.echoes.extend(other.echoes);
+        self.echoes
+            .retain(|k| !mine.contains(k) && !theirs.contains(k));
         self.keys.extend(other.keys);
         self.owed.extend(other.owed);
         self.dependents_of.extend(other.dependents_of);
@@ -1567,7 +1921,7 @@ async fn catch_up(client: &Client, after: i64, pending: &mut Pending) -> Result<
             ControlFlow::Break(())
         }
         live::Caught::Event(event) => {
-            pending.add(event);
+            pending.add(event, false);
             ControlFlow::Continue(())
         }
     })
@@ -1576,16 +1930,59 @@ async fn catch_up(client: &Client, after: i64, pending: &mut Pending) -> Result<
     .map_err(|e| e.to_string())
 }
 
+/// Tests: how many details, git runs and history reads the thread made, by
+/// server URL, so parallel tests each count their own (LLM-650).
+#[cfg(test)]
+pub(crate) mod counts {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Counts {
+        /// Issue details read with `GET /v1/issues/<key>`.
+        pub detail: u32,
+        /// Git runs for the git panel.
+        pub git: u32,
+        /// History reads.
+        pub history: u32,
+    }
+
+    static COUNTS: Mutex<Option<HashMap<String, Counts>>> = Mutex::new(None);
+
+    pub(super) fn bump(client: &llmtodo_client::Client, f: impl FnOnce(&mut Counts)) {
+        if let Ok(mut all) = COUNTS.lock() {
+            f(all
+                .get_or_insert_with(Default::default)
+                .entry(client.base_url().to_string())
+                .or_default());
+        }
+    }
+
+    /// The counts for the server at `url`, as `Client::base_url` names it.
+    pub fn get(url: &str) -> Counts {
+        COUNTS
+            .lock()
+            .ok()
+            .and_then(|all| all.as_ref()?.get(url).copied())
+            .unwrap_or_default()
+    }
+}
+
 /// Sends what `pending` asks for. Work is removed only once it is done, so
 /// a failure partway leaves the rest for the next connect.
 async fn flush(
     client: &Client,
     pending: &mut Pending,
-    open: Option<IssueId>,
+    open: &OpenTask,
     events: &Events,
     cache: Option<&std::path::Path>,
     project_writes: u64,
-) -> Result<(), String> {
+    answers: &Answers,
+) -> Result<Flushed, String> {
+    let mut done = Flushed {
+        open_id: open.id,
+        ..Default::default()
+    };
     if pending.reload {
         snapshot(client, events, cache).await?;
         pending.reload = false;
@@ -1593,6 +1990,7 @@ async fn flush(
         // The snapshot settles every other key. The owed ones still need
         // their text, so they refresh below.
         pending.keys = pending.owed.clone();
+        pending.echoes.clear();
         pending.dependents_of.clear();
         pending.children_of.clear();
     }
@@ -1605,6 +2003,7 @@ async fn flush(
     // tasks that wait for it follow.
     while let Some(parent) = pending.children_of.first().cloned() {
         for key in children(client, &parent).await? {
+            pending.echoes.remove(&key);
             pending.keys.insert(key.clone());
             pending.dependents_of.insert(key);
         }
@@ -1612,12 +2011,22 @@ async fn flush(
     }
     if !pending.keys.is_empty() {
         let keys: Vec<String> = pending.keys.iter().cloned().collect();
-        let open_key = refresh_rows(client, keys, open, events).await?;
+        // The open task's detail came with the write's answer, so its echo
+        // needs none (LLM-650).
+        let echo = open
+            .key
+            .as_ref()
+            .is_some_and(|k| pending.echoes.contains(k));
+        let rows = refresh_rows(client, keys, open, echo, events, answers).await?;
         pending.keys.clear();
         pending.owed.clear();
+        pending.echoes.clear();
+        done.detail = rows.detail;
+        done.again = rows.again;
         // Every event on an issue shows in its history, so the open task's
         // history follows each refresh of it, once per batch of events.
-        if let Some(key) = open_key {
+        if let Some(key) = rows.open_key {
+            done.open_key = Some(key.clone());
             history(client, key, events).await;
         }
     }
@@ -1631,7 +2040,7 @@ async fn flush(
         }
         pending.dependents_of.clear();
     }
-    Ok(())
+    Ok(done)
 }
 
 /// The keys of the live sub-issues of `parent`. An unknown key has none.
@@ -1932,13 +2341,38 @@ pub(crate) fn local_host() -> Option<String> {
     llmtodo_client::identity::local_host()
 }
 
-/// Sends the issue with its relations, reviews and git panel, as one
-/// event. The commits come from each session's worktree, or from the
-/// project folder once a worktree is gone. Git runs off the async runtime.
-async fn send_detail(client: &Client, detail: IssueDetail, events: &Events) {
+/// The issue with its relations, reviews and git panel. The commits come
+/// from each session's worktree, or from the project folder once a worktree
+/// is gone. Git runs off the async runtime.
+async fn full_detail(client: &Client, detail: IssueDetail) -> DetailParts {
+    #[cfg(test)]
+    counts::bump(client, |c| c.git += 1);
     let fallback = project_folder(client, &detail).await;
     let detail = with_commits(detail, fallback).await;
-    send(events, Event::IssueDetail(Box::new(detail_parts(detail))));
+    detail_parts(detail)
+}
+
+/// How a copy goes to the app.
+#[derive(Clone, Copy)]
+enum Deliver {
+    /// It is a write's answer, newer than any read before it.
+    Written,
+    /// It is a read that began at this tick. A write that answered since
+    /// holds a newer copy, so it is dropped.
+    Read(u64),
+}
+
+impl Deliver {
+    /// Sends `event` about `key`. Returns whether it went.
+    fn send(self, answers: &Answers, key: &str, events: &Events, event: Event) -> bool {
+        match self {
+            Deliver::Written => {
+                answers.send_written([key], events, event);
+                true
+            }
+            Deliver::Read(mark) => answers.send_read(key, mark, events, event),
+        }
+    }
 }
 
 fn detail_parts(detail: IssueDetail) -> DetailParts {
@@ -1988,60 +2422,127 @@ async fn with_commits(detail: IssueDetail, fallback: Option<PathBuf>) -> IssueDe
 }
 
 /// Sends a fresh copy of one issue with its detail. An unknown key is
-/// skipped.
-async fn refresh(client: &Client, key: &str, events: &Events) -> Result<(), String> {
+/// skipped. Returns false when a write answered while it read, so the copy
+/// was not sent.
+async fn refresh(
+    client: &Client,
+    key: &str,
+    events: &Events,
+    answers: &Answers,
+    deliver: Deliver,
+) -> Result<bool, String> {
+    #[cfg(test)]
+    counts::bump(client, |c| c.detail += 1);
     match client.issue(key).await {
         Ok(detail) => {
-            send_detail(client, detail, events).await;
-            Ok(())
+            let parts = full_detail(client, detail).await;
+            Ok(deliver.send(answers, key, events, Event::IssueDetail(Box::new(parts))))
         }
         Err(e) if fatal(&e) => Err(lost(e)),
-        Err(_) => Ok(()),
+        Err(_) => Ok(true),
     }
+}
+
+/// Answers a `Fetch` on its own task (LLM-649). A write that answers while
+/// the fetch reads holds a newer copy, so the fetch reads again rather
+/// than send an older one after it. `slow` is a test's wait after the read.
+async fn fetch(
+    client: &Client,
+    key: &str,
+    events: &Events,
+    answers: &Answers,
+    slow: Duration,
+) -> Result<(), String> {
+    loop {
+        let mark = answers.mark();
+        #[cfg(test)]
+        counts::bump(client, |c| c.detail += 1);
+        let detail = match client.issue(key).await {
+            Ok(detail) => detail,
+            Err(e) if fatal(&e) => return Err(lost(e)),
+            Err(_) => return Ok(()),
+        };
+        if !slow.is_zero() {
+            tokio::time::sleep(slow).await;
+        }
+        let parts = full_detail(client, detail).await;
+        if answers.send_read(key, mark, events, Event::IssueDetail(Box::new(parts))) {
+            return Ok(());
+        }
+    }
+}
+
+/// What [`refresh_rows`] did.
+#[derive(Default)]
+struct Rows {
+    /// The open task's key, when it was among the keys.
+    open_key: Option<String>,
+    /// It fetched the open task's detail.
+    detail: bool,
+    /// Keys a write answered while they were read. They were not sent.
+    again: Vec<String>,
 }
 
 /// Sends fresh list copies of the issues `keys` name, live or trashed, in
 /// one query each. They carry their text, so the inbox reads new questions.
-/// The open task gets its full detail instead. Unknown keys are skipped.
-/// Returns the open task's key when it was among them.
+/// The open task gets its full detail instead, and stays out of the query
+/// once its key is known (LLM-650). `echo` says the open task's events are
+/// only the echo of a write whose answer carried its detail, so it gets
+/// none. Unknown keys are skipped.
 async fn refresh_rows(
     client: &Client,
-    keys: Vec<String>,
-    open: Option<IssueId>,
+    mut keys: Vec<String>,
+    open: &OpenTask,
+    echo: bool,
     events: &Events,
-) -> Result<Option<String>, String> {
-    let live = IssueQuery {
-        keys,
-        include_description: true,
-        order: Some(IssueOrder::Id),
-        ..Default::default()
-    };
-    let trash = IssueQuery {
-        trashed: true,
-        ..live.clone()
-    };
-    let (mut rows, trashed) =
-        match tokio::try_join!(client.query_all(&live), client.query_all(&trash)) {
-            Ok(found) => found,
-            Err(e) if fatal(&e) => return Err(lost(e)),
-            Err(_) => return Ok(None),
+    answers: &Answers,
+) -> Result<Rows, String> {
+    let mark = answers.mark();
+    let mut out = Rows::default();
+    if let Some(key) = &open.key
+        && let Some(at) = keys.iter().position(|k| k == key)
+    {
+        keys.remove(at);
+        out.open_key = Some(key.clone());
+    }
+    if !keys.is_empty() {
+        let live = IssueQuery {
+            keys,
+            include_description: true,
+            order: Some(IssueOrder::Id),
+            ..Default::default()
         };
-    rows.extend(trashed);
-    let mut open_key = None;
-    rows.retain(|issue| {
-        let is_open = Some(issue.id) == open;
-        if is_open {
-            open_key = Some(issue.key.to_string());
+        let trash = IssueQuery {
+            trashed: true,
+            ..live.clone()
+        };
+        let (mut rows, trashed) =
+            match tokio::try_join!(client.query_all(&live), client.query_all(&trash)) {
+                Ok(found) => found,
+                Err(e) if fatal(&e) => return Err(lost(e)),
+                Err(_) => (Vec::new(), Vec::new()),
+            };
+        rows.extend(trashed);
+        // The open task under a key the thread did not know, such as after
+        // a move to another team.
+        rows.retain(|issue| {
+            let is_open = open.id.is_some() && Some(issue.id) == open.id;
+            if is_open {
+                out.open_key = Some(issue.key.to_string());
+            }
+            !is_open
+        });
+        out.again = answers.send_rows(rows, mark, events);
+    }
+    if let Some(key) = &out.open_key
+        && !echo
+    {
+        out.detail = true;
+        if !refresh(client, key, events, answers, Deliver::Read(mark)).await? {
+            out.again.push(key.clone());
         }
-        !is_open
-    });
-    if !rows.is_empty() {
-        send(events, Event::Issues(rows));
     }
-    if let Some(key) = &open_key {
-        refresh(client, key, events).await?;
-    }
-    Ok(open_key)
+    Ok(out)
 }
 
 /// A short line for people when the server refuses a write for a reason the
@@ -2082,13 +2583,16 @@ pub(crate) fn refusal_summary(
 
 /// Sends review answers on several tickets in one request (LLM-518), then
 /// one done or failed event per ticket, as [`apply_write`] does for one.
+///
+/// Returns the open task's key when its detail went with the answer.
 async fn apply_reviews(
     client: &Client,
     answers: Vec<(String, llmtodo_api_types::SubmitReview)>,
-    open: Option<IssueId>,
+    open: &OpenTask,
     events: &Events,
     settled: &mut bool,
-) -> Result<(), String> {
+    clock: &Answers,
+) -> Result<Option<String>, String> {
     use llmtodo_api_types::{ReviewItem, SubmitReviews};
     let keys: Vec<String> = answers.iter().map(|(k, _)| k.clone()).collect();
     let req = SubmitReviews {
@@ -2120,7 +2624,9 @@ async fn apply_reviews(
             if err.code() == ErrorCode::NotPrimary {
                 primary(client, events).await?;
             }
-            return refresh_rows(client, keys, open, events).await.map(|_| ());
+            return refresh_rows(client, keys, open, false, events, clock)
+                .await
+                .map(|_| None);
         }
     };
     *settled = true;
@@ -2131,7 +2637,7 @@ async fn apply_reviews(
     for outcome in outcomes {
         match (outcome.result, outcome.error) {
             (Some(issue), _) => {
-                if Some(issue.id) == open {
+                if Some(issue.id) == open.id {
                     open_key = Some(issue.key.to_string());
                 }
                 results.push(Event::WriteDone {
@@ -2158,30 +2664,40 @@ async fn apply_reviews(
     // The fresh copies come before the done events, as for one write. Only
     // the open task needs its detail and a git run.
     if !taken.is_empty() {
-        send(events, Event::Issues(taken));
+        let written: Vec<String> = taken.iter().map(|i| i.key.to_string()).collect();
+        clock.send_written(
+            written.iter().map(String::as_str),
+            events,
+            Event::Issues(taken),
+        );
     }
-    if let Some(key) = open_key {
-        refresh(client, &key, events).await?;
+    if let Some(key) = &open_key {
+        refresh(client, key, events, clock, Deliver::Written).await?;
     }
     for event in results {
         send(events, event);
     }
     // Undo the app's early change on each refused ticket.
     if !refused.is_empty() {
-        refresh_rows(client, refused, open, events).await?;
+        refresh_rows(client, refused, open, false, events, clock).await?;
     }
-    Ok(())
+    Ok(open_key)
 }
 
+/// Sends one write and its answer. Returns the open task's key when the
+/// answer left the app with its whole detail, so the write's own live
+/// events need not fetch it again (LLM-650).
+#[allow(clippy::too_many_arguments)]
 async fn apply_write(
     client: &Client,
     key: &str,
     write: Write,
     kind: WriteKind,
-    open: Option<IssueId>,
+    open: &OpenTask,
     events: &Events,
     settled: &mut bool,
-) -> Result<(), String> {
+    answers: &Answers,
+) -> Result<Option<String>, String> {
     // A failed order write undoes the app's early steps on every task in it.
     let mut undo = vec![key.to_string()];
     if let Write::SetOrder(order) = &write {
@@ -2214,7 +2730,7 @@ async fn apply_write(
         Write::Restore => client
             .restore_issue(key, &RestoreRequest::default())
             .await
-            .map(|d| d.issue),
+            .map(&mut keep),
         // The owner frees a task an agent holds. Claims never time out, so
         // this is how a stale one ends.
         Write::Release => {
@@ -2232,11 +2748,27 @@ async fn apply_write(
     match result {
         Ok(issue) => {
             let version = issue.description_version;
-            // Only the open task needs its detail and a git run.
-            match detail {
-                Some(d) if Some(d.issue.id) == open => send_detail(client, d, events).await,
-                _ => send(events, Event::Issue(Box::new(issue))),
-            }
+            let is_open = open.id.is_some() && Some(issue.id) == open.id;
+            let issue_key = issue.key.to_string();
+            let written = [key, issue_key.as_str()];
+            // Only the open task needs its detail and a git run. A Trash or
+            // a Release changes no part of the detail, so the app keeps the
+            // one it holds.
+            let whole = match detail {
+                Some(d) if is_open => {
+                    let parts = full_detail(client, d).await;
+                    answers.send_written(written, events, Event::IssueDetail(Box::new(parts)));
+                    true
+                }
+                _ if matches!(kind, WriteKind::Trash | WriteKind::Release) => {
+                    answers.send_written(written, events, Event::WriteRow(Box::new(issue)));
+                    is_open
+                }
+                _ => {
+                    answers.send_written(written, events, Event::Issue(Box::new(issue)));
+                    false
+                }
+            };
             *settled = true;
             send(
                 events,
@@ -2246,7 +2778,7 @@ async fn apply_write(
                     version,
                 },
             );
-            Ok(())
+            Ok(whole.then_some(issue_key))
         }
         Err(err) => {
             let unreachable = fatal(&err);
@@ -2268,7 +2800,9 @@ async fn apply_write(
                 primary(client, events).await?;
             }
             // Undo the app's early change with the server's copy.
-            refresh_rows(client, undo, open, events).await.map(|_| ())
+            refresh_rows(client, undo, open, false, events, answers)
+                .await
+                .map(|_| None)
         }
     }
 }
@@ -2282,6 +2816,30 @@ mod tests {
         let pages = vec![("LLM-1", 1), ("LLM-2", 1), ("LLM-1", 2), ("LLM-3", 1)];
         let kept = last_copy_of_each(pages, |p| p.0);
         assert_eq!(kept, [("LLM-2", 1), ("LLM-1", 2), ("LLM-3", 1)]);
+    }
+
+    /// LLM-650: a key stays an echo only while nothing but the app's own
+    /// writes touched it.
+    #[test]
+    fn a_key_is_an_echo_only_when_only_echoes_touched_it() {
+        let mut echo = Pending::default();
+        echo.keys.insert("LLM-1".into());
+        echo.echoes.insert("LLM-1".into());
+        let mut other = echo.clone();
+        other.merge(echo.clone());
+        assert!(other.echoes.contains("LLM-1"));
+
+        let mut fresh = Pending::default();
+        fresh.keys.insert("LLM-1".into());
+        let mut merged = echo.clone();
+        merged.merge(fresh.clone());
+        assert!(!merged.echoes.contains("LLM-1"));
+        fresh.merge(echo.clone());
+        assert!(!fresh.echoes.contains("LLM-1"));
+
+        let mut owed = echo;
+        owed.owe("LLM-1".into());
+        assert!(owed.echoes.is_empty());
     }
 
     #[test]
@@ -2415,6 +2973,7 @@ mod tests {
             read_only: false,
             cache: false,
             slow_flush: Duration::ZERO,
+            slow_fetch: Duration::ZERO,
         };
         let mut state = State::default();
         assert!(state.spawn(&target).is_some());
@@ -2433,6 +2992,7 @@ mod tests {
             read_only: true,
             cache: false,
             slow_flush: Duration::ZERO,
+            slow_fetch: Duration::ZERO,
         };
         assert!(State::default().spawn(&target).is_none());
     }
