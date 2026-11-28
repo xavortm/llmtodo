@@ -11,6 +11,7 @@ pub mod layout;
 pub mod mascot;
 pub mod motion;
 pub mod palette;
+pub mod scrollbar;
 pub mod shader;
 pub mod sidebar;
 pub mod simplify;
@@ -37,6 +38,8 @@ mod nav_load_tests;
 mod perf_tests;
 #[cfg(test)]
 mod redraw_tests;
+#[cfg(test)]
+mod scrollbar_tests;
 #[cfg(test)]
 mod shader_tests;
 #[cfg(test)]

@@ -296,6 +296,8 @@ pub struct FilterPanelView {
     memo: std::cell::RefCell<Option<PanelMemo>>,
     /// Whether the list's scope could save a view, as last drawn.
     saves: bool,
+    /// The body's scroll position, for its scrollbar (LLM-653).
+    scroll: gpui_kit::ScrollHandle,
     /// How often the panel walked the issues, for tests.
     #[cfg(test)]
     pub builds: std::cell::Cell<usize>,
@@ -303,6 +305,12 @@ pub struct FilterPanelView {
 }
 
 impl FilterPanelView {
+    /// The scroll position its scrollbar follows, for tests (LLM-653).
+    #[cfg(test)]
+    pub fn scroll_handle(&self) -> &gpui_kit::ScrollHandle {
+        &self.scroll
+    }
+
     pub fn new(
         store: Entity<IssueStore>,
         list: Entity<IssueList>,
@@ -335,6 +343,7 @@ impl FilterPanelView {
             fill_layer: gpui_kit::AppContext::new(cx, |_| Default::default()),
             memo: Default::default(),
             saves,
+            scroll: gpui_kit::ScrollHandle::new(),
             #[cfg(test)]
             builds: Default::default(),
             _subscriptions: subscriptions,
@@ -544,6 +553,7 @@ impl Render for FilterPanelView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p_1()
             .gap_px();
         let mut ix = 0;
@@ -661,7 +671,15 @@ impl Render for FilterPanelView {
             .border_l_1()
             .border_color(theme.border)
             .child(header)
-            .child(body)
+            .child(
+                crate::shell::scrollbar::scroll_area(
+                    "filter-side-panel-scrollbar",
+                    &self.scroll,
+                    body,
+                    cx,
+                )
+                .flex_1(),
+            )
             .child(footer)
     }
 }

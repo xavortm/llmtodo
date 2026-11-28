@@ -520,9 +520,10 @@ fn install_text_style(cx: &mut App) {
         .install(cx);
 }
 
-/// The fill of the selected row in a list or the sidebar. The fill is the
-/// only selection marker, because the app never draws a left border. A
-/// list without focus shows a fainter fill.
+/// The fill of the selected row in a list. The sidebar uses
+/// `sidebar_selection_bg` instead. The fill is the only selection marker,
+/// because the app never draws a left border. A list without focus shows a
+/// fainter fill.
 pub fn selection_bg(theme: &Theme, focused: bool) -> Hsla {
     if focused {
         theme.list_active
@@ -530,6 +531,32 @@ pub fn selection_bg(theme: &Theme, focused: bool) -> Hsla {
         theme.list_active.opacity(0.6)
     }
 }
+
+/// The fill of the selected row in the sidebar (LLM-654): a neutral gray
+/// at the text color's lightness, not the theme's tinted selection color. On macOS a window shader can draw behind the sidebar
+/// and wash a tinted fill out; a gray keeps its contrast on it. Without
+/// focus the fill is fainter. Both sit below `selection_hover` and
+/// `row_pressed`, so hover and press still show on the selected row. The
+/// shader exists only on macOS, and the gray reads as well without it, so
+/// this is not gated by platform.
+pub fn sidebar_selection_bg(theme: &Theme, focused: bool) -> Hsla {
+    let share = if focused {
+        SIDEBAR_SELECTED
+    } else {
+        SIDEBAR_SELECTED_UNFOCUSED
+    };
+    // The text color with its tint taken out, so the fill is as light or
+    // dark as the hover fill's color, only fainter.
+    Hsla {
+        s: 0.,
+        ..theme.foreground
+    }
+    .opacity(share)
+}
+
+/// The sidebar's selected fill, as a share of the gray.
+const SIDEBAR_SELECTED: f32 = 0.10;
+const SIDEBAR_SELECTED_UNFOCUSED: f32 = 0.06;
 
 /// The fill of a selected row under the pointer. It sits between
 /// `selection_bg` and `row_pressed`, so hover and press both show.
@@ -747,6 +774,33 @@ mod tests {
                     }
                 });
             }
+        }
+    }
+
+    /// LLM-654: the sidebar's selected fill is a neutral gray in every
+    /// theme, fainter without focus, and hover and press still show on it.
+    #[gpui_kit::test]
+    fn the_sidebar_selection_is_a_neutral_gray_under_hover_and_press(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        for (name, mode) in every_theme() {
+            cx.update(|cx| {
+                set_theme(name, mode, cx);
+                let t = cx.theme();
+                let focused = sidebar_selection_bg(t, true);
+                let unfocused = sidebar_selection_bg(t, false);
+                assert_eq!(focused.s, 0.0, "{name:?} {mode:?} not gray");
+                assert_eq!(unfocused.s, 0.0, "{name:?} {mode:?} not gray");
+                assert!(unfocused.a < focused.a, "{name:?} {mode:?} focus");
+                let on_bg = |fill: Hsla| contrast(blend(fill, t.background), t.background);
+                assert!(on_bg(focused) > 1.05, "{name:?} {mode:?} faint");
+                assert!(
+                    on_bg(focused) < on_bg(selection_hover(t))
+                        && on_bg(selection_hover(t)) < on_bg(row_pressed(t)),
+                    "{name:?} {mode:?} hover and press"
+                );
+            });
         }
     }
 

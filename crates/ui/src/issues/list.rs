@@ -2907,6 +2907,11 @@ impl Render for IssueList {
                         .flex_1()
                         .opacity(stale.opacity()),
                     )
+                    .child(crate::shell::scrollbar::scrollbar(
+                        "issues-scrollbar",
+                        &self.scroll,
+                        cx,
+                    ))
                     .when(stale.sweep > 0., |this| {
                         this.child(render_sweep(stale.sweep, cx))
                     })
