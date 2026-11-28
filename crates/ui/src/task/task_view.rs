@@ -101,6 +101,14 @@ pub struct TaskView {
     /// Focus for the task view while it shows the preview.
     pub focus: FocusHandle,
     pub(crate) preview_scroll: ScrollHandle,
+    /// Each description column's scroll position, by tab, for its
+    /// scrollbar. The active column uses `preview_scroll` (LLM-653).
+    column_scrolls: std::cell::RefCell<Vec<ScrollHandle>>,
+    /// The commit list's, the server version's in a conflict, and the
+    /// review panel's scroll positions, for their scrollbars (LLM-653).
+    commits_scroll: ScrollHandle,
+    conflict_scroll: ScrollHandle,
+    review_scroll: ScrollHandle,
     /// The preview's width in the last frame. Wide enough, and the tabs
     /// show side by side as columns.
     preview_width: std::rc::Rc<std::cell::Cell<gpui_kit::Pixels>>,
@@ -198,6 +206,10 @@ impl TaskView {
             shown: Default::default(),
             focus: cx.focus_handle(),
             preview_scroll: ScrollHandle::new(),
+            column_scrolls: Default::default(),
+            commits_scroll: ScrollHandle::new(),
+            conflict_scroll: ScrollHandle::new(),
+            review_scroll: ScrollHandle::new(),
             preview_width: Default::default(),
             tab_room: Default::default(),
             tab_hover: cx.new(|_| Default::default()),
@@ -693,6 +705,7 @@ impl TaskView {
                 sending: self.review_sending.get(&issue.id).copied(),
                 error: self.review_error.get(&issue.id).cloned(),
                 fill: review_height.is_some(),
+                scroll: self.review_scroll.clone(),
                 try_it: crate::task::review::try_it_state(issue, store, &self.previews),
             };
             crate::task::review::panel(issue, state, self.events.clone(), cx).map(|panel| {
@@ -1326,21 +1339,28 @@ impl TaskView {
                 // The open list scrolls on its own, so it never pushes the
                 // description out of the task view.
                 this.child(
-                    v_flex()
-                        .id("git-commits")
-                        .test_support()
-                        .w_full()
-                        .min_w_0()
-                        .gap_0p5()
-                        .map(|this| {
-                            if fill {
-                                this.flex_1().min_h_0()
-                            } else {
-                                this.max_h(gpui_kit::rems(Self::COMMITS_MAX_REM))
-                            }
-                        })
-                        .overflow_y_scroll()
-                        .children(commits),
+                    crate::shell::scrollbar::scroll_area(
+                        "git-commits-scrollbar",
+                        &self.commits_scroll,
+                        v_flex()
+                            .id("git-commits")
+                            .test_support()
+                            .size_full()
+                            .min_h_0()
+                            .gap_0p5()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.commits_scroll)
+                            .children(commits),
+                        cx,
+                    )
+                    .w_full()
+                    .map(|this| {
+                        if fill {
+                            this.flex_1()
+                        } else {
+                            this.max_h(gpui_kit::rems(Self::COMMITS_MAX_REM))
+                        }
+                    }),
                 )
             })
     }
@@ -1490,6 +1510,34 @@ impl TaskView {
                 })
                 .child(view)
         };
+        // Columns: each one scrolls on its own, with its own scrollbar.
+        let column_bars: Vec<(ScrollHandle, gpui_kit::component::scroll::Scrollbar)> = if columns {
+            let mut scrolls = self.column_scrolls.borrow_mut();
+            views
+                .iter()
+                .map(|(ix, _, _)| {
+                    let handle = if *ix == active {
+                        self.preview_scroll.clone()
+                    } else {
+                        if scrolls.len() <= *ix {
+                            scrolls.resize_with(*ix + 1, ScrollHandle::new);
+                        }
+                        scrolls[*ix].clone()
+                    };
+                    let bar = crate::shell::scrollbar::scrollbar(
+                        ("preview-column-scrollbar", *ix),
+                        &handle,
+                        cx,
+                    );
+                    (handle, bar)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let preview_bar = (!columns).then(|| {
+            crate::shell::scrollbar::scrollbar("preview-scrollbar", &self.preview_scroll, cx)
+        });
         let measure = self.measure_preview_width(tabs.len(), cx);
         v_flex()
             .relative()
@@ -1557,22 +1605,33 @@ impl TaskView {
                                     })),
                             )
                         } else if columns {
-                            let scroll = self.preview_scroll.clone();
                             this.child(h_flex().size_full().min_h_0().items_stretch().children(
-                                views.into_iter().map(move |(ix, read_only, view)| {
-                                    div()
-                                        .id(("preview-column", ix))
-                                        .test_support()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h_full()
-                                        .overflow_y_scroll()
-                                        .when(ix == active, |d| d.track_scroll(&scroll))
-                                        .px_4()
-                                        .py_3()
-                                        .when(ix > 0, |d| d.border_l_1().border_color(border))
-                                        .child(body(ix, read_only, view))
-                                }),
+                                views.into_iter().zip(column_bars).map(
+                                    move |((ix, read_only, view), (scroll, bar))| {
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .child(
+                                                div()
+                                                    .id(("preview-column", ix))
+                                                    .test_support()
+                                                    .size_full()
+                                                    .overflow_y_scroll()
+                                                    .track_scroll(&scroll)
+                                                    .px_4()
+                                                    .py_3()
+                                                    .when(ix > 0, |d| {
+                                                        d.border_l_1().border_color(border)
+                                                    })
+                                                    .child(body(ix, read_only, view)),
+                                            )
+                                            .child(bar)
+                                    },
+                                ),
                             ))
                         } else {
                             // With animations on, a newly picked tab's
@@ -1591,6 +1650,9 @@ impl TaskView {
                         }
                     }),
             )
+            // The bar paints over the scroll container's own bounds, so it
+            // sits here, beside it, not inside it.
+            .children(preview_bar)
     }
 
     /// The server's lines for the conflict view, from the cache while
@@ -1742,15 +1804,22 @@ impl TaskView {
                         .border_color(border)
                         .child(theirs_title)
                         .child(
-                            v_flex()
-                                .id("conflict-theirs")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .py_1()
-                                .font_family(mono)
-                                .text_sm()
-                                .children(lines),
+                            crate::shell::scrollbar::scroll_area(
+                                "conflict-theirs-scrollbar",
+                                &self.conflict_scroll,
+                                v_flex()
+                                    .id("conflict-theirs")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.conflict_scroll)
+                                    .py_1()
+                                    .font_family(mono)
+                                    .text_sm()
+                                    .children(lines),
+                                cx,
+                            )
+                            .flex_1(),
                         ),
                 ),
         )

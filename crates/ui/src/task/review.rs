@@ -42,6 +42,8 @@ pub struct PanelState<'a> {
     /// The owner dragged the panel to a height, so it fills its wrapper
     /// instead of following its content.
     pub fill: bool,
+    /// The panel's scroll position, for its scrollbar (LLM-653).
+    pub scroll: gpui_kit::ScrollHandle,
     /// The Try it button, or None when the ticket has no preview build.
     pub try_it: Option<TryIt>,
 }
@@ -206,13 +208,43 @@ pub fn panel(
     let rounds = rounds(earlier, cx);
     let title = if in_review { "Review" } else { "Review rounds" };
     let round_now = state.answers.len() + 1;
+    let panel = v_flex()
+        .id("review-panel")
+        .test_support()
+        .size_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&state.scroll)
+        .px_3()
+        .py_2()
+        .gap_1p5()
+        .text_sm()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::ClipboardCheck)
+                        .xsmall()
+                        .text_color(muted),
+                )
+                .child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title))
+                .when(in_review && !approved_waiting, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("Round {round_now}")),
+                    )
+                }),
+        )
+        .children(body)
+        .children(rounds);
+    // The scrollbar sits beside the scroll container, in a wrapper that
+    // takes the panel's size and its bottom border.
     Some(
-        v_flex()
-            .id("review-panel")
-            .test_support()
+        crate::shell::scrollbar::scroll_area("review-panel-scrollbar", &state.scroll, panel, cx)
             .flex_none()
             .w_full()
-            .min_w_0()
             .map(|this| {
                 if state.fill {
                     this.size_full()
@@ -220,33 +252,8 @@ pub fn panel(
                     this.max_h(gpui_kit::rems(PANEL_MAX_REM))
                 }
             })
-            .overflow_y_scroll()
-            .px_3()
-            .py_2()
-            .gap_1p5()
-            .text_sm()
             .border_b_1()
             .border_color(theme.border)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::ClipboardCheck)
-                            .xsmall()
-                            .text_color(muted),
-                    )
-                    .child(div().font_weight(gpui_kit::FontWeight::MEDIUM).child(title))
-                    .when(in_review && !approved_waiting, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("Round {round_now}")),
-                        )
-                    }),
-            )
-            .children(body)
-            .children(rounds)
             .into_any_element(),
     )
 }

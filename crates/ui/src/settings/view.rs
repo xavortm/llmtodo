@@ -216,6 +216,12 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
+    /// The scroll position its scrollbar follows, for tests (LLM-653).
+    #[cfg(test)]
+    pub fn scroll_handle(&self) -> &gpui_kit::ScrollHandle {
+        &self.scroll
+    }
+
     pub fn new(
         store: Entity<IssueStore>,
         events: ViewEvents,
@@ -894,7 +900,7 @@ impl Render for SettingsView {
             .map(|(ix, row)| self.render_row(ix, row, &values, window, cx))
             .collect();
         let theme = cx.theme();
-        div()
+        let view = div()
             .id("settings-view")
             .test_support()
             .key_context(CONTEXT)
@@ -956,7 +962,10 @@ impl Render for SettingsView {
                             el.child(render_database(db, cx))
                         }),
                 ),
-            )
+            );
+        // The scrollbar sits over the view, beside the scroll container.
+        crate::shell::scrollbar::scroll_area("settings-scrollbar", &self.scroll, view, cx)
+            .size_full()
     }
 }
 

@@ -148,6 +148,8 @@ pub struct Sidebar {
     store_seen: u64,
     /// The teams whose projects the owner hid, by team key (LLM-545).
     collapsed: HashSet<SharedString>,
+    /// The rows' scroll position, for their scrollbar (LLM-653).
+    scroll: gpui_kit::ScrollHandle,
     /// How often the rows counted every issue, for tests.
     #[cfg(test)]
     pub scans: usize,
@@ -187,6 +189,12 @@ impl Counted {
 }
 
 impl Sidebar {
+    /// The scroll position its scrollbar follows, for tests (LLM-653).
+    #[cfg(test)]
+    pub fn scroll_handle(&self) -> &gpui_kit::ScrollHandle {
+        &self.scroll
+    }
+
     pub fn new(store: Entity<IssueStore>, events: ViewEvents, cx: &mut Context<Self>) -> Self {
         // The workspace draws the sidebar as a cached view, so it redraws
         // only when it is notified. Everything it shows comes from the store.
@@ -208,6 +216,7 @@ impl Sidebar {
             counted: HashMap::new(),
             store_seen: 0,
             collapsed: HashSet::new(),
+            scroll: gpui_kit::ScrollHandle::new(),
             #[cfg(test)]
             scans: 0,
         }
@@ -479,6 +488,7 @@ impl Render for Sidebar {
             .p_1()
             .gap_px()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .text_color(theme.sidebar_foreground);
         // The trackers, when the app knows more than one. A click opens
         // one. They are not scopes, so j / k never switch the data.
@@ -693,7 +703,8 @@ impl Render for Sidebar {
                 _ => row.into_any_element(),
             });
         }
-        column
+        crate::shell::scrollbar::scroll_area("sidebar-scrollbar", &self.scroll, column, cx)
+            .size_full()
     }
 }
 

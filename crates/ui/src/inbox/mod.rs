@@ -920,18 +920,24 @@ impl Render for InboxView {
                 )
                 .into_any_element()
         } else {
-            v_flex()
-                .id("inbox-list")
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .px_4()
-                .pb_3()
-                .gap_2()
-                .children(rows)
-                .into_any_element()
+            crate::shell::scrollbar::scroll_area(
+                "inbox-scrollbar",
+                &self.scroll,
+                v_flex()
+                    .id("inbox-list")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px_4()
+                    .pb_3()
+                    .gap_2()
+                    .children(rows),
+                cx,
+            )
+            .flex_1()
+            .into_any_element()
         };
         v_flex()
             .id("inbox-view")

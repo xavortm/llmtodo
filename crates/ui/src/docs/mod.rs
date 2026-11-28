@@ -315,32 +315,48 @@ impl Render for DocView {
                 .min_h_0()
                 .child(Editor::new(&self.editor).h_full())
                 .into_any_element(),
-            (Some(prepared), false) if !prepared.trim().is_empty() => v_flex()
-                .id("doc-preview-body")
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .px_4()
-                .py_3()
-                .child(
-                    TextView::markdown(SharedString::from(format!("doc-{id}")), prepared.clone())
-                        .text_sm()
-                        .on_link_click(move |url, _, window, cx| {
-                            match crate::task::preview::link_target(url, server.as_deref()) {
-                                crate::task::preview::LinkTarget::Issue(key) => {
-                                    link_events.emit(
-                                        ViewEvent::OpenKey(key.to_string()),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                                crate::task::preview::LinkTarget::Browser(url) => cx.open_url(&url),
-                            }
-                        }),
+            (Some(prepared), false) if !prepared.trim().is_empty() => {
+                crate::shell::scrollbar::scroll_area(
+                    "doc-preview-scrollbar",
+                    &self.scroll,
+                    v_flex()
+                        .id("doc-preview-body")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .px_4()
+                        .py_3()
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!("doc-{id}")),
+                                prepared.clone(),
+                            )
+                            .text_sm()
+                            .on_link_click(
+                                move |url, _, window, cx| match crate::task::preview::link_target(
+                                    url,
+                                    server.as_deref(),
+                                ) {
+                                    crate::task::preview::LinkTarget::Issue(key) => {
+                                        link_events.emit(
+                                            ViewEvent::OpenKey(key.to_string()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    crate::task::preview::LinkTarget::Browser(url) => {
+                                        cx.open_url(&url)
+                                    }
+                                },
+                            ),
+                        ),
+                    cx,
                 )
-                .into_any_element(),
+                .flex_1()
+                .into_any_element()
+            }
             (Some(_), false) => v_flex()
                 .flex_1()
                 .items_center()
