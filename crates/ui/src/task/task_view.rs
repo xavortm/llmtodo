@@ -1348,6 +1348,9 @@ impl TaskView {
                             .size_full()
                             .min_h_0()
                             .gap_0p5()
+                            // Room for the scrollbar, so it never covers
+                            // the end of a truncated commit subject.
+                            .pr_3()
                             .overflow_y_scroll()
                             .track_scroll(&self.commits_scroll)
                             .children(commits),

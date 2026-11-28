@@ -520,9 +520,10 @@ fn install_text_style(cx: &mut App) {
         .install(cx);
 }
 
-/// The fill of the selected row in a list or the sidebar. The fill is the
-/// only selection marker, because the app never draws a left border. A
-/// list without focus shows a fainter fill.
+/// The fill of the selected row in a list. The sidebar uses
+/// `sidebar_selection_bg` instead. The fill is the only selection marker,
+/// because the app never draws a left border. A list without focus shows a
+/// fainter fill.
 pub fn selection_bg(theme: &Theme, focused: bool) -> Hsla {
     if focused {
         theme.list_active
