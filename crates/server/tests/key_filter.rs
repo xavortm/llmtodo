@@ -51,9 +51,15 @@ async fn many_keys_cost_no_more_statements_than_one() {
     };
     let (one, page) = statements(json!({ "keys": [keys[0]] })).await;
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    // An ID alone, and only unknown keys.
+    let (_, page) = statements(json!({ "keys": [first_id] })).await;
+    assert_eq!(page["items"][0]["key"], keys[0].as_str());
+    let (_, page) = statements(json!({ "keys": ["ALX-999"] })).await;
+    assert!(page["items"].as_array().unwrap().is_empty());
     // Every key, one that names no issue, and an issue ID, which a key
     // list may hold too.
-    let mut many: Vec<Value> = keys.iter().map(|k| json!(k)).collect();
+    // The first issue comes by its ID alone, so the ID path counts.
+    let mut many: Vec<Value> = keys[1..].iter().map(|k| json!(k)).collect();
     many.push(json!("ALX-999"));
     many.push(json!(first_id));
     let (forty, page) = statements(json!({ "keys": many, "limit": 100 })).await;

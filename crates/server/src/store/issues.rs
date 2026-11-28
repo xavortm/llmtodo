@@ -774,13 +774,23 @@ fn push_key_filter(b: &mut QueryBuilder, q: &IssueQuery) -> ApiResult<()> {
             Err(_) => ids.push(k.to_string()),
         }
     }
-    b.push(
-        " AND (i.id IN (SELECT issue_id FROM issue_keys WHERE key IN (SELECT value FROM json_each(",
-    )
-    .push_bind(serde_json::to_string(&keys)?)
-    .push("))) OR i.id IN (SELECT value FROM json_each(")
-    .push_bind(serde_json::to_string(&ids)?)
-    .push(")))");
+    // One `IN`, so the planner can join it on the primary key. An `OR` of
+    // two would make it read both subqueries for each issue.
+    b.push(" AND i.id IN (");
+    if !keys.is_empty() {
+        b.push("SELECT issue_id FROM issue_keys WHERE key IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(&keys)?)
+            .push("))");
+    }
+    if !keys.is_empty() && !ids.is_empty() {
+        b.push(" UNION ");
+    }
+    if !ids.is_empty() {
+        b.push("SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(&ids)?)
+            .push(")");
+    }
+    b.push(")");
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::model::backend::{Backend, Request};
+use crate::model::scope::Scope;
 use crate::shell::workspace::{LOAD_SETTLE, Workspace};
 
 fn open(
@@ -235,59 +236,176 @@ fn scope_asks(requests: &mut UnboundedReceiver<Request>) -> Vec<String> {
     asked
 }
 
-/// LLM-644: holding j in the sidebar passes saved views and documents
-/// without asking the server for each. The scope it rests on asks once.
-#[gpui_kit::test]
-fn holding_j_in_the_sidebar_asks_only_for_where_it_stops(cx: &mut TestAppContext) {
-    let repeat = std::time::Duration::from_millis(40);
-    let (handle, view, mut requests) = open(cx);
+fn run(handle: AnyWindowHandle, view: &Entity<Workspace>, command: &str, cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
-        view.update(cx, |this, cx| this.run_command("sidebar", window, cx))
+        view.update(cx, |this, cx| this.run_command(command, window, cx))
     })
     .unwrap();
+    cx.run_until_parked();
+}
+
+fn scope(view: &Entity<Workspace>, cx: &mut TestAppContext) -> Scope {
+    cx.read(|cx| view.read(cx).scope(cx))
+}
+
+/// Holds j to the end of the sidebar at key-repeat speed, then k back up
+/// to the last scope that `stop` picks. Returns what it asked on the way.
+fn walk_and_back(
+    handle: AnyWindowHandle,
+    view: &Entity<Workspace>,
+    requests: &mut UnboundedReceiver<Request>,
+    stop: impl Fn(&Scope) -> bool,
+    catalog_mid_hold: bool,
+    cx: &mut TestAppContext,
+) -> Vec<String> {
+    let repeat = std::time::Duration::from_millis(40);
+    run(handle, view, "sidebar", cx);
     press(handle, &["h"], cx);
     settle(cx);
-    scope_asks(&mut requests);
-
-    let mut scopes = Vec::new();
+    scope_asks(requests);
     let mut on_the_way = Vec::new();
+    let mut passed = false;
     for ix in 0..30 {
         press(handle, &["j"], cx);
-        scopes.push(cx.read(|cx| view.read(cx).scope(cx)));
-        let asked = scope_asks(&mut requests);
+        let here = stop(&scope(view, cx));
+        passed |= here;
+        if here && catalog_mid_hold && ix > 0 {
+            // A live catalog change arrives while the key is held.
+            view.update(cx, |this, cx| {
+                let catalog = this.store().read(cx).catalog.clone();
+                this.apply_catalog(catalog, cx);
+            });
+        }
+        let asked = scope_asks(requests);
         if ix > 0 {
             on_the_way.extend(asked);
         }
         cx.executor().advance_clock(repeat);
         cx.run_until_parked();
     }
-    on_the_way.extend(scope_asks(&mut requests));
-    let passed_views = scopes
-        .iter()
-        .filter(|s| matches!(s, crate::model::scope::Scope::View(_)))
-        .count();
-    assert!(passed_views > 0, "the walk passes a saved view: {scopes:?}");
-    assert!(on_the_way.is_empty(), "{on_the_way:?}");
-
-    // Step back onto a saved view and rest there: it asks once.
-    let is_view = |cx: &mut TestAppContext| {
-        matches!(
-            cx.read(|cx| view.read(cx).scope(cx)),
-            crate::model::scope::Scope::View(_)
-        )
-    };
-    for _ in 0..scopes.len() {
-        if is_view(cx) {
+    assert!(passed, "the walk passes the scope to stop on");
+    for _ in 0..30 {
+        if stop(&scope(view, cx)) {
             break;
         }
         press(handle, &["k"], cx);
         cx.executor().advance_clock(repeat);
         cx.run_until_parked();
     }
-    let crate::model::scope::Scope::View(name) = cx.read(|cx| view.read(cx).scope(cx)) else {
+    on_the_way.extend(scope_asks(requests));
+    on_the_way
+}
+
+/// LLM-644: holding j in the sidebar passes saved views and documents
+/// without asking the server for each. The view it rests on asks once.
+#[gpui_kit::test]
+fn holding_j_in_the_sidebar_asks_only_for_the_view_it_stops_on(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    let on_the_way = walk_and_back(
+        handle,
+        &view,
+        &mut requests,
+        |s| matches!(s, Scope::View(_)),
+        false,
+        cx,
+    );
+    assert!(on_the_way.is_empty(), "{on_the_way:?}");
+    let Scope::View(name) = scope(&view, cx) else {
         panic!("rests on a saved view");
     };
-    scope_asks(&mut requests);
     settle(cx);
     assert_eq!(scope_asks(&mut requests), [format!("view {name}")]);
+    settle(cx);
+    assert!(scope_asks(&mut requests).is_empty());
+}
+
+/// The same for a document: the one it rests on asks once.
+#[gpui_kit::test]
+fn holding_j_in_the_sidebar_asks_only_for_the_document_it_stops_on(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    let on_the_way = walk_and_back(
+        handle,
+        &view,
+        &mut requests,
+        |s| matches!(s, Scope::Document(_)),
+        true,
+        cx,
+    );
+    assert!(on_the_way.is_empty(), "{on_the_way:?}");
+    assert!(matches!(scope(&view, cx), Scope::Document(_)));
+    settle(cx);
+    let asked = scope_asks(&mut requests);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].starts_with("doc "), "{asked:?}");
+}
+
+/// A view picked by name right after a sidebar step asks at once, and the
+/// step's gate asks nothing more when it ends.
+#[gpui_kit::test]
+fn a_view_picked_after_a_sidebar_step_asks_once(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    run(handle, &view, "sidebar", cx);
+    press(handle, &["h"], cx);
+    settle(cx);
+    press(handle, &["j"], cx);
+    press(handle, &["j"], cx);
+    scope_asks(&mut requests);
+    view.update(cx, |this, cx| {
+        this.set_scope(Scope::View("Open bugs".into()), cx)
+    });
+    assert_eq!(scope_asks(&mut requests), ["view Open bugs"]);
+    settle(cx);
+    assert!(scope_asks(&mut requests).is_empty());
+}
+
+/// One Ctrl-O back to another scope, with a task open that fits there,
+/// loads the task it lands on at once. A held Ctrl-O loads only where it
+/// stops.
+#[gpui_kit::test]
+fn back_loads_at_once_and_a_held_back_only_where_it_stops(cx: &mut TestAppContext) {
+    let repeat = std::time::Duration::from_millis(40);
+    let (handle, view, mut requests) = open(cx);
+    // Each round leaves one entry in All and one in the team, each with
+    // its own task open.
+    press(handle, &["enter"], cx);
+    for _ in 0..4 {
+        press(handle, &["j"], cx);
+        settle(cx);
+        run(handle, &view, "team llm", cx);
+        press(handle, &["j"], cx);
+        settle(cx);
+        run(handle, &view, "all", cx);
+    }
+    run(handle, &view, "team llm", cx);
+    press(handle, &["j"], cx);
+    settle(cx);
+    loads(&mut requests);
+
+    // One step back, from the team to All: its task loads at once.
+    press(handle, &["ctrl-o"], cx);
+    assert_eq!(scope(&view, cx), Scope::All);
+    let back = open_key(&view, cx);
+    assert_eq!(loads(&mut requests).1, [back]);
+    settle(cx);
+    loads(&mut requests);
+
+    // Held: nothing loads on the way after the first step.
+    let mut on_the_way = Vec::new();
+    for ix in 0..5 {
+        press(handle, &["ctrl-o"], cx);
+        let (fetched, history) = loads(&mut requests);
+        if ix > 0 {
+            on_the_way.extend(fetched);
+            on_the_way.extend(history);
+        }
+        cx.executor().advance_clock(repeat);
+        cx.run_until_parked();
+    }
+    let (fetched, history) = loads(&mut requests);
+    on_the_way.extend(fetched);
+    on_the_way.extend(history);
+    assert!(on_the_way.is_empty(), "{on_the_way:?}");
+    let stop = open_key(&view, cx);
+    settle(cx);
+    assert_eq!(loads(&mut requests).1, [stop]);
 }
