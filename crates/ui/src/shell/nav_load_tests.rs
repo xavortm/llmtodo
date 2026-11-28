@@ -189,3 +189,35 @@ fn a_click_after_a_step_loads_at_once(cx: &mut TestAppContext) {
     assert_eq!(fetched, ["LLM-105"]);
     assert_eq!(history, ["LLM-105"]);
 }
+
+/// The history of a task passed on the way arrives after the selection
+/// moved on, so it is dropped. Coming back to that task asks again.
+#[gpui_kit::test]
+fn a_task_whose_history_was_dropped_asks_again_on_return(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    press(handle, &["enter"], cx);
+    settle(cx);
+    loads(&mut requests);
+
+    press(handle, &["j"], cx);
+    let b = open_key(&view, cx);
+    assert_eq!(loads(&mut requests).1, std::slice::from_ref(&b));
+    press(handle, &["j"], cx);
+    // B's answer arrives while C shows, and is dropped.
+    view.update(cx, |this, cx| {
+        this.apply_event(
+            crate::model::backend::Event::History {
+                key: b.clone(),
+                history: Box::new(
+                    serde_json::from_value(serde_json::json!({"revisions": [], "activity": []}))
+                        .unwrap(),
+                ),
+            },
+            cx,
+        )
+    });
+    press(handle, &["k"], cx);
+    assert_eq!(open_key(&view, cx), b);
+    settle(cx);
+    assert_eq!(loads(&mut requests).1, [b]);
+}
