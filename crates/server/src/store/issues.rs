@@ -734,7 +734,7 @@ async fn push_filters(
     me: &Actor,
     q: &IssueQuery,
 ) -> ApiResult<()> {
-    push_key_filter(b, conn, q).await?;
+    push_key_filter(b, q)?;
     push_org_filters(b, conn, q).await?;
     filter::push(b, conn, me, &q.filter).await?;
     push_link_filters(b, conn, q).await?;
@@ -759,22 +759,38 @@ async fn push_filters(
 
 /// Keeps only the issues named in `q.keys`. A key that names no issue is
 /// skipped, so a list of keys from live events never fails on one that
-/// went away.
-async fn push_key_filter(b: &mut QueryBuilder, conn: &mut Conn, q: &IssueQuery) -> ApiResult<()> {
+/// went away. The keys resolve inside the query, so a long list costs no
+/// round trip per key (LLM-644).
+fn push_key_filter(b: &mut QueryBuilder, q: &IssueQuery) -> ApiResult<()> {
     if q.keys.is_empty() {
         return Ok(());
     }
-    let mut ids = Vec::with_capacity(q.keys.len());
+    // Each entry is a key or an issue ID, as `resolve_id` takes them.
+    let (mut keys, mut ids) = (Vec::new(), Vec::new());
     for k in &q.keys {
-        match resolve_id(conn, k).await {
-            Ok(id) => ids.push(id),
-            Err(e) if e.code == llmtodo_api_types::ErrorCode::NotFound => {}
-            Err(e) => return Err(e),
+        let k = k.trim();
+        match k.parse::<IssueKey>() {
+            Ok(key) => keys.push(key.to_string()),
+            Err(_) => ids.push(k.to_string()),
         }
     }
-    b.push(" AND i.id IN (SELECT value FROM json_each(")
-        .push_bind(serde_json::to_string(&ids)?)
-        .push("))");
+    // One `IN`, so the planner can join it on the primary key. An `OR` of
+    // two would make it read both subqueries for each issue.
+    b.push(" AND i.id IN (");
+    if !keys.is_empty() {
+        b.push("SELECT issue_id FROM issue_keys WHERE key IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(&keys)?)
+            .push("))");
+    }
+    if !keys.is_empty() && !ids.is_empty() {
+        b.push(" UNION ");
+    }
+    if !ids.is_empty() {
+        b.push("SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(&ids)?)
+            .push(")");
+    }
+    b.push(")");
     Ok(())
 }
 

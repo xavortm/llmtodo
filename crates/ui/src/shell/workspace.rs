@@ -402,6 +402,17 @@ pub struct Workspace {
     load_gate: Option<gpui_kit::Task<()>>,
     /// A step came while the gate ran, so its end loads the open task.
     load_owed: bool,
+    /// Set while back or forward moves the scope and the task, so the
+    /// steps on the way do not start the gate (LLM-644).
+    load_paused: bool,
+    /// Runs while sidebar steps come quickly. A step that finds it running
+    /// sends no request for its saved view or document; the scope the
+    /// sidebar rests on asks when it ends (LLM-644).
+    scope_gate: Option<gpui_kit::Task<()>>,
+    /// A step was held, so the gate's end asks for the scope.
+    scope_owed: bool,
+    /// Set while `set_scope_stepping` runs, so the save waits.
+    scope_stepping: bool,
     /// Set while this machine is not the primary copy: the host that holds
     /// the sync lock, if the server knows it.
     not_primary: Option<Option<SharedString>>,
@@ -824,6 +835,10 @@ impl Workspace {
             history_asked: None,
             load_gate: None,
             load_owed: false,
+            scope_gate: None,
+            load_paused: false,
+            scope_owed: false,
+            scope_stepping: false,
             views: ViewHistory::default(),
             questions_seen: None,
             #[cfg(test)]
@@ -1039,6 +1054,8 @@ impl Workspace {
         self.history_asked = None;
         self.load_gate = None;
         self.load_owed = false;
+        self.scope_gate = None;
+        self.scope_owed = false;
         self.views = ViewHistory::default();
         self.view_refresh = None;
         self.task.update(cx, |task, cx| task.close(cx));
@@ -1300,7 +1317,7 @@ impl Workspace {
     /// loads once it settles. The first step loads at once, so one press
     /// or click never waits (LLM-643).
     fn load_after_step(&mut self, cx: &mut Context<Self>) {
-        if self.task.read(cx).detail().is_none() {
+        if self.load_paused || self.task.read(cx).detail().is_none() {
             return;
         }
         if self.load_gate.is_some() {
@@ -2248,6 +2265,14 @@ impl Workspace {
     /// Saves the settings once they rest for `SAVE_FRAME_AFTER`. A drag
     /// changes them every frame, and this saves them once at the end.
     pub fn persist_soon(&mut self, cx: &mut Context<Self>) {
+        // The settings view shows the change now; only the file waits.
+        let now = self.current_settings(cx);
+        self.settings_values.update(cx, |shown, cx| {
+            if *shown != now {
+                *shown = now;
+                cx.notify();
+            }
+        });
         self.save_soon = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_FRAME_AFTER).await;
             this.update(cx, |this, cx| this.persist(cx)).ok();
@@ -2898,6 +2923,12 @@ impl Workspace {
     /// Shows the issues of one team or project, or all of them. The
     /// selection stays on its issue when the new scope has it.
     pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if !self.scope_stepping {
+            // A picked scope asks at once, so a gate from earlier steps
+            // has nothing left to ask for.
+            self.scope_gate = None;
+            self.scope_owed = false;
+        }
         if scope == Scope::Settings && !self.settings_shown(cx) {
             self.settings_return = (self.list.read(cx).scope.clone(), self.selected_issue(cx));
         }
@@ -2915,9 +2946,13 @@ impl Workspace {
         }
         self.close_task_outside(&scope, cx);
         if let Scope::View(view) = &scope {
-            self.request(backend::Request::ViewIssues {
-                name: view.to_string(),
-            });
+            if self.scope_gate.is_some() {
+                self.scope_owed = true;
+            } else {
+                self.request(backend::Request::ViewIssues {
+                    name: view.to_string(),
+                });
+            }
         }
         self.list.update(cx, |list, cx| {
             list.scope = scope.clone();
@@ -2935,7 +2970,13 @@ impl Workspace {
         });
         self.refresh_background_scope(cx);
         self.message = format!("Showing {name}").into();
-        self.persist(cx);
+        // j and k in the sidebar change the scope at key-repeat speed, so
+        // their steps save once they rest. A picked scope saves at once.
+        if self.scope_stepping {
+            self.persist_soon(cx);
+        } else {
+            self.persist(cx);
+        }
     }
 
     /// LLM-149: a task from another team, project or saved view does not
@@ -3025,8 +3066,47 @@ impl Workspace {
         let scope = self
             .sidebar
             .update(cx, |sidebar, cx| sidebar.step(step, cx));
-        self.set_scope(scope, cx);
+        self.set_scope_stepping(scope, cx);
         self.record_view(true, cx);
+    }
+
+    /// `set_scope` for a step that may come at key-repeat speed. The first
+    /// step asks the server at once. Steps that follow within
+    /// `LOAD_SETTLE` ask nothing, and the scope the steps rest on asks
+    /// when they stop, so the views and documents passed on the way never
+    /// reach the server (LLM-644).
+    fn set_scope_stepping(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.scope_stepping = true;
+        self.set_scope(scope, cx);
+        self.scope_stepping = false;
+        self.scope_gate = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOAD_SETTLE).await;
+            this.update(cx, |this, cx| {
+                this.scope_gate = None;
+                if std::mem::take(&mut this.scope_owed) {
+                    this.ask_for_scope(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Asks for what the scope shows and the app lacks: the saved view's
+    /// issues, or the open document's body.
+    fn ask_for_scope(&mut self, cx: &mut Context<Self>) {
+        if let Scope::View(name) = &self.list.read(cx).scope
+            && self
+                .store
+                .read(cx)
+                .view
+                .as_ref()
+                .is_none_or(|v| v.name != *name)
+        {
+            let name = name.to_string();
+            self.request(backend::Request::ViewIssues { name });
+        }
+        // It also asks again for a document that changed meanwhile.
+        self.sync_doc_view(cx);
     }
 
     fn sidebar_down(&mut self, _: &SidebarDown, _: &mut Window, cx: &mut Context<Self>) {
@@ -3348,7 +3428,13 @@ impl Workspace {
         let ask = view.open != Some(id) || held.is_none() || (newer > held && !view.editing);
         self.doc_view.update(cx, |view, cx| view.show(id, cx));
         if ask {
-            self.request(backend::Request::Document { id });
+            // While sidebar steps come quickly, the document the steps
+            // rest on asks when they stop (LLM-644).
+            if self.scope_gate.is_some() {
+                self.scope_owed = true;
+            } else {
+                self.request(backend::Request::Document { id });
+            }
         }
     }
 
@@ -4234,8 +4320,13 @@ impl Workspace {
 
     /// Shows a view from the history.
     fn show_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        // Holding Ctrl-O walks the history at key-repeat speed, so its
+        // steps go through the same gates as j and k (LLM-644).
+        // The scope and the task change in steps here. Only the task that
+        // shows at the end may start the load gate.
+        self.load_paused = true;
         if self.list.read(cx).scope != view.scope {
-            self.set_scope(view.scope.clone(), cx);
+            self.set_scope_stepping(view.scope.clone(), cx);
         }
         // LLM-149: a task opened beside another team or project stays
         // closed, so back and forward never bring it in by surprise.
@@ -4249,10 +4340,11 @@ impl Workspace {
                 }
                 self.task.update(cx, |task, cx| task.show(id, cx));
                 self.set_tab(tab, cx);
-                self.load_open_task(cx);
             }
             None => self.task.update(cx, |task, cx| task.close(cx)),
         }
+        self.load_paused = false;
+        self.load_after_step(cx);
         if view.claims != self.claims.read(cx).is_open() {
             self.claims.update(cx, |claims, cx| {
                 if view.claims {
@@ -4740,7 +4832,8 @@ impl Workspace {
     pub fn set_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.task.update(cx, |task, cx| task.set_tab(ix, cx));
         cx.notify();
-        self.persist(cx);
+        // Next and previous tab repeat while held.
+        self.persist_soon(cx);
     }
 
     fn next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {

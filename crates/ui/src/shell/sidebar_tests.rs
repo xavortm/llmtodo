@@ -1241,6 +1241,10 @@ fn the_chevron_closes_a_team_group_until_it_opens_again(cx: &mut TestAppContext)
     // App and Server are hidden, so j skips to the saved view.
     press(handle, &["h", "j"], cx);
     assert_eq!(scope(&view, cx), Scope::View("Open bugs".into()));
+    // A sidebar step saves once the steps rest (LLM-644).
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
 
     let (handle, view) = open_with(store.load(), store.clone(), cx);
     cx.read(|cx| assert_eq!(view.read(cx).scope(cx), Scope::View("Open bugs".into())));

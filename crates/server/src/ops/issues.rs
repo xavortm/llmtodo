@@ -97,9 +97,27 @@ pub async fn deps(c: &mut Conn, r: &str, open: bool) -> ApiResult<DepNode> {
 /// The description revisions and the activity of an issue.
 pub async fn history(c: &mut Conn, r: &str, bodies: bool) -> ApiResult<History> {
     let id = issues::resolve_id(c, r).await?;
+    let actors = actors::all(c).await?;
+    // On Postgres, outside a transaction, the two reads run at once on
+    // their own connections, as an issue's detail does (LLM-644).
+    let (revisions, activity) = match c.read_pool() {
+        Some(pool) => {
+            let c = || async { pool.acquire().await.map_err(crate::error::ApiError::from) };
+            tokio::try_join!(
+                async {
+                    revisions::revisions_with(&mut c().await?, "issue", &id, bodies, &actors).await
+                },
+                async { activity::for_issue_with(&mut c().await?, &id, &actors).await },
+            )?
+        }
+        None => (
+            revisions::revisions_with(c, "issue", &id, bodies, &actors).await?,
+            activity::for_issue_with(c, &id, &actors).await?,
+        ),
+    };
     Ok(History {
-        revisions: revisions::revisions(c, "issue", &id, bodies).await?,
-        activity: activity::for_issue(c, &id).await?,
+        revisions,
+        activity,
     })
 }
 
