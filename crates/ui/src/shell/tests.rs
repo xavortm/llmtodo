@@ -2376,6 +2376,29 @@ fn open_with_settings(
     })
 }
 
+/// Opens the workspace with `settings` and opens the first task.
+pub(crate) fn open_task_with_settings(
+    path: &std::path::Path,
+    settings: crate::settings::UiSettings,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<Workspace>) {
+    let (handle, view) = open_with_settings(path, settings, cx);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (handle, view)
+}
+
+/// The checkbox row of `part` in the eye menu.
+pub(crate) fn task_part_entry(part: crate::task::parts::Part) -> (&'static str, usize) {
+    ("parts-item", part as usize)
+}
+
 #[gpui_kit::test]
 fn a_window_drag_saves_the_frame_once_it_stops(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -3420,17 +3443,14 @@ fn header_columns(window: &mut gpui_kit::Window) -> Vec<crate::issues::columns::
         .collect()
 }
 
-/// Right-clicks a column heading and clicks the checklist entry of `column`.
+/// Right-clicks a column heading and clicks the checkbox of `column`. The
+/// menu stays open after the click (LLM-656), so this closes it after.
 fn click_column_entry(
     handle: AnyWindowHandle,
     heading: &'static str,
     column: crate::issues::columns::Column,
     cx: &mut TestAppContext,
 ) {
-    let entry = crate::issues::columns::Column::ALL
-        .iter()
-        .position(|c| *c == column)
-        .unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.right_click(heading, cx);
@@ -3439,11 +3459,19 @@ fn click_column_entry(
     .unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.within("popup-menu").click(entry, cx);
+        window
+            .within("popup-menu")
+            .click(("column-item", column as usize), cx);
     })
     .unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_some(),
+            "the menu stays open"
+        );
+        window.press("escape", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -3491,7 +3519,7 @@ fn the_heading_menu_hides_a_column_and_saves_the_choice(cx: &mut TestAppContext)
     .unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let entry = |column| Column::ALL.iter().position(|c| *c == column).unwrap();
+        let entry = |column: Column| ("column-item", column as usize);
         let menu = window.within("popup-menu");
         assert_eq!(menu.find(entry(Column::Key)).checked(), Some(false));
         assert_eq!(menu.find(entry(Column::Status)).checked(), Some(true));

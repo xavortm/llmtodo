@@ -2537,35 +2537,42 @@ impl IssueList {
             .border_b_1()
             .border_color(border)
             .child(cells)
-            // A checklist of the columns. It reads the list each time it
-            // opens, so the checks are always current.
+            // A checklist of the columns. Each box reads the list as the
+            // menu draws, so it follows a click while the menu stays open
+            // (LLM-656).
             .context_menu(move |menu, _, cx| {
-                let (hidden, group, mixed) = list
+                let (group, mixed) = list
                     .upgrade()
                     .map(|list| {
                         let list = list.read(cx);
-                        (
-                            list.hidden_columns.clone(),
-                            list.group,
-                            list.scope.mixes_projects(),
-                        )
+                        (list.group, list.scope.mixes_projects())
                     })
-                    .unwrap_or((Vec::new(), GroupBy::None, false));
+                    .unwrap_or((GroupBy::None, false));
                 Column::ALL.into_iter().fold(menu, |menu, column| {
                     // Simplify UI decides these columns (LLM-586), so the
                     // owner's own choice waits until it is off.
                     let simplified = crate::shell::simplify::hides_column(column, cx);
-                    menu.menu_with_check_and_disabled(
+                    // The order line shows only under "group by parent".
+                    // A project's own list has no project column.
+                    let disabled = column == Column::Title
+                        || simplified
+                        || (column == Column::Order && group != GroupBy::Parent)
+                        || (column == Column::Project && !mixed);
+                    let read = list.clone();
+                    menu.item(crate::shell::checklist::check_item(
+                        ("column-item", column as usize),
                         column.label(),
-                        !hidden.contains(&column) && !simplified,
-                        Box::new(columns::ToggleColumn(column)),
-                        // The order line shows only under "group by parent".
-                        // A project's own list has no project column.
-                        column == Column::Title
-                            || simplified
-                            || (column == Column::Order && group != GroupBy::Parent)
-                            || (column == Column::Project && !mixed),
-                    )
+                        move |cx| {
+                            !crate::shell::simplify::hides_column(column, cx)
+                                && read
+                                    .upgrade()
+                                    .is_some_and(|l| !l.read(cx).hidden_columns.contains(&column))
+                        },
+                        disabled,
+                        move |window, cx| {
+                            window.dispatch_action(Box::new(columns::ToggleColumn(column)), cx);
+                        },
+                    ))
                 })
             })
     }

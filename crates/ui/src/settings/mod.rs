@@ -100,6 +100,9 @@ pub struct UiSettings {
     pub last_task: Option<String>,
     /// Columns the owner hid in the issue list, by `Column::setting` name.
     pub hidden_columns: Vec<String>,
+    /// Parts the owner hid in the task view, by `task::parts::Part::setting`
+    /// name (LLM-656).
+    pub hidden_task_parts: Vec<String>,
     /// Sudo, the pixel cat under the sidebar.
     pub mascot: bool,
     /// Experimental: a light line through the titles of Done tasks in the
@@ -154,6 +157,7 @@ impl Default for UiSettings {
             open_last_view: true,
             last_task: None,
             hidden_columns: Vec::new(),
+            hidden_task_parts: Vec::new(),
             mascot: true,
             strike_done: true,
             animations: false,
@@ -176,6 +180,7 @@ struct Preferences {
     simplify_ui: bool,
     strike_done: bool,
     hidden_columns: Vec<String>,
+    hidden_task_parts: Vec<String>,
     hide_closed: bool,
     hide_closed_days: u32,
     open_last_view: bool,
@@ -229,6 +234,7 @@ impl Preferences {
             simplify_ui: s.simplify_ui,
             strike_done: s.strike_done,
             hidden_columns: s.hidden_columns.clone(),
+            hidden_task_parts: s.hidden_task_parts.clone(),
             hide_closed: s.hide_closed,
             hide_closed_days: s.hide_closed_days,
             open_last_view: s.open_last_view,
@@ -246,6 +252,7 @@ impl Preferences {
         s.simplify_ui = self.simplify_ui;
         s.strike_done = self.strike_done;
         s.hidden_columns = self.hidden_columns;
+        s.hidden_task_parts = self.hidden_task_parts;
         s.hide_closed = self.hide_closed;
         s.hide_closed_days = self.hide_closed_days;
         s.open_last_view = self.open_last_view;

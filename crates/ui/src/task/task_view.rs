@@ -39,6 +39,7 @@ use crate::shell::view_events::{IssueAction, ViewEvent, ViewEvents};
 use crate::shell::widgets::{self, lock_colors};
 use crate::task::fold_highlighter;
 use crate::task::panel_resize;
+use crate::task::parts::{Part, TogglePart};
 use crate::task::sections;
 use crate::task::vim_editor::{self, Command, VimMode};
 
@@ -129,6 +130,8 @@ pub struct TaskView {
     /// The panels the owner dragged to a height, in rem, by panel name.
     /// See `panel_resize`.
     pub panel_heights: std::collections::BTreeMap<String, f32>,
+    /// The parts the owner hid with the eye menu (LLM-656), for every task.
+    pub hidden_parts: Vec<Part>,
     /// The claim bar shows every line, not only the first three.
     claim_expanded: bool,
     /// The git panel lists every commit, not only the first three.
@@ -219,6 +222,7 @@ impl TaskView {
             register: None,
             open_tabs: HashMap::new(),
             panel_heights: Default::default(),
+            hidden_parts: Vec::new(),
             claim_expanded: false,
             git_expanded: false,
             focus_by_mouse: false,
@@ -655,23 +659,33 @@ impl TaskView {
         let header = self.render_detail_header(issue, window, cx);
         // Simplify UI keeps the title, the description and the review panel.
         let simple = crate::shell::simplify::on(cx);
-        let meta_line = (!simple).then(|| self.render_meta_line(issue, cx));
+        let meta_line = (!simple)
+            .then(|| self.render_meta_line(issue, cx))
+            .flatten();
 
         let git = self
             .store
             .read(cx)
             .git_shared(issue.id)
             .filter(|g| has_git(g));
-        let git = git.filter(|_| !simple);
-        let claim_bar = issue.claim.clone().filter(|_| !simple).map(|claim| {
-            self.render_claim_bar(&claim, git.as_deref(), cx)
-                .into_any_element()
-        });
+        let git = git.filter(|_| self.shows(Part::Git, cx));
+        let claim_bar = issue
+            .claim
+            .clone()
+            .filter(|_| self.shows(Part::Lock, cx))
+            .map(|claim| {
+                self.render_claim_bar(&claim, git.as_deref(), cx)
+                    .into_any_element()
+            });
         // Analyzing shows only without a claim: Locked says more.
         let analyzing_bar = issue
             .analyzing
             .clone()
-            .filter(|a| !simple && issue.claim.is_none() && a.is_live(jiff::Timestamp::now()))
+            .filter(|a| {
+                self.shows(Part::Analyzing, cx)
+                    && issue.claim.is_none()
+                    && a.is_live(jiff::Timestamp::now())
+            })
             .map(|a| Self::render_analyzing_bar(&a, issue.id, cx).into_any_element());
         // A project's linked repo wins over the worktree's `origin`.
         let repo = issue
@@ -697,7 +711,7 @@ impl TaskView {
                 self.events.clone(),
             )
         });
-        let review_panel = {
+        let review_panel = self.shows(Part::Review, cx).then(|| {
             let store = self.store.read(cx);
             let state = crate::task::review::PanelState {
                 answers: store.reviews(issue.id),
@@ -717,7 +731,8 @@ impl TaskView {
                     self.events.clone(),
                 )
             })
-        };
+        });
+        let review_panel = review_panel.flatten();
         // With animations on, each panel eases to its height on a move to
         // another task.
         let motion = &self.panel_motion;
@@ -797,16 +812,19 @@ impl TaskView {
                     .children(review_panel)
                     .children(git_bar)
                     // Dragged panels shrink before the description does, so
-                    // it always keeps some room.
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .when(dragged, |this| {
-                                this.min_h(gpui_kit::rems(panel_resize::BODY_MIN_REM))
-                            })
-                            .child(body),
-                    ),
+                    // it always keeps some room. The eye menu can hide it
+                    // in the preview (LLM-656); the editor always shows.
+                    .when(!preview || self.shows(Part::Description, cx), |this| {
+                        this.child(
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .when(dragged, |this| {
+                                    this.min_h(gpui_kit::rems(panel_resize::BODY_MIN_REM))
+                                })
+                                .child(body),
+                        )
+                    }),
             )
     }
 
@@ -2105,17 +2123,95 @@ impl TaskView {
                 .filter(|_| !simple)
                 .map(|w| on_first_line("detail-waiting", w.into_any_element())),
             )
+            .child(on_first_line("detail-parts", self.parts_button(cx)))
+    }
+
+    /// Whether the task view shows `part`: the owner did not hide it, and
+    /// Simplify UI does not hide it either.
+    pub fn shows(&self, part: Part, cx: &App) -> bool {
+        !self.hidden_parts.contains(&part) && !(part.simplified() && crate::shell::simplify::on(cx))
+    }
+
+    /// Hides `part`, or shows it again. Simplify UI hides it anyway, so a
+    /// toggle then would change the saved choice with nothing to see.
+    pub fn toggle_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        if part.simplified() && crate::shell::simplify::on(cx) {
+            return;
+        }
+        match self.hidden_parts.iter().position(|p| *p == part) {
+            Some(ix) => {
+                self.hidden_parts.remove(ix);
+            }
+            None => self.hidden_parts.push(part),
+        }
+        cx.notify();
+    }
+
+    /// The eye button at the right end of the title row. Its menu is a
+    /// checklist of the parts the task view can hide, like the column
+    /// heading menu of the list. It reads the view each time it opens, so
+    /// the checks are always current.
+    fn parts_button(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let me = cx.entity().downgrade();
+        with_card(
+            "parts-tip",
+            Button::new("detail-parts-button")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Eye)
+                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, cx| {
+                    let simple = crate::shell::simplify::on(cx);
+                    // The small items of the meta line, a line, then the
+                    // panels.
+                    Part::ALL.into_iter().fold(menu, |menu, part| {
+                        let simplified = simple && part.simplified();
+                        let read = me.clone();
+                        let menu = if part == Part::FIRST_PANEL {
+                            menu.separator()
+                        } else {
+                            menu
+                        };
+                        menu.item(crate::shell::checklist::check_item(
+                            ("parts-item", part as usize),
+                            part.label(),
+                            move |cx| read.upgrade().is_some_and(|v| v.read(cx).shows(part, cx)),
+                            simplified,
+                            move |window, cx| {
+                                window.dispatch_action(Box::new(TogglePart(part)), cx);
+                            },
+                        ))
+                    })
+                }),
+            Card::text("Show or hide parts of the task view"),
+        )
+        .into_any_element()
     }
 
     /// The second line under the title: the labels, the cost, time and
     /// estimates, and the dependencies. Each is one group. The line wraps
     /// on a narrow task view, and a group wraps inside itself too.
-    fn render_meta_line(&self, issue: &Issue, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let priority = self.render_priority_button(issue);
-        let labels = self.render_labels_group(issue, cx);
-        let cost = self.render_cost_line(issue, cx);
-        let deps = self.render_dependencies(issue, cx);
-        h_flex()
+    /// None when the owner hid every group of it.
+    fn render_meta_line(
+        &self,
+        issue: &Issue,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let priority = self
+            .shows(Part::Priority, cx)
+            .then(|| self.render_priority_button(issue).into_any_element());
+        let labels = self
+            .shows(Part::Labels, cx)
+            .then(|| self.render_labels_group(issue, cx).into_any_element());
+        let cost = self
+            .shows(Part::Cost, cx)
+            .then(|| self.render_cost_line(issue, cx).into_any_element());
+        let deps = self
+            .shows(Part::Deps, cx)
+            .then(|| self.render_dependencies(issue, cx));
+        if priority.is_none() && labels.is_none() && cost.is_none() && deps.is_none() {
+            return None;
+        }
+        let line = h_flex()
             .id("detail-meta")
             .test_support()
             .w_full()
@@ -2127,10 +2223,11 @@ impl TaskView {
             .px_3()
             .pb_2()
             .text_xs()
-            .child(priority)
-            .child(labels)
-            .child(cost)
-            .child(deps)
+            .children(priority)
+            .children(labels)
+            .children(cost)
+            .children(deps);
+        Some(line.into_any_element())
     }
 
     /// The priority button: the level's icon and name. Its menu changes
@@ -2199,30 +2296,40 @@ impl TaskView {
                     .icon(IconName::Tag)
                     .label("Labels")
                     .dropdown_menu(move |menu, _, cx| {
-                        let store = store.read(cx);
-                        let Some(current) = store.get(issue_id).map(|i| i.labels.clone()) else {
+                        if store.read(cx).get(issue_id).is_none() {
                             return menu;
-                        };
-                        let labels = store.catalog.labels.clone();
-                        labels
-                            .into_iter()
-                            .fold(menu.scrollable(true), |menu, label| {
+                        }
+                        let labels = store.read(cx).catalog.labels.clone();
+                        labels.into_iter().enumerate().fold(
+                            menu.scrollable(true),
+                            |menu, (ix, label)| {
                                 let events = label_events.clone();
-                                menu.item(
-                                    PopupMenuItem::new(label.name.clone())
-                                        .checked(current.contains(&label))
-                                        .on_click(move |_, window, cx| {
-                                            events.emit(
-                                                ViewEvent::OnIssue(
-                                                    issue_id,
-                                                    IssueAction::ToggleLabel(label.clone()),
-                                                ),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            })
+                                let read = store.clone();
+                                let shown = label.clone();
+                                // Several labels at once: a checkbox, and
+                                // the menu stays open (LLM-656).
+                                menu.item(crate::shell::checklist::check_item(
+                                    ("labels-item", ix),
+                                    label.name.clone(),
+                                    move |cx| {
+                                        read.read(cx)
+                                            .get(issue_id)
+                                            .is_some_and(|i| i.labels.contains(&shown))
+                                    },
+                                    false,
+                                    move |window, cx| {
+                                        events.emit(
+                                            ViewEvent::OnIssue(
+                                                issue_id,
+                                                IssueAction::ToggleLabel(label.clone()),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                            },
+                        )
                     }),
                 Card::text("Add or remove labels (:label)"),
             ))
