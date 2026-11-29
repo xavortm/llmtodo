@@ -1,8 +1,8 @@
 //! The parts of the task view the owner can hide (LLM-656). The eye
 //! button at the right end of the title row opens a checklist of them, as
 //! the column heading menu does for the list. The choice applies to every
-//! task, and `config.toml` keeps it. The title and the description always
-//! show.
+//! task, and `config.toml` keeps it. The title always shows. A hidden
+//! description shows again while the owner edits it.
 
 use gpui_kit::Action;
 
@@ -30,11 +30,14 @@ pub enum Part {
     Review,
     /// The git panel.
     Git,
+    /// The description, with its tabs. It hides only in the preview: the
+    /// editor always shows.
+    Description,
 }
 
 impl Part {
     /// Every part, in the order the task view shows them.
-    pub const ALL: [Part; 8] = [
+    pub const ALL: [Part; 9] = [
         Part::Priority,
         Part::Labels,
         Part::Cost,
@@ -43,6 +46,7 @@ impl Part {
         Part::Analyzing,
         Part::Review,
         Part::Git,
+        Part::Description,
     ];
 
     /// The first panel. The eye menu draws a line above it, so the small
@@ -61,6 +65,7 @@ impl Part {
             Part::Analyzing => "Analyzed by",
             Part::Review => "Review",
             Part::Git => "Git",
+            Part::Description => "Description",
         }
     }
 
@@ -75,6 +80,7 @@ impl Part {
             Part::Analyzing => "analyzing",
             Part::Review => "review",
             Part::Git => "git",
+            Part::Description => "description",
         }
     }
 
@@ -85,7 +91,7 @@ impl Part {
     /// Whether Simplify UI hides this part anyway (LLM-586). It keeps the
     /// title, the description and the review panel.
     pub fn simplified(self) -> bool {
-        self != Part::Review
+        !matches!(self, Part::Review | Part::Description)
     }
 }
 
@@ -103,7 +109,7 @@ mod tests {
         for part in Part::ALL {
             assert_eq!(Part::from_setting(part.setting()), Some(part));
         }
-        assert_eq!(Part::from_setting("description"), None);
+        assert_eq!(Part::from_setting("title"), None);
     }
 
     #[test]

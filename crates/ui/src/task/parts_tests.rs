@@ -210,3 +210,41 @@ fn the_labels_menu_stays_open_for_several_labels(cx: &mut TestAppContext) {
         before as i32 + change(first) + change(second)
     );
 }
+
+/// The description hides in the preview, and the editor still shows.
+#[gpui_kit::test]
+fn the_eye_menu_hides_the_description(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, view) =
+        open_task_with_settings(&dir.path().join("ui.json"), Default::default(), cx);
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find("preview").is_some());
+    })
+    .unwrap();
+    open_menu(handle, cx);
+    click_part(handle, Part::Description, cx);
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("preview").is_none());
+        assert!(window.try_find("detail-title").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.read(|cx| {
+        assert_eq!(
+            view.read(cx).current_settings(cx).hidden_task_parts,
+            ["description"]
+        );
+    });
+    // Editing shows the description again: the editor and its header.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("e", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).detail(cx).map(|d| d.mode),
+            Some(crate::task::task_view::DetailMode::Editing)
+        );
+        assert!(window.try_find("mode-toggle").is_some());
+    })
+    .unwrap();
+}

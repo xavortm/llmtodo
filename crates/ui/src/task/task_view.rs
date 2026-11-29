@@ -812,16 +812,19 @@ impl TaskView {
                     .children(review_panel)
                     .children(git_bar)
                     // Dragged panels shrink before the description does, so
-                    // it always keeps some room.
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .when(dragged, |this| {
-                                this.min_h(gpui_kit::rems(panel_resize::BODY_MIN_REM))
-                            })
-                            .child(body),
-                    ),
+                    // it always keeps some room. The eye menu can hide it
+                    // in the preview (LLM-656); the editor always shows.
+                    .when(!preview || self.shows(Part::Description, cx), |this| {
+                        this.child(
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .when(dragged, |this| {
+                                    this.min_h(gpui_kit::rems(panel_resize::BODY_MIN_REM))
+                                })
+                                .child(body),
+                        )
+                    }),
             )
     }
 
