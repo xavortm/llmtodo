@@ -35,7 +35,7 @@ pub fn issue_menu(
         let delete_events = events.clone();
         let deleted = issue.deleted;
         let current_status = issue.status.clone();
-        let current_labels = issue.labels.clone();
+        let label_store = store.clone();
         let wait_events = events.clone();
         let current_waiting = issue.waiting_on;
         let statuses = store.read(cx).catalog.team_statuses(&issue.team).to_vec();
@@ -101,26 +101,34 @@ pub fn issue_menu(
                 })
             })
             .submenu("Labels", window, cx, move |menu, _, _| {
-                labels
-                    .iter()
-                    .cloned()
-                    .fold(menu.scrollable(true), |menu, label| {
+                labels.iter().cloned().enumerate().fold(
+                    menu.scrollable(true),
+                    |menu, (ix, label)| {
                         let events = label_events.clone();
-                        menu.item(
-                            PopupMenuItem::new(label.name.clone())
-                                .checked(current_labels.contains(&label))
-                                .on_click(move |_, window, cx| {
-                                    events.emit(
-                                        ViewEvent::OnIssue(
-                                            id,
-                                            IssueAction::ToggleLabel(label.clone()),
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                        )
-                    })
+                        let store = label_store.clone();
+                        let shown = label.clone();
+                        // Several labels at once: a checkbox, and the
+                        // menu stays open (LLM-656).
+                        menu.item(crate::shell::checklist::check_item(
+                            ("issue-menu-label", ix),
+                            label.name.clone(),
+                            move |cx| {
+                                store
+                                    .read(cx)
+                                    .get(id)
+                                    .is_some_and(|i| i.labels.contains(&shown))
+                            },
+                            false,
+                            move |window, cx| {
+                                events.emit(
+                                    ViewEvent::OnIssue(id, IssueAction::ToggleLabel(label.clone())),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ))
+                    },
+                )
             })
             .submenu("Waiting on", window, cx, move |menu, _, _| {
                 [

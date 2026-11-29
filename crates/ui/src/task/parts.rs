@@ -45,6 +45,10 @@ impl Part {
         Part::Git,
     ];
 
+    /// The first panel. The eye menu draws a line above it, so the small
+    /// items of the meta line form their own group.
+    pub const FIRST_PANEL: Part = Part::Lock;
+
     /// The entry in the eye menu. It is the name the part shows in the
     /// task view, so the owner finds it.
     pub fn label(self) -> &'static str {

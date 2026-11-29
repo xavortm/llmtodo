@@ -2157,19 +2157,26 @@ impl TaskView {
                 .xsmall()
                 .icon(IconName::Eye)
                 .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, cx| {
-                    let hidden = me
-                        .upgrade()
-                        .map(|view| view.read(cx).hidden_parts.clone())
-                        .unwrap_or_default();
                     let simple = crate::shell::simplify::on(cx);
+                    // The small items of the meta line, a line, then the
+                    // panels.
                     Part::ALL.into_iter().fold(menu, |menu, part| {
                         let simplified = simple && part.simplified();
-                        menu.menu_with_check_and_disabled(
+                        let read = me.clone();
+                        let menu = if part == Part::FIRST_PANEL {
+                            menu.separator()
+                        } else {
+                            menu
+                        };
+                        menu.item(crate::shell::checklist::check_item(
+                            ("parts-item", part as usize),
                             part.label(),
-                            !hidden.contains(&part) && !simplified,
-                            Box::new(TogglePart(part)),
+                            move |cx| read.upgrade().is_some_and(|v| v.read(cx).shows(part, cx)),
                             simplified,
-                        )
+                            move |window, cx| {
+                                window.dispatch_action(Box::new(TogglePart(part)), cx);
+                            },
+                        ))
                     })
                 }),
             Card::text("Show or hide parts of the task view"),
@@ -2286,30 +2293,40 @@ impl TaskView {
                     .icon(IconName::Tag)
                     .label("Labels")
                     .dropdown_menu(move |menu, _, cx| {
-                        let store = store.read(cx);
-                        let Some(current) = store.get(issue_id).map(|i| i.labels.clone()) else {
+                        if store.read(cx).get(issue_id).is_none() {
                             return menu;
-                        };
-                        let labels = store.catalog.labels.clone();
-                        labels
-                            .into_iter()
-                            .fold(menu.scrollable(true), |menu, label| {
+                        }
+                        let labels = store.read(cx).catalog.labels.clone();
+                        labels.into_iter().enumerate().fold(
+                            menu.scrollable(true),
+                            |menu, (ix, label)| {
                                 let events = label_events.clone();
-                                menu.item(
-                                    PopupMenuItem::new(label.name.clone())
-                                        .checked(current.contains(&label))
-                                        .on_click(move |_, window, cx| {
-                                            events.emit(
-                                                ViewEvent::OnIssue(
-                                                    issue_id,
-                                                    IssueAction::ToggleLabel(label.clone()),
-                                                ),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            })
+                                let read = store.clone();
+                                let shown = label.clone();
+                                // Several labels at once: a checkbox, and
+                                // the menu stays open (LLM-656).
+                                menu.item(crate::shell::checklist::check_item(
+                                    ("labels-item", ix),
+                                    label.name.clone(),
+                                    move |cx| {
+                                        read.read(cx)
+                                            .get(issue_id)
+                                            .is_some_and(|i| i.labels.contains(&shown))
+                                    },
+                                    false,
+                                    move |window, cx| {
+                                        events.emit(
+                                            ViewEvent::OnIssue(
+                                                issue_id,
+                                                IssueAction::ToggleLabel(label.clone()),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                            },
+                        )
                     }),
                 Card::text("Add or remove labels (:label)"),
             ))
