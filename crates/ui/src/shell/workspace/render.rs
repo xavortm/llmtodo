@@ -262,7 +262,10 @@ impl Workspace {
         context.add(CONTEXT);
         // The claims list takes its own keys, so no list key fires under it.
         // A day list opened by hover leaves the keys to the list.
-        let mode = if self.claims.read(cx).is_open() || self.day_tasks.read(cx).is_pinned() {
+        let mode = if self.bg_preview.is_some()
+            || self.claims.read(cx).is_open()
+            || self.day_tasks.read(cx).is_pinned()
+        {
             "overlay"
         } else {
             self.vim_mode(window, cx)
@@ -646,10 +649,17 @@ impl Render for Workspace {
             .when(self.bg_panel_open, |this| {
                 this.child(self.render_background_panel(window, cx))
             })
+            .when_some(self.bg_preview.clone(), |this, path| {
+                this.child(self.render_background_preview(path, window, cx))
+            })
             .on_drag_move(cx.listener(Self::drag_background_panel))
             .on_action(cx.listener(
                 |this, _: &crate::settings::backgrounds::CloseBackgroundPanel, window, cx| {
-                    this.close_background_panel(window, cx)
+                    if this.bg_preview.is_some() {
+                        this.close_background_preview(cx);
+                    } else {
+                        this.close_background_panel(window, cx);
+                    }
                 },
             ))
             .children(self.render_flash())
@@ -754,6 +764,99 @@ impl Workspace {
                 .child(panel)
                 .into_any_element(),
         }
+    }
+
+    fn render_background_preview(
+        &self,
+        path: std::path::PathBuf,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let viewport = window.viewport_size();
+        let width = (viewport.width * 0.8)
+            .min(gpui_kit::px(960.))
+            .max(gpui_kit::px(240.));
+        let height = (viewport.height * 0.8)
+            .min(gpui_kit::px(680.))
+            .max(gpui_kit::px(200.));
+        let title: SharedString = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+            .into();
+        let card = v_flex()
+            .id("bg-preview-card")
+            .test_support()
+            .w(width)
+            .h(height)
+            .p_3()
+            .gap_2()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("bg-preview-title")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        Button::new("bg-preview-close")
+                            .icon(gpui_kit::assets::IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .tab_stop(false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_background_preview(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bg-preview-image")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(theme.radius)
+                    .overflow_hidden()
+                    .bg(theme.background)
+                    .child(crate::shell::backdrop::preview(path)),
+            );
+        div()
+            .id("bg-preview-modal")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_8()
+            .bg(gpui_kit::black().opacity(0.65))
+            .occlude()
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_background_preview(cx)),
+            )
+            .child(crate::shell::motion::enter(card, "bg-preview-enter", cx))
+            .into_any_element()
     }
 
     fn drag_background_panel(

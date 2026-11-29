@@ -146,11 +146,6 @@ impl Row {
         }
     }
 
-    /// A row that tries out a feature shows an "Experimental" tag.
-    fn experimental(self) -> bool {
-        self == Self::StrikeDone
-    }
-
     /// A number row holds its own field, the theme row its previews and
     /// the appearance row its buttons. Clicking the row itself does
     /// nothing, so it gets no hover change.
@@ -171,13 +166,12 @@ pub fn hidden_hint(on: bool, days: u32, count: usize) -> String {
         format!("{count} closed tasks")
     };
     let hint = match (on, count) {
-        (_, 0) => "No closed task is this old".into(),
+        (_, 0) => "No closed tasks match".into(),
         (true, _) => format!("Hiding {tasks}"),
-        (false, 1) => format!("{tasks} is this old"),
-        (false, _) => format!("{tasks} are this old"),
+        (false, _) => format!("Would hide {tasks}"),
     };
     if days == 0 {
-        format!("0 hides closed tasks at once. {hint}")
+        format!("0 hides immediately. {hint}")
     } else {
         hint
     }
@@ -544,26 +538,27 @@ impl SettingsView {
 
     fn help(&self, row: Row, values: &UiSettings, cx: &App) -> Option<SharedString> {
         let text: SharedString = match row {
-            Row::HideClosed => "Hide Done and Canceled tasks from the list. A task that an open task waits for stays".into(),
+            Row::HideClosed => {
+                "Hide Done and Canceled tasks unless an open task depends on them".into()
+            }
             Row::HideClosedDays => hidden_hint(
                 values.hide_closed,
                 values.hide_closed_days,
                 self.hidden_count(values.hide_closed_days, cx),
             )
             .into(),
-            Row::Vim => "Off: the description editor types as usual".into(),
-            Row::OpenLast => "Off: the app always opens All issues".into(),
-            Row::Mascot => "Your pixel pet in the sidebar. It works while an agent works, \
-                 and sleeps when nothing happens"
-                .into(),
-            Row::Theme => "Every theme has a light and a dark mode".into(),
+            Row::Vim => "Use Vim motions in the description editor".into(),
+            Row::OpenLast => "Start in All issues when off".into(),
+            Row::Mascot => {
+                "Pixel cat in the sidebar that works with agents and naps when idle".into()
+            }
+            Row::Theme => "All themes include light and dark modes".into(),
             Row::Appearance => "Auto follows macOS".into(),
-            Row::Animations => "Short movement when panels open, menus appear, and you hover or click"
-                .into(),
-            Row::SimplifyUi => "Show only the essentials: fewer list columns, no stats strip, \
-                 and the task's title, description and review"
-                .into(),
-            Row::StrikeDone => "A light line through the titles of Done tasks in the list".into(),
+            Row::Animations => "Smooth transitions for panels, menus, and buttons".into(),
+            Row::SimplifyUi => {
+                "Minimal layout with fewer columns and essential task details".into()
+            }
+            Row::StrikeDone => "Strike through titles of Done tasks".into(),
             Row::Zoom => return None,
         };
         Some(text)
@@ -692,27 +687,7 @@ impl SettingsView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().text_sm().child(row.title()))
-                            .when(row.experimental(), |this| {
-                                this.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "{}-experimental",
-                                            row.id()
-                                        )))
-                                        .test_support()
-                                        .child(
-                                            Tag::secondary()
-                                                .outline()
-                                                .xsmall()
-                                                .child("Experimental"),
-                                        ),
-                                )
-                            }),
-                    )
+                    .child(div().text_sm().child(row.title()))
                     .when_some(help, |this, help| {
                         this.child(div().text_xs().text_color(muted).child(help))
                     })
@@ -990,13 +965,26 @@ fn render_database(db: &DatabaseInfo, cx: &App) -> AnyElement {
     let theme = cx.theme();
     v_flex()
         .id("settings-database")
+        .test_support()
         .mt_4()
         .px_3()
         .pt_4()
         .gap_1()
         .border_t_1()
         .border_color(theme.border)
-        .child(div().text_sm().child("Database"))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().text_sm().child("Database"))
+                .when(db.backend == DatabaseBackend::Postgres, |this| {
+                    this.child(
+                        div()
+                            .id("settings-database-remote")
+                            .test_support()
+                            .child(Tag::secondary().outline().xsmall().child("Remote")),
+                    )
+                }),
+        )
         .child(
             div()
                 .id("settings-database-line")
@@ -1008,7 +996,7 @@ fn render_database(db: &DatabaseInfo, cx: &App) -> AnyElement {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child("Change it with llmtodo db in a terminal."),
+                .child("Run llmtodo db in the terminal to switch."),
         )
         .into_any_element()
 }
@@ -1019,15 +1007,15 @@ mod tests {
 
     #[test]
     fn the_hint_counts_the_hidden_tasks() {
-        assert_eq!(hidden_hint(true, 14, 0), "No closed task is this old");
-        assert_eq!(hidden_hint(false, 14, 0), "No closed task is this old");
+        assert_eq!(hidden_hint(true, 14, 0), "No closed tasks match");
+        assert_eq!(hidden_hint(false, 14, 0), "No closed tasks match");
         assert_eq!(hidden_hint(true, 14, 1), "Hiding 1 closed task");
         assert_eq!(hidden_hint(true, 14, 23), "Hiding 23 closed tasks");
-        assert_eq!(hidden_hint(false, 14, 1), "1 closed task is this old");
-        assert_eq!(hidden_hint(false, 14, 23), "23 closed tasks are this old");
+        assert_eq!(hidden_hint(false, 14, 1), "Would hide 1 closed task");
+        assert_eq!(hidden_hint(false, 14, 23), "Would hide 23 closed tasks");
         assert_eq!(
             hidden_hint(true, 0, 3),
-            "0 hides closed tasks at once. Hiding 3 closed tasks"
+            "0 hides immediately. Hiding 3 closed tasks"
         );
     }
 }

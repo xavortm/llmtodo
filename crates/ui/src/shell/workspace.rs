@@ -333,6 +333,8 @@ pub struct Workspace {
     /// Where the panel last drew, and where in it the pointer grabbed.
     bg_panel_bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
     bg_panel_grab: gpui_kit::Point<gpui_kit::Pixels>,
+    /// Background image currently shown in the full-size preview modal.
+    bg_preview: Option<std::path::PathBuf>,
     /// The view each tracker showed when the owner switched away from it,
     /// by tracker index. A switch back opens it again, so a project the
     /// other tracker lacks is not lost to All issues.
@@ -857,6 +859,7 @@ impl Workspace {
             bg_panel_at: None,
             bg_panel_bounds: Default::default(),
             bg_panel_grab: Default::default(),
+            bg_preview: None,
             tracker_scopes: Default::default(),
             activity_strip: true,
             backgrounds_on: true,
@@ -2051,6 +2054,22 @@ impl Workspace {
 
     pub fn background_panel(&self) -> &Entity<crate::settings::backgrounds::BackgroundEditor> {
         &self.bg_panel
+    }
+
+    pub fn open_background_preview(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.bg_preview = Some(path);
+        cx.notify();
+    }
+
+    pub fn close_background_preview(&mut self, cx: &mut Context<Self>) {
+        if self.bg_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn background_preview(&self) -> Option<&std::path::Path> {
+        self.bg_preview.as_deref()
     }
 
     /// LLM-578: `:shader copy <name>` writes a built-in shader next to
@@ -4308,7 +4327,9 @@ impl Workspace {
             return;
         }
         let filter = self.list.read(cx).filter.clone();
-        if self.help_open {
+        if self.bg_preview.is_some() {
+            self.close_background_preview(cx);
+        } else if self.help_open {
             self.help_open = false;
             cx.notify();
         } else if self.claims.read(cx).is_open() {

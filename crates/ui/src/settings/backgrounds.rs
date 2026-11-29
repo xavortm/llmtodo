@@ -707,6 +707,8 @@ impl BackgroundEditor {
         };
         let panel = self.mode == Mode::Panel;
         let preview = div()
+            .id(id("preview"))
+            .test_support()
             .when(!panel, |el| el.w(rems(6.)).h(rems(3.75)))
             // In the panel: half its width, at about 16:10.
             .when(panel, |el| el.w_1_2().h(rems(7.5)))
@@ -716,7 +718,15 @@ impl BackgroundEditor {
             .border_1()
             .border_color(border)
             .bg(page)
-            .when_some(path, |el, p| el.child(backdrop::thumbnail(p)));
+            .when_some(path, |el, p| {
+                let click_path = p.clone();
+                el.cursor_pointer()
+                    .hover(move |s| s.border_color(muted))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.write(ViewEvent::PreviewBackground(click_path.clone()), window, cx);
+                    }))
+                    .child(backdrop::thumbnail(p))
+            });
         if panel {
             let header = h_flex()
                 .gap_3()
@@ -954,10 +964,7 @@ impl Render for BackgroundEditor {
                         ),
                 )
                 .child(div().text_xs().text_color(muted).child(format!(
-                    "Each image draws behind its part of the window. Edit live shows \
-                     the app while you change them. Images and opacity here are for \
-                     {}; switch modes to set the other. Images per project or team are \
-                     set in config.toml.",
+                    "Editing {} backgrounds. Switch appearance to edit the other mode, or use Edit live to preview changes.",
                     Self::mode_name(cx)
                 )))
                 .children(
@@ -1005,8 +1012,7 @@ impl Render for BackgroundEditor {
                             .text_xs()
                             .text_color(muted)
                             .child(format!(
-                                "Image and opacity are for {}; switch modes to set the \
-                                 other. Images per project or team are set in config.toml.",
+                                "Editing {} backgrounds. Switch appearance to edit the other mode.",
                                 Self::mode_name(cx)
                             )),
                     )

@@ -343,9 +343,9 @@ impl ConfigProblem {
     pub fn note(&self) -> String {
         match self {
             Self::ReadOnly => "Settings file is read-only. Changes last until you quit.".into(),
-            Self::Invalid(err) => format!(
-                "Settings file does not parse, {err}. The app keeps the last good settings and does not write the file."
-            ),
+            Self::Invalid(err) => {
+                format!("Couldn't read settings file ({err}). Using your last valid settings.")
+            }
         }
     }
 }

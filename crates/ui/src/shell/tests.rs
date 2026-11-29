@@ -4799,7 +4799,7 @@ fn a_partial_snapshot_keeps_closed_tasks_until_the_rest_arrives(cx: &mut TestApp
 #[gpui_kit::test]
 fn settings_name_the_database(cx: &mut TestAppContext) {
     use llmtodo_api_types::{DatabaseBackend, DatabaseInfo};
-    let (_, view) = open(cx);
+    let (handle, view) = open(cx);
     let line = |cx: &mut TestAppContext| {
         cx.read(|cx| {
             view.read(cx)
@@ -4830,6 +4830,19 @@ fn settings_name_the_database(cx: &mut TestAppContext) {
         line(cx).as_deref(),
         Some("Shared Postgres: ep-calm.neon.tech/neondb")
     );
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| this.run_command("settings", window, cx));
+        view.read(cx).settings_view().read(cx).scroll_to_end();
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("settings-database")
+                .try_find("settings-database-remote")
+                .is_some(),
+            "remote database shows a Remote label"
+        );
+    })
+    .unwrap();
     view.update(cx, |this, cx| {
         this.apply_event(
             crate::model::backend::Event::Connected {
@@ -4841,4 +4854,15 @@ fn settings_name_the_database(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(line(cx).as_deref(), Some("Local SQLite file"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("settings-database")
+                .try_find("settings-database-remote")
+                .is_none(),
+            "local SQLite database has no Remote label"
+        );
+    })
+    .unwrap();
 }

@@ -604,8 +604,8 @@ fn the_line_through_done_tasks_is_on_by_default_and_a_switch_turns_it_off(cx: &m
             window
                 .within("settings-row-strike-done")
                 .try_find("settings-row-strike-done-experimental")
-                .is_some(),
-            "the row says it is experimental"
+                .is_none(),
+            "the row has no experimental tag"
         );
     })
     .unwrap();
@@ -1857,4 +1857,54 @@ fn held_steps_save_once_they_rest_and_a_pick_saves_at_once(cx: &mut TestAppConte
 
     click(handle, "settings-appearance-light", cx);
     assert_eq!(store.load().theme, "light", "a pick saves at once");
+}
+
+#[gpui_kit::test]
+fn clicking_a_background_preview_opens_a_larger_modal(cx: &mut TestAppContext) {
+    let (dir, store) = saved_store();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[app.background.window]\nimage = \"wall.png\"\n").unwrap();
+    let (handle, view) = open_with(store.load(), store.clone(), cx);
+    run(handle, &view, "settings", cx);
+    cx.update(|cx| view.read(cx).settings_view().read(cx).scroll_to_end());
+
+    // Clicking an empty slot's preview does nothing.
+    click(handle, "settings-bg-sidebar-preview", cx);
+    assert!(cx.read(|cx| view.read(cx).background_preview().is_none()));
+
+    // Clicking a configured slot's preview opens the modal.
+    click(handle, "settings-bg-window-preview", cx);
+    assert_eq!(
+        cx.read(|cx| view.read(cx).background_preview().map(|p| p.to_path_buf())),
+        Some(dir.path().join("wall.png"))
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("bg-preview-modal").is_some());
+        assert!(window.try_find("bg-preview-image").is_some());
+    })
+    .unwrap();
+
+    // Esc closes the modal without leaving Settings.
+    press(handle, &["escape"], cx);
+    assert!(cx.read(|cx| view.read(cx).background_preview().is_none()));
+    assert!(shown(&view, cx), "Esc keeps Settings open");
+
+    // Reopen and close with the X button.
+    click(handle, "settings-bg-window-preview", cx);
+    assert!(cx.read(|cx| view.read(cx).background_preview().is_some()));
+    click(handle, "bg-preview-close", cx);
+    assert!(cx.read(|cx| view.read(cx).background_preview().is_none()));
+
+    // Also works from the floating Backgrounds panel, and Esc closes the modal first.
+    click(handle, "settings-bg-edit-live", cx);
+    assert!(cx.read(|cx| view.read(cx).background_panel_open()));
+    click(handle, "settings-bg-window-preview", cx);
+    assert!(cx.read(|cx| view.read(cx).background_preview().is_some()));
+    press(handle, &["escape"], cx);
+    assert!(cx.read(|cx| view.read(cx).background_preview().is_none()));
+    assert!(
+        cx.read(|cx| view.read(cx).background_panel_open()),
+        "Esc closes the preview before the panel"
+    );
 }

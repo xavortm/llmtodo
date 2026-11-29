@@ -1398,6 +1398,15 @@ fn ready_at(b: &Backdrop, cx: &App) -> Option<Instant> {
 /// loads through the same loader, shrunk to the box, so a large photo
 /// costs little.
 pub fn thumbnail(path: PathBuf) -> AnyElement {
+    image_box(path, BgSize::Cover)
+}
+
+/// The whole image of `path`, fitted inside its box without cropping.
+pub fn preview(path: PathBuf) -> AnyElement {
+    image_box(path, BgSize::Contain)
+}
+
+fn image_box(path: PathBuf, size_mode: BgSize) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
@@ -1406,7 +1415,7 @@ pub fn thumbnail(path: PathBuf) -> AnyElement {
                 stamp: stamp_of(&path),
                 path: path.clone(),
                 fit: Fit {
-                    size: BgSize::Cover,
+                    size: size_mode,
                     screen: (r.w.ceil(), r.h.ceil()),
                     scale: window.scale_factor(),
                 },
@@ -1415,7 +1424,11 @@ pub fn thumbnail(path: PathBuf) -> AnyElement {
             let Some(Ok(loaded)) = window.use_asset::<BackdropLoader>(&key, cx) else {
                 return;
             };
-            for t in tiles(r, loaded.natural, &Layout::default()) {
+            let layout = Layout {
+                size: size_mode,
+                ..Layout::default()
+            };
+            for t in tiles(r, loaded.natural, &layout) {
                 let image_bounds = Bounds::new(point(px(t.x), px(t.y)), size(px(t.w), px(t.h)));
                 let _ = window.paint_image(
                     bounds,
