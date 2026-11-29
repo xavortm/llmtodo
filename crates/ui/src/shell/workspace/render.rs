@@ -483,6 +483,7 @@ impl Render for Workspace {
             .key_context(self.key_context(window, cx))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_column))
+            .on_action(cx.listener(Self::toggle_task_part))
             .on_action(cx.listener(Self::move_down))
             .on_action(cx.listener(Self::move_up))
             .on_action(cx.listener(Self::go_top))

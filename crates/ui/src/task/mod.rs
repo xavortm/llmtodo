@@ -4,6 +4,7 @@ pub mod fold_highlighter;
 pub mod history;
 pub mod panel_motion;
 pub mod panel_resize;
+pub mod parts;
 pub mod preview;
 pub mod review;
 pub mod sections;
@@ -28,3 +29,6 @@ mod panel_motion_tests;
 
 #[cfg(test)]
 mod try_it_tests;
+
+#[cfg(test)]
+mod parts_tests;

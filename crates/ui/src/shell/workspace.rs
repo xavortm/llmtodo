@@ -1896,9 +1896,11 @@ impl Workspace {
             .map(|(k, v)| (SharedString::from(k.clone()), *v))
             .collect();
         let panel_heights = settings.panel_heights.clone();
+        let hidden_parts = crate::task::parts::from_settings(&settings.hidden_task_parts);
         self.task.update(cx, |task, cx| {
             task.open_tabs = open_tabs;
             task.panel_heights = panel_heights;
+            task.hidden_parts = hidden_parts;
             cx.notify();
         });
         self.list_do(cx, |list, cx| {
@@ -1969,6 +1971,11 @@ impl Workspace {
                 .hidden_columns
                 .iter()
                 .map(|c| c.setting().to_string())
+                .collect(),
+            hidden_task_parts: task
+                .hidden_parts
+                .iter()
+                .map(|p| p.setting().to_string())
                 .collect(),
             mascot: self.mascot_on,
             strike_done: list.strike_done,
@@ -2411,8 +2418,10 @@ impl Workspace {
         self.hide_closed = now.hide_closed;
         self.hide_closed_days = now.hide_closed_days.min(MAX_HIDE_DAYS);
         let vim = now.vim_editor;
+        let hidden_parts = crate::task::parts::from_settings(&now.hidden_task_parts);
         self.task.update(cx, |task, cx| {
             task.vim_enabled = vim;
+            task.hidden_parts = hidden_parts;
             if !vim {
                 task.editor_vim = VimMode::Insert;
             }
@@ -2737,6 +2746,18 @@ impl Workspace {
         let column = action.0;
         self.list_do(cx, |list, cx| list.toggle_column(column, cx));
         // LLM-652: a held key repeats these, so they save once it rests.
+        self.persist_soon(cx);
+    }
+
+    /// Runs a click on an entry of the task view's eye menu (LLM-656).
+    fn toggle_task_part(
+        &mut self,
+        action: &crate::task::parts::TogglePart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let part = action.0;
+        self.task.update(cx, |task, cx| task.toggle_part(part, cx));
         self.persist_soon(cx);
     }
 

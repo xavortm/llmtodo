@@ -2376,6 +2376,32 @@ fn open_with_settings(
     })
 }
 
+/// Opens the workspace with `settings` and opens the first task.
+pub(crate) fn open_task_with_settings(
+    path: &std::path::Path,
+    settings: crate::settings::UiSettings,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<Workspace>) {
+    let (handle, view) = open_with_settings(path, settings, cx);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (handle, view)
+}
+
+/// The index of `part`'s entry in the eye menu.
+pub(crate) fn task_part_entry(part: crate::task::parts::Part) -> usize {
+    crate::task::parts::Part::ALL
+        .iter()
+        .position(|p| *p == part)
+        .unwrap()
+}
+
 #[gpui_kit::test]
 fn a_window_drag_saves_the_frame_once_it_stops(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
