@@ -88,13 +88,14 @@ pub async fn update_title_metadata(
     id: &str,
 ) -> ApiResult<()> {
     // Skips the row when nothing differs, so a PR read again counts as no
-    // change.
+    // change. `IS DISTINCT FROM`, not SQLite's `IS NOT`: Postgres has only
+    // the first (LLM-812).
     backend::query(
         "UPDATE attachments SET title = coalesce(?1, title),
              metadata = CASE WHEN ?2 = '{}' THEN metadata ELSE ?2 END
          WHERE id = ?3
-           AND (title IS NOT coalesce(?1, title)
-                OR metadata IS NOT CASE WHEN ?2 = '{}' THEN metadata ELSE ?2 END)",
+           AND (title IS DISTINCT FROM coalesce(?1, title)
+                OR metadata IS DISTINCT FROM CASE WHEN ?2 = '{}' THEN metadata ELSE ?2 END)",
     )
     .bind(title)
     .bind(&metadata)
