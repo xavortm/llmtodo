@@ -2641,6 +2641,37 @@ async fn git_panel_outlives_the_claim() {
     t.stop().await;
 }
 
+/// LLM-812: setting a PR that is already attached updates the attachment in
+/// place. That statement must run on Postgres too, not only on SQLite.
+#[tokio::test]
+async fn setting_an_attached_pr_works_on_both_backends() {
+    let t = T::new().await;
+    let k = t.issue("PR already attached", json!({})).await;
+    let url = format!("/v1/issues/{k}");
+    let pr = "https://github.com/o/r/pull/7";
+    t.ok(
+        &owner(),
+        "POST",
+        &format!("{url}/attachments"),
+        json!({ "url": pr }),
+    )
+    .await;
+
+    let v = t.ok(&owner(), "PATCH", &url, json!({ "pr": pr })).await;
+    assert_eq!(v["git"]["pr"]["url"], pr);
+    // The same PR again is no change, and still no error.
+    let v = t.ok(&owner(), "PATCH", &url, json!({ "pr": pr })).await;
+    assert_eq!(v["git"]["pr"]["url"], pr);
+    let attached = v["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["url"] == pr)
+        .count();
+    assert_eq!(attached, 1);
+    t.stop().await;
+}
+
 /// LLM-590: an agent records a preview build of the branch. It goes stale
 /// once an agent session sends a newer `HEAD`, and it can be cleared.
 #[tokio::test]
