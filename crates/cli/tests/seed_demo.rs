@@ -272,11 +272,13 @@ fn preview_leaves_no_temporary_folder() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{app}: {stdout}\n{stderr}");
+        assert!(!stderr.contains("LEFTOVER"), "{stderr}");
+        assert!(!stderr.contains("kept "), "{stderr}");
         let data = stdout
             .lines()
             .find_map(|l| l.strip_prefix("PREVIEW_DATA="))
             .expect("no PREVIEW_DATA line");
-        assert_eq!(lock_holders(Path::new(data)), "", "{app}");
+        assert!(data.starts_with(&*tmp.path().to_string_lossy()), "{data}");
         let left: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -284,6 +286,8 @@ fn preview_leaves_no_temporary_folder() {
         assert!(left.is_empty(), "{app} left {left:?}");
         if code != 0 {
             assert!(stderr.contains("the app broke"), "{stderr}");
+            let last = stderr.lines().last().unwrap_or("");
+            assert!(last.starts_with("the app exited with 3"), "{stderr}");
         }
     }
 }

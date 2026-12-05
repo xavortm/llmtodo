@@ -40,7 +40,8 @@ if [ -z "${LLMTODO_PREVIEW_APP:-}" ] || [ -z "${LLMTODO_BIN:-}" ]; then
   cargo build --quiet -p llmtodo-cli -p llmtodo-app || exit 1
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/llmtodo-preview.XXXXXX") || exit 1
-keep=${LLMTODO_PREVIEW_KEEP:-}
+keep=""
+[ "${LLMTODO_PREVIEW_KEEP:-}" != 1 ] || keep=1
 
 # The app starts a server of its own when it finds none, so stop whatever holds
 # this folder's lock, not only the server started below.
@@ -50,14 +51,25 @@ cleanup() {
   [ -z "$server_pid" ] || wait "$server_pid" 2>/dev/null
   server_pid=""
 }
-# The folder goes only once its servers have stopped.
+# The folder goes only once its servers have stopped. A server that would
+# not stop keeps it, because its lock is the only way to find that server.
 remove() {
-  [ -n "$keep" ] || rm -rf "$tmp" "$tmp.seed.log"
+  [ -z "$keep" ] || return 0
+  if [ -n "$(server_pids "$tmp")" ]; then
+    echo "kept $tmp: a server for it still runs" >&2
+    return 0
+  fi
+  rm -rf "$tmp" "$tmp.seed.log"
 }
-# Shows the end of a log that goes with the folder.
+# Shows the end of a log that goes with the folder, then what failed, so the
+# last line says it (Try it shows the last line). A kept log names its path.
 show_log() {
-  echo "$1:" >&2
   tail -n 20 "$2" >&2 2>/dev/null
+  if [ -n "$keep" ]; then
+    echo "$1; see $2" >&2
+  else
+    echo "$1 (the end of its log is above)" >&2
+  fi
 }
 trap 'code=$?; trap - EXIT; cleanup; remove; exit "$code"' EXIT
 trap 'exit 130' INT
