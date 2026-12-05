@@ -482,6 +482,20 @@ pub fn find(src: &str, id: &str) -> Result<Question, PatchError> {
         .ok_or_else(|| PatchError::Question(format!("no question Q{number}")))
 }
 
+/// Checks an answer's text alone, before any description is at hand, as
+/// the app does when it answers from the inbox. [`answer`] runs it too.
+pub fn check_answer(answer: &str) -> Result<(), PatchError> {
+    let answer = answer.trim();
+    // A one-line answer stays on the answer mark's line, where no line
+    // break, fence or heading can start.
+    if !answer.contains(['\n', '\r']) {
+        return Ok(());
+    }
+    // Checked as written: trimmed, and starting on the line after the
+    // answer mark.
+    check_inner_text("the answer", answer, answer_mark)
+}
+
 /// Writes an answer into a question, replacing an earlier one. For a choice,
 /// a single option letter expands to `b) Option text`. Any other text is
 /// kept as written, so the owner can answer outside the options. An empty
@@ -489,13 +503,6 @@ pub fn find(src: &str, id: &str) -> Result<Question, PatchError> {
 ///
 /// The answer may run over several lines, but no line may start a new
 /// question or end the section (LLM-845).
-/// Checks an answer's text alone, before any description is at hand, as
-/// the app does when it answers from the inbox. [`answer`] runs it too.
-pub fn check_answer(answer: &str) -> Result<(), PatchError> {
-    // Checked as written: the answer is trimmed, and a multi-line answer
-    // starts on the line after the answer mark.
-    check_inner_text("the answer", answer.trim(), answer_mark)
-}
 
 pub fn answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
     check_answer(answer)?;
@@ -539,14 +546,10 @@ fn write_answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError>
     // mark, so a code fence there opened none, and its closing fence line
     // opens one that hides the rest of the section. Replacing that answer
     // would drop everything after it.
+    // Read as it is stored, an answer that hides nothing leaves no fence
+    // open.
     if let Some(start) = span.answer_start {
-        let old = &src[start..span.end];
-        let old = old
-            .trim_start()
-            .strip_prefix(ANSWER_MARK)
-            .or_else(|| old.trim_start().strip_prefix("Answer:"))
-            .unwrap_or(old);
-        if check_inner_text("the earlier answer", old.trim(), answer_mark).is_err() {
+        if crate::markdown::leaves_fence_open(&src[start..span.end]) {
             return Err(PatchError::Structure(format!(
                 "Q{number}'s earlier answer leaves a code fence open or holds structure, so a new answer would drop the text after it. Fix the description first"
             )));
@@ -868,5 +871,20 @@ mod tests {
         assert!(m.contains("earlier answer"), "{m}");
         let m = structure_err(answer(doc, "Q1", ""));
         assert!(m.contains("earlier answer"), "{m}");
+    }
+
+    #[test]
+    fn harmless_old_and_one_line_answers_still_work() {
+        // An old one-line answer with fence marks on the answer line hides
+        // nothing, so it can be replaced and undone.
+        let doc = "+++ Owner questions\n### Q1. Run?\n\n**Answer:** ```npm test```\n\n### Q2. Name?\n\n**Answer:** ~~~ maybe\n+++\n";
+        let out = answer(doc, "Q1", "yes").unwrap();
+        assert!(out.contains("**Answer:** yes\n"), "{out}");
+        answer(doc, "Q2", "").unwrap();
+        // A new one-line answer that starts with fence marks stays on the
+        // answer line.
+        let out = answer(doc, "Q1", "~~~ not sure").unwrap();
+        assert_eq!(questions(&out)[0].answer.as_deref(), Some("~~~ not sure"));
+        assert_eq!(questions(&out).len(), 2);
     }
 }
