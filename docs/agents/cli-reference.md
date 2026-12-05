@@ -173,7 +173,7 @@ Change an issue. Only the flags you pass change
 - `-d, --description <description>`: Replace the whole description. Needs --base-version or --force
 - `--description-file <description_file>`
 - `--base-version <base_version>`: The description version your text is based on
-- `--force` (one of: true, false): Replace the description even if it changed since you read it
+- `--force` (one of: true, false): Replace the description even if it changed since you read it. With --status, an agent may also end another session's claim: a move to a closed or review status is refused otherwise (exit 4)
 - `--section <section>`: Replace the body of one section, chosen by heading or `+++` title
 - `--upsert-section <upsert_section>`: Like --section for a `+++` section, but add it at the end when it is missing
 - `--body <body>`
