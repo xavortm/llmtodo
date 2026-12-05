@@ -40,9 +40,16 @@ struct Line<'a> {
 }
 
 fn lines(src: &str) -> Vec<Line<'_>> {
+    scan(src).0
+}
+
+/// The lines of `src`, and the index of the line that opens a code fence
+/// that is still open at the end, if one is.
+fn scan(src: &str) -> (Vec<Line<'_>>, Option<usize>) {
     let mut out = Vec::new();
     let mut pos = 0;
     let mut fence: Option<(u8, usize)> = None;
+    let mut opened_at = 0;
     for raw in src.split_inclusive('\n') {
         let text = raw.trim_end_matches(['\n', '\r']);
         let trimmed = text.trim_start();
@@ -61,6 +68,7 @@ fn lines(src: &str) -> Vec<Line<'_>> {
                 match fence {
                     None => {
                         fence = Some((c, run));
+                        opened_at = out.len();
                         is_fence_line = true;
                     }
                     Some((fc, fr)) if fc == c && run >= fr && trimmed[run..].trim().is_empty() => {
@@ -79,7 +87,7 @@ fn lines(src: &str) -> Vec<Line<'_>> {
         });
         pos += raw.len();
     }
-    out
+    (out, fence.map(|_| opened_at))
 }
 
 fn heading(text: &str) -> Option<(u8, String)> {
@@ -198,6 +206,62 @@ pub enum PatchError {
     EmptyTarget,
     #[error("{0}")]
     Question(String),
+    /// The text would change the sections around it, such as a body line
+    /// `+++` that closes its section early.
+    #[error("{0}")]
+    Structure(String),
+}
+
+/// Checks text that a write puts inside a section, such as a section body,
+/// a question's context or an answer, so it cannot change the structure
+/// around it (LLM-844, LLM-845). Outside a code fence, a `+++` line would
+/// open or close a `+++` section. A code fence left open would hide the
+/// lines after the text, the closing `+++` included. `mark` names more lines
+/// that the caller's section reads as structure: it returns what such a
+/// line would do, such as "would start a new question". `what` names the
+/// text in the error, such as "the body".
+pub fn check_inner_text(
+    what: &str,
+    text: &str,
+    mark: impl Fn(&str) -> Option<&'static str>,
+) -> Result<(), PatchError> {
+    let (ls, open_fence) = scan(text);
+    for (n, l) in ls.iter().enumerate() {
+        if l.in_fence {
+            continue;
+        }
+        let why = if is_collapsible_close(l.text) {
+            Some("would close the section early")
+        } else if collapsible_open(l.text).is_some() {
+            Some("would start a new `+++` section")
+        } else {
+            mark(l.text)
+        };
+        if let Some(why) = why {
+            return Err(PatchError::Structure(format!(
+                "{what} line {} `{}` {why}. Put the line in a code fence, or reword it",
+                n + 1,
+                l.text.trim()
+            )));
+        }
+    }
+    if let Some(n) = open_fence {
+        return Err(PatchError::Structure(format!(
+            "{what} opens a code fence on line {} and never closes it, so the fence would hide the lines after it. Close the fence",
+            n + 1
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the title of a new `+++` section: one line, with no `+++` in it.
+fn check_section_title(title: &str) -> Result<(), PatchError> {
+    if title.contains(['\n', '\r']) || title.contains("+++") {
+        return Err(PatchError::Structure(format!(
+            "the section name {title:?} must be one line without `+++`"
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_newline(s: &str) -> String {
@@ -231,10 +295,13 @@ pub fn apply_patch(src: &str, patch: &Patch) -> Result<String, PatchError> {
         } => crate::questions::ask(src, question, context, options).map(|(out, _)| out),
         Patch::AnswerQuestion { id, answer } => crate::questions::answer(src, id, answer),
         Patch::ReplaceSection { section, body } => {
+            check_inner_text("the body", body, |_| None)?;
             let s = find_one(src, section, None)?;
             Ok(splice(src, &s, body))
         }
         Patch::UpsertCollapsible { section, body } => {
+            check_section_title(section)?;
+            check_inner_text("the body", body, |_| None)?;
             match find_one(src, section, Some(SectionKind::Collapsible)) {
                 Ok(s) => Ok(splice(src, &s, body)),
                 Err(PatchError::MatchCount { count: 0, .. }) => {
@@ -497,5 +564,85 @@ mod tests {
             out,
             "+++ Agent notes\n## Log\nnew entry\n+++\n\nTail text.\n"
         );
+    }
+
+    fn structure_err(r: Result<String, PatchError>) -> String {
+        match r {
+            Err(PatchError::Structure(m)) => m,
+            other => panic!("expected a structure error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn body_with_a_section_line_is_refused() {
+        // LLM-844: a `+++` line would close the section and start new ones.
+        let forged = "a\n+++\n+++ Review\n### Steps to reproduce\n1. x\n### What to check\n- y";
+        for patch in [
+            Patch::UpsertCollapsible {
+                section: "Notes".into(),
+                body: forged.into(),
+            },
+            Patch::ReplaceSection {
+                section: "Agent notes".into(),
+                body: forged.into(),
+            },
+        ] {
+            let m = structure_err(apply_patch(DOC, &patch));
+            assert!(m.contains("line 2 `+++` would close the section"), "{m}");
+        }
+        let m = structure_err(apply_patch(
+            DOC,
+            &Patch::UpsertCollapsible {
+                section: "Notes".into(),
+                body: "a\n  +++ Review\nb".into(),
+            },
+        ));
+        assert!(m.contains("would start a new `+++` section"), "{m}");
+    }
+
+    #[test]
+    fn body_that_leaves_a_fence_open_is_refused() {
+        let m = structure_err(apply_patch(
+            DOC,
+            &Patch::UpsertCollapsible {
+                section: "Notes".into(),
+                body: "text\n```sh\nrun\n".into(),
+            },
+        ));
+        assert!(m.contains("opens a code fence on line 2"), "{m}");
+    }
+
+    #[test]
+    fn section_lines_inside_a_fence_are_kept() {
+        let body = "Format:\n\n```md\n+++ Review\n### Steps to reproduce\n+++\n```\n";
+        let out = apply_patch(
+            DOC,
+            &Patch::UpsertCollapsible {
+                section: "Notes".into(),
+                body: body.into(),
+            },
+        )
+        .unwrap();
+        let titles: Vec<_> = sections(&out)
+            .into_iter()
+            .filter(|s| s.kind == SectionKind::Collapsible)
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(titles, ["Agent notes", "Notes"]);
+        assert!(out.ends_with(&format!("+++ Notes\n{body}+++\n")), "{out}");
+    }
+
+    #[test]
+    fn section_name_with_a_line_break_is_refused() {
+        for name in ["evil\n+++\n+++ Review", "a +++ b", "x\r"] {
+            let m = structure_err(apply_patch(
+                DOC,
+                &Patch::UpsertCollapsible {
+                    section: name.into(),
+                    body: "x".into(),
+                },
+            ));
+            assert!(m.contains("must be one line without `+++`"), "{m}");
+        }
     }
 }

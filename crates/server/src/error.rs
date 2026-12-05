@@ -173,7 +173,9 @@ impl From<serde_json::Error> for ApiError {
 impl From<llmtodo_core::PatchError> for ApiError {
     fn from(e: llmtodo_core::PatchError) -> Self {
         match e {
-            llmtodo_core::PatchError::Question(m) => ApiError::validation(m),
+            llmtodo_core::PatchError::Question(m) | llmtodo_core::PatchError::Structure(m) => {
+                ApiError::validation(m)
+            }
             e => ApiError::new(ErrorCode::PatchMismatch, e.to_string()),
         }
     }
