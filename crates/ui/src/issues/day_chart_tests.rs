@@ -1,4 +1,5 @@
 //! LLM-560: the per-day strip under a project's list, and the day's tasks.
+//! LLM-657: the strip draws as a contribution grid.
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
@@ -146,20 +147,117 @@ fn the_readout_shows_the_hovered_day_or_the_last_seven_days() {
     assert_eq!(readout(&out, Some(0)), ("Wed Nov 11".to_string(), 1, 0));
 }
 
-/// The dots inside a created bar keep even gaps on the pixel grid: the
-/// 5 px inside a 7 px bar at 1x, 1.5x (8 device px) and 2x.
+/// A day's shape says how busy it was: nothing, some, or busy. A busy day
+/// has at least 3 tasks and at least half as many as the busiest day.
 #[test]
-fn dots_split_the_room_evenly_at_each_scale() {
-    use crate::issues::day_chart::dot_run;
-    // (room, dot) -> (first dot's offset, count)
-    assert_eq!(dot_run(5, 1), (1, 2), "1x: gap, dot, gap, dot, gap");
-    assert_eq!(dot_run(10, 2), (2, 2), "2x: the same, doubled");
-    assert_eq!(dot_run(8, 2), (3, 1), "1.5x: one centered dot");
-    assert_eq!(dot_run(2, 1), (0, 0), "no room, no dots");
-    // A tall bar: the gap above the last row and below the first match.
-    let (gap, rows) = dot_run(31, 1);
-    assert_eq!((gap, rows), (1, 15));
-    assert_eq!(31 - (gap + (rows - 1) * 2 + 1), gap);
+fn a_days_level_follows_its_task_count() {
+    use crate::issues::day_chart::{Day, Level, busiest, level};
+    let day = |created: u128, completed: u128| Day {
+        date: date(2026, 11, 10),
+        created: (0..created).map(IssueId::from_u128).collect(),
+        completed: (100..100 + completed).map(IssueId::from_u128).collect(),
+    };
+    assert_eq!(level(&day(0, 0), 10), Level::Empty);
+    assert_eq!(level(&day(1, 0), 1), Level::Some, "one task is never busy");
+    assert_eq!(level(&day(1, 1), 2), Level::Some);
+    assert_eq!(
+        level(&day(2, 1), 3),
+        Level::Busy,
+        "created and completed add up"
+    );
+    assert_eq!(level(&day(2, 2), 10), Level::Some, "under half the busiest");
+    assert_eq!(level(&day(3, 2), 10), Level::Busy);
+    assert_eq!(busiest(&[day(1, 2), day(4, 0), day(0, 0)]), 4);
+    assert_eq!(busiest(&[]), 0);
+}
+
+/// Each week's column names its month when its Monday is in the month's
+/// first seven days. The first column names its month too, unless a name
+/// follows close enough to overlap it.
+#[test]
+fn the_grid_names_each_month_once() {
+    use crate::issues::day_chart::{Day, month_labels};
+    let span = |from: jiff::civil::Date, n: i64| -> Vec<Day> {
+        (0..n)
+            .map(|i| Day {
+                date: from.checked_add(jiff::Span::new().days(i)).unwrap(),
+                created: Vec::new(),
+                completed: Vec::new(),
+            })
+            .collect()
+    };
+    // Wed Oct 14 to Fri Dec 4, 2026: two blank days lead the first week.
+    let days = span(date(2026, 10, 14), 52);
+    let labels: Vec<Option<String>> = month_labels(&days, 2)
+        .into_iter()
+        .map(|d| d.map(|d| d.strftime("%b %-d").to_string()))
+        .collect();
+    let at = |n: usize| labels[n].as_deref();
+    assert_eq!(labels.len(), 8);
+    assert_eq!(at(0), Some("Oct 14"), "the first column names its month");
+    // Mondays Oct 19 and 26, then Nov 2, Nov 9 ..., Nov 30 and no Dec name.
+    assert_eq!(
+        (at(1), at(2), at(3), at(4)),
+        (None, None, Some("Nov 2"), None)
+    );
+    assert_eq!(at(7), None, "Nov 30 is past the first seven days");
+    // Starting Fri Oct 30, Nov 2 is the next column: the first stays blank.
+    let days = span(date(2026, 10, 30), 10);
+    let labels = month_labels(&days, 4);
+    assert_eq!(labels[0], None);
+    assert_eq!(labels[1], Some(date(2026, 11, 2)));
+    assert!(month_labels(&[], 0).is_empty());
+}
+
+/// The grid puts a week in a column, Monday on top, and the next week in
+/// the next column. Every day is a square cell, and a busy day shows its
+/// mark. All seven rows fit inside the strip.
+#[gpui_kit::test]
+fn the_strip_draws_weeks_as_columns_of_days(cx: &mut TestAppContext) {
+    use crate::issues::day_chart::{Level, busiest, level};
+    let (handle, view) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            // Nov 10 holds four tasks, so it is busy.
+            this.store().update(cx, |store, cx| {
+                for n in [103, 107, 109] {
+                    store.modify(IssueId::from_u128(n), |i| i.added.day = 10);
+                }
+                cx.notify();
+            });
+            this.set_scope(Scope::Project("app".into()), cx)
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let cell = |d: &str| window.find(format!("day-2026-11-{d}")).bounds();
+        // Mon Nov 9, Tue Nov 10, Sun Nov 15, Mon Nov 16.
+        let (mon, tue, sun, next) = (cell("09"), cell("10"), cell("15"), cell("16"));
+        assert_eq!(mon.size.width, mon.size.height, "a square");
+        assert_eq!(
+            (tue.left(), sun.left()),
+            (mon.left(), mon.left()),
+            "one column"
+        );
+        assert!(mon.bottom() < tue.top() && tue.bottom() < sun.top());
+        assert_eq!(next.top(), mon.top(), "Monday on top again");
+        assert!(next.left() > mon.right(), "the next week to the right");
+        let strip = window.find("day-chart").bounds();
+        assert!(strip.top() < mon.top() && sun.bottom() < strip.bottom());
+
+        let chart = view.read(cx).day_chart().clone();
+        let days = chart.read(cx).days(cx);
+        let most = busiest(&days);
+        let nov_10 = days.iter().find(|d| d.date == date(2026, 11, 10)).unwrap();
+        assert_eq!(level(nov_10, most), Level::Busy);
+        for day in days.iter() {
+            let mark = window.try_find(format!("day-busy-{}", day.date)).is_some();
+            assert_eq!(mark, level(day, most) == Level::Busy, "{}", day.date);
+        }
+        // The readout keeps its three shapes under the counts.
+        let legend = window.find("day-chart-legend").bounds();
+        assert!(legend.bottom() <= strip.bottom());
+    })
+    .unwrap();
 }
 
 /// A day with both kinds lists created tasks, a line, then completed ones.
@@ -209,25 +307,37 @@ fn a_line_splits_created_from_completed(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// At 100% the strip keeps its designed sizes: a 10 px slot and 88 px in
-/// all. Every zoom step rounds each size to whole px.
+/// At 100% a cell is 9 px with 2 px between cells, and the strip is 98 px
+/// in all. Every zoom step rounds each size to whole px.
 #[test]
 fn the_strip_sizes_follow_the_zoom_in_whole_px() {
     use crate::issues::day_chart::Metrics;
     let m = Metrics::at(1.);
-    assert_eq!((m.slot, m.bar, m.inset, m.height), (10., 7., 1., 88.));
+    assert_eq!(
+        (m.cell, m.gap, m.mark, m.mark_left, m.height),
+        (9., 2., 1., 4., 98.)
+    );
     for &zoom in crate::shell::theme::ZOOM_STEPS {
         let m = Metrics::at(zoom);
-        for v in [m.slot, m.bar, m.inset, m.half, m.height] {
+        for v in [
+            m.cell,
+            m.gap,
+            m.mark,
+            m.mark_left,
+            m.mark_inset,
+            m.grid,
+            m.height,
+        ] {
             assert_eq!(v, v.round(), "{v} at {zoom}");
         }
-        assert!(m.bar < m.slot, "a gap between bars at {zoom}");
+        assert!(m.gap >= 1. && m.mark >= 1., "a gap and a mark at {zoom}");
+        assert!(m.mark_inset * 2. < m.cell, "the mark fits at {zoom}");
     }
-    assert_eq!(Metrics::at(2.).height, 175.);
+    assert_eq!(Metrics::at(2.).height, 196.);
 }
 
 /// Zoomed in, the strip grows with its text, so the readout keeps all
-/// three lines inside it, and the day list grows too.
+/// four lines inside it, and the day list grows too.
 #[gpui_kit::test]
 fn zoom_grows_the_strip_and_the_day_list(cx: &mut TestAppContext) {
     let (handle, view) = open(cx);
@@ -236,11 +346,14 @@ fn zoom_grows_the_strip_and_the_day_list(cx: &mut TestAppContext) {
             window.render_frame(cx);
             window.render_frame(cx);
             let strip = window.find("day-chart").bounds();
-            let last = window.find("completed").bounds();
+            let last = window.find("day-chart-legend").bounds();
             assert!(
                 last.bottom() <= strip.bottom(),
                 "the readout's last line fits: {last:?} in {strip:?}"
             );
+            // The grid's last row and today's date fit too.
+            let today = window.find("day-chart-today").bounds();
+            assert!(today.bottom() <= strip.bottom(), "{today:?} in {strip:?}");
             strip.size.height
         })
         .unwrap()
