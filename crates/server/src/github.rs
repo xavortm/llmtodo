@@ -466,7 +466,10 @@ pub async fn poll_with_gh(st: &AppState) -> ApiResult<GithubReport> {
     let repos: i64 = store::github::repo_count(&mut st.pool().acquire().await?).await?;
     if repos == 0 {
         let r = GithubReport {
-            paused: Some("no linked repos; run `llmtodo project link-repo <owner/name>`".into()),
+            paused: Some(
+                "no linked repos outside the trash; run `llmtodo project link-repo <owner/name>` or restore the project"
+                    .into(),
+            ),
             last_poll_at: Some(Timestamp::now()),
             ..Default::default()
         };

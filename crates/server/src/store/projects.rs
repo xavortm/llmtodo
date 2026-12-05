@@ -36,28 +36,11 @@ pub fn slugify(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// Resolves a slug, ID or name: an ID match first, then a slug, then a live
-/// project before a trashed one. Trashed projects resolve too.
+/// Resolves a slug, ID or name: an ID match first, then a live project
+/// before a trashed one, then a slug before a name. Trashed projects resolve
+/// too, so one ref names the same project for reads and writes.
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     resolve_preferring(conn, r, false).await
-}
-
-/// The live project a ref names, or None: an ID match first, then a slug,
-/// then a name. A write that resolved a trashed project by its slug or name
-/// takes this one instead, so a new project named like a trashed one still
-/// works by its name (LLM-859).
-pub async fn live_match(conn: &mut Conn, r: &str) -> ApiResult<Option<ProjectRow>> {
-    let r = r.trim();
-    Ok(backend::query_as::<ProjectRow>(crate::sql!(
-        "SELECT {COLS} FROM projects WHERE deleted_at IS NULL AND (id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE) ORDER BY (id = ?) DESC, (slug = ? COLLATE NOCASE) DESC LIMIT 1"
-    ))
-    .bind(r)
-    .bind(r)
-    .bind(r)
-    .bind(r)
-    .bind(r)
-    .fetch_optional(&mut *conn)
-    .await?)
 }
 
 /// Refuses a write into a trashed project with not_found and `trashed:
@@ -83,14 +66,14 @@ pub async fn resolve_trashed(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> 
 async fn resolve_preferring(conn: &mut Conn, r: &str, trashed: bool) -> ApiResult<ProjectRow> {
     let r = r.trim();
     backend::query_as::<ProjectRow>(crate::sql!(
-        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY (id = ?) DESC, (slug = ? COLLATE NOCASE) DESC, (CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END) = ? DESC LIMIT 1"
+        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY (id = ?) DESC, (CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END) = ? DESC, (slug = ? COLLATE NOCASE) DESC LIMIT 1"
     ))
     .bind(r)
     .bind(r)
     .bind(r)
     .bind(r)
-    .bind(r)
     .bind(trashed)
+    .bind(r)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| ApiError::not_found("project", r))
@@ -109,7 +92,7 @@ pub async fn trashed_with_slug(conn: &mut Conn, slug: &str) -> ApiResult<Option<
 
 /// The IDs of projects named by slug, ID or name, in the order of `refs`,
 /// in one statement. Picks as [`resolve`] does: an ID match first, then a
-/// slug, then a live project before a trashed one. Fails on the first ref
+/// live project before a trashed one, then a slug before a name. Fails on the first ref
 /// that names no project (LLM-651).
 pub async fn resolve_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<String>> {
     let trimmed: Vec<&str> = refs.iter().map(|r| r.trim()).collect();
@@ -127,7 +110,7 @@ pub async fn resolve_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<Stri
                 .iter()
                 .filter(|(v, _, _, _)| v == t)
                 .min_by_key(|(v, id, slug, deleted)| {
-                    (id != v, !slug.eq_ignore_ascii_case(v), deleted.is_some())
+                    (id != v, deleted.is_some(), !slug.eq_ignore_ascii_case(v))
                 })
                 .map(|(_, id, _, _)| id.clone())
                 .ok_or_else(|| ApiError::not_found("project", t))

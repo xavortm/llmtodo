@@ -897,9 +897,6 @@ async fn apply_milestone(w: &mut Write<'_>, row: &IssueRow, m: Option<&str>) -> 
     let new = match m {
         Some(m) => {
             let ms = projects::resolve_milestone(w.c(), row.project_id.as_deref(), m).await?;
-            if row.milestone_id.as_deref() != Some(ms.id.as_str()) {
-                super::projects::live(w, &ms.project_id).await?;
-            }
             if row.project_id.as_deref() != Some(ms.project_id.as_str()) {
                 return Err(ApiError::validation(format!(
                     "milestone {:?} belongs to project {:?}, not this issue's project",
@@ -911,6 +908,10 @@ async fn apply_milestone(w: &mut Write<'_>, row: &IssueRow, m: Option<&str>) -> 
         None => None,
     };
     if new.as_ref().map(|m| &m.id) != row.milestone_id.as_ref() {
+        // A milestone change in a trashed project is refused (LLM-859).
+        if let Some(p) = &row.project_id {
+            super::projects::live(w, p).await?;
+        }
         store::issues::set_milestone(w.c(), new.as_ref().map(|m| m.id.clone()), &row.id).await?;
         w.event(
             EntityType::Issue,

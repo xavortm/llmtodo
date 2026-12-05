@@ -1747,6 +1747,9 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         .await;
     let mid = m["id"].as_str().unwrap().to_string();
     let inside = t.issue("Inside", json!({ "project": "dup" })).await;
+    let with_m = t
+        .issue("With M0", json!({ "project": "dup", "milestone": "M0" }))
+        .await;
     t.ok(
         &o,
         "POST",
@@ -1755,8 +1758,10 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
     )
     .await;
     t.ok(&o, "DELETE", "/v1/projects/dup", Value::Null).await;
-    // A second delete says it is already in the trash, even when a live
-    // project is named the same: a slug match comes before a name match.
+    // A second delete succeeds and changes nothing, so a retry is safe.
+    t.ok(&o, "DELETE", &format!("/v1/projects/{did}"), Value::Null)
+        .await;
+    // A live project named like the trashed one's slug wins over it.
     t.ok(
         &o,
         "POST",
@@ -1764,17 +1769,15 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         json!({ "name": "dup", "slug": "other" }),
     )
     .await;
-    assert_eq!(
-        t.err(&o, "DELETE", "/v1/projects/dup", Value::Null).await,
-        "validation"
-    );
+    let v = t.ok(&o, "GET", "/v1/projects/dup", Value::Null).await;
+    assert_eq!(v["slug"], "other", "{v}");
     // An issue already in the trashed project still takes other edits,
     // even when the request names its current project.
     t.ok(
         &o,
         "PATCH",
         &format!("/v1/issues/{inside}"),
-        json!({ "project": "dup", "priority": "high" }),
+        json!({ "project": did, "priority": "high" }),
     )
     .await;
 
@@ -1794,8 +1797,7 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         "{v}"
     );
 
-    // A write that names "dup" goes into the live project named dup, not
-    // the trashed one whose slug it is.
+    // A write that names "dup" goes into the same live project.
     let x = t.issue("x", json!({ "project": "dup" })).await;
     let v = t
         .ok(&o, "GET", &format!("/v1/issues/{x}"), Value::Null)
@@ -1834,6 +1836,11 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
             "PATCH",
             format!("/v1/issues/{inside}"),
             json!({ "milestone": "M0" }),
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{with_m}"),
+            json!({ "milestone": "" }),
         ),
         (
             "PATCH",
