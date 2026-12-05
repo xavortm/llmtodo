@@ -316,13 +316,18 @@ pub fn busiest(days: &[Day]) -> usize {
 }
 
 /// One cell, drawn for `level`. `fill` is the filled color, `line` the
-/// outline of an empty day, and `cut` the strip's background, which draws
-/// the busy mark.
+/// outline of an empty day, and `cut` the busy mark's color. The outline
+/// is a border, so an empty cell stays see-through over a backdrop image.
 fn cell(level: Level, m: Metrics, fill: Hsla, line: Hsla, cut: Hsla) -> gpui_kit::Div {
     let base = div().relative().flex_none().size(px(m.cell));
     match level {
-        // An outline as thick as the mark, so it grows with the zoom.
-        Level::Empty => base.bg(line).p(px(m.mark)).child(div().size_full().bg(cut)),
+        // As thick as the mark, so it grows with the zoom.
+        Level::Empty => if m.mark >= 2. {
+            base.border_2()
+        } else {
+            base.border_1()
+        }
+        .border_color(line),
         Level::Some => base.bg(fill),
         Level::Busy => base.bg(fill).child(
             div()
@@ -403,6 +408,8 @@ impl Render for DayChart {
         }
         let theme = cx.theme();
         let fill = theme.primary;
+        // Opaque, so the busy mark shows over any backdrop.
+        let cut = theme.primary_foreground;
         let line = theme.foreground.opacity(0.28);
         let ring = theme.foreground;
         let muted = theme.muted_foreground;
@@ -449,12 +456,12 @@ impl Render for DayChart {
                     ])
                 })
                 .child(if this_level == Level::Busy {
-                    cell(this_level, m, fill, line, background)
+                    cell(this_level, m, fill, line, cut)
                         .id(SharedString::from(format!("day-busy-{date}")))
                         .test_support()
                         .into_any_element()
                 } else {
-                    cell(this_level, m, fill, line, background).into_any_element()
+                    cell(this_level, m, fill, line, cut).into_any_element()
                 })
                 .on_hover(cx.listener(move |this, over: &bool, window, cx| {
                     let next = if *over {
@@ -543,7 +550,7 @@ impl Render for DayChart {
             h_flex()
                 .gap_1()
                 .items_center()
-                .child(cell(level_, m, fill, line, background))
+                .child(cell(level_, m, fill, line, cut))
                 .child(div().text_color(muted).child(word))
         };
         let legend = h_flex()
@@ -575,7 +582,7 @@ impl Render for DayChart {
                     .flex_none()
                     // A fixed width, so a hover never moves the strip
                     // beside it.
-                    .w(gpui_kit::rems(10.5))
+                    .w(gpui_kit::rems(11.))
                     .h_full()
                     .px_4()
                     .justify_center()

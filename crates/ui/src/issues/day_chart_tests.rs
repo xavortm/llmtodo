@@ -351,6 +351,12 @@ fn zoom_grows_the_strip_and_the_day_list(cx: &mut TestAppContext) {
                 last.bottom() <= strip.bottom(),
                 "the readout's last line fits: {last:?} in {strip:?}"
             );
+            // The legend fits the readout's width too, inside its padding.
+            let readout = window.find("day-chart-readout").bounds();
+            assert!(
+                last.right() <= readout.right() - window.rem_size(),
+                "the legend fits: {last:?} in {readout:?}"
+            );
             // The grid's last row and today's date fit too.
             let today = window.find("day-chart-today").bounds();
             assert!(today.bottom() <= strip.bottom(), "{today:?} in {strip:?}");
@@ -364,6 +370,11 @@ fn zoom_grows_the_strip_and_the_day_list(cx: &mut TestAppContext) {
         });
     })
     .unwrap();
+    for zoom in [0.5, 0.75, 1.25] {
+        cx.update(|cx| crate::shell::theme::set_zoom(zoom, cx));
+        measure(cx);
+    }
+    cx.update(|cx| crate::shell::theme::set_zoom(1., cx));
     let small = measure(cx);
     cx.update(|cx| crate::shell::theme::set_zoom(2., cx));
     let big = measure(cx);
