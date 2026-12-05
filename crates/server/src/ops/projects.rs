@@ -103,10 +103,8 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
     if name.is_empty() {
         return Err(ApiError::validation("project name is empty"));
     }
-    if let Some(s) = &req.slug {
-        llmtodo_core::single_line("project slug", s, llmtodo_core::MAX_NAME)?;
-    }
     let slug = projects::slugify(req.slug.as_deref().unwrap_or(name));
+    llmtodo_core::single_line("project slug", &slug, llmtodo_core::MAX_NAME)?;
     if slug.is_empty() {
         return Err(ApiError::validation("project slug is empty"));
     }
@@ -163,11 +161,8 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult
         .await?;
     }
     if let Some(slug) = &req.slug {
-        let slug = projects::slugify(llmtodo_core::single_line(
-            "project slug",
-            slug,
-            llmtodo_core::MAX_NAME,
-        )?);
+        let slug = projects::slugify(slug);
+        llmtodo_core::single_line("project slug", &slug, llmtodo_core::MAX_NAME)?;
         if slug.is_empty() {
             return Err(ApiError::validation("project slug is empty"));
         }

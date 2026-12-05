@@ -471,6 +471,7 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
     if let Some(p) = req.pr.as_deref() {
         let new = p.map(str::to_string);
         if let Some(url) = &new {
+            llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(ApiError::validation(format!(
                     "the PR must be a web URL, got {url:?}"

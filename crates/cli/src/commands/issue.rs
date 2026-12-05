@@ -593,8 +593,14 @@ fn worktree_change(path: Option<String>) -> Result<Change<String>, CliError> {
             // resolves; else the path made absolute as typed. An absolute
             // path is sent as given.
             let p = p.trim();
-            let p = std::fs::canonicalize(p)
-                .or_else(|_| std::path::absolute(p))
+            // A quoted `~` is the home folder, as the shell would expand it.
+            let home = std::env::var("HOME").unwrap_or_default();
+            let p = match p.strip_prefix("~/") {
+                Some(rest) if !home.is_empty() => format!("{home}/{rest}"),
+                _ => p.to_string(),
+            };
+            let p = std::fs::canonicalize(&p)
+                .or_else(|_| std::path::absolute(&p))
                 .map_err(|e| CliError::Usage(format!("--worktree: {e}")))?;
             Change::Set(p.to_string_lossy().into_owned())
         }

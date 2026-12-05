@@ -75,7 +75,7 @@ impl std::error::Error for LineError {}
 /// after it: control characters, the Unicode line and paragraph separators,
 /// and the bidi embeddings, overrides and isolates. The plain direction marks
 /// U+200E and U+200F stay allowed, since right-to-left text needs them.
-fn breaks_a_line(c: char) -> bool {
+pub fn breaks_a_line(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }

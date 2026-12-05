@@ -52,10 +52,10 @@ pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String>
     if title.is_empty() {
         return Err(ApiError::validation("document title is empty"));
     }
-    if let Some(s) = &req.slug {
-        llmtodo_core::single_line("document slug", s, llmtodo_core::MAX_NAME)?;
-    }
     let slug = projects::slugify(req.slug.as_deref().unwrap_or(title));
+    if req.slug.is_some() {
+        llmtodo_core::single_line("document slug", &slug, llmtodo_core::MAX_NAME)?;
+    }
     if slug.is_empty() {
         return Err(ApiError::validation(
             "document slug is empty: give a title or --slug with letters or digits",

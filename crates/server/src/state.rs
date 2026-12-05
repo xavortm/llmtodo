@@ -223,8 +223,8 @@ where
     }
 }
 
-/// Drops a branch, worktree or host in the client context that breaks the
-/// single-line rules, and trims the rest (LLM-847). A claim copies them to
+/// Drops a branch or worktree in the client context that breaks the
+/// single-line rules, cleans a bad host, and trims the rest (LLM-847). A claim copies them to
 /// the git panel. The client fills them in from git and the environment, so
 /// a bad one is dropped rather than refused: refusing would lock the caller
 /// out of every command, reads too.
@@ -237,27 +237,35 @@ pub fn clean_context(client: &mut ClientContext) {
             *v = None;
         }
     };
-    let had_host = client.host.is_some();
     keep(&mut client.branch, &|s| {
         single_line("branch", s, MAX_BRANCH).is_ok()
     });
     keep(&mut client.worktree, &|s| {
         absolute_path("worktree", s).is_ok()
     });
-    keep(&mut client.host, &|s| {
-        single_line("host", s, MAX_NAME).is_ok()
-    });
+    // The host is cleaned, never dropped: a worktree or preview build with
+    // no host would look like a local folder to the app.
+    if let Some(h) = &client.host
+        && single_line("host", h, MAX_NAME).is_err()
+    {
+        // Drops the characters that break a line, and cuts to the limit.
+        let clean: String = h
+            .chars()
+            .filter(|c| !llmtodo_core::text::breaks_a_line(*c))
+            .take(MAX_NAME)
+            .collect();
+        client.host = Some(if clean.trim().is_empty() {
+            "unknown-host".into()
+        } else {
+            clean
+        });
+    }
     for v in [&mut client.branch, &mut client.worktree, &mut client.host] {
         *v = v
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-    }
-    // A worktree names a folder on the host. When the host was dropped, the
-    // app would take the worktree for a local folder, so it goes too.
-    if had_host && client.host.is_none() {
-        client.worktree = None;
     }
 }
 

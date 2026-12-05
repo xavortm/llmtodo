@@ -598,7 +598,7 @@ async fn single_line_fields_refuse_newlines_control_characters_and_length() {
         .await;
     assert_eq!(v["git"]["branch"], Value::Null, "{}", v["git"]);
     assert_eq!(v["git"]["worktree"], Value::Null, "{}", v["git"]);
-    // A worktree is not kept without its host.
+    // A bad host is cleaned, so the worktree keeps a host.
     let c = t.issue("Claimed 2", json!({})).await;
     let mut bad = agent("bad-host");
     bad.0.host = Some("h\nx".into());
@@ -608,8 +608,28 @@ async fn single_line_fields_refuse_newlines_control_characters_and_length() {
     let v = t
         .ok(&o, "GET", &format!("/v1/issues/{c}"), Value::Null)
         .await;
-    assert_eq!(v["git"]["worktree"], Value::Null, "{}", v["git"]);
+    assert_eq!(v["git"]["worktree"], "/tmp/wt-host", "{}", v["git"]);
+    assert_eq!(v["git"]["host"], "hx", "{}", v["git"]);
     assert_eq!(v["git"]["branch"], "bad-host-branch", "{}", v["git"]);
+    // The workspace name and a PR URL are one line too.
+    let (s, _) = t
+        .call(
+            &o,
+            "PATCH",
+            "/v1/settings",
+            json!({ "workspace_name": "a\nb" }),
+        )
+        .await;
+    assert_eq!(s, 422);
+    let (s, _) = t
+        .call(
+            &o,
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "pr": "https://github.com/o/r/pull/1\nx" }),
+        )
+        .await;
+    assert_eq!(s, 422);
     // A long model ID, such as a Bedrock ARN, fits.
     let mut arn = agent("arn");
     arn.0.actor.model = Some(format!("arn:aws:bedrock:{}", "x".repeat(130)));
