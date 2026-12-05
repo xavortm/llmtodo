@@ -5710,7 +5710,7 @@ async fn query_and_view_filters_are_checked() {
     let (s, v) = q(json!({ "statuses": ["todo"] })).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
-    // A status of another team in the filter is fine; outside it, not.
+    // A status any team has is fine, with or without a team filter.
     let (s, _) = q(json!({ "statuses": ["Parked"] })).await;
     assert_eq!(s, 200);
     let (s, _) = q(json!({ "teams": ["ABC", "XYZ"], "statuses": ["Parked"] })).await;
@@ -5758,6 +5758,16 @@ async fn query_and_view_filters_are_checked() {
         json!({ "name": "Mine", "query": { "statuses": ["Todo"] } }),
     )
     .await;
+    // A view stores no limit, so a limit of 0 there is dropped.
+    let v = t
+        .ok(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Paged", "query": { "limit": 0 } }),
+        )
+        .await;
+    assert!(v["query"]["limit"].is_null(), "{v}");
     let code = t
         .err(
             &o,

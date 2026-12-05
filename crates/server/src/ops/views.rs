@@ -18,7 +18,9 @@ async fn view_query(w: &mut Write<'_>, mut q: IssueQuery) -> ApiResult<IssueQuer
             "a view cannot start from another view ({v}); give its filters instead"
         )));
     }
+    // A view stores filters, not a page: the CLI drops the limit too.
     q.cursor = None;
+    q.limit = None;
     let actor = w.ctx.actor.clone();
     store::issues::check_filters(w.c(), &actor, &q).await?;
     Ok(q)
