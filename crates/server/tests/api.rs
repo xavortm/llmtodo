@@ -723,6 +723,46 @@ async fn labels_and_groups() {
     t.stop().await;
 }
 
+/// LLM-869: a long cycle's message names ten keys and counts the rest,
+/// and `details.cycle` keeps them all.
+#[tokio::test]
+async fn a_long_cycle_keeps_the_message_short() {
+    let t = T::new().await;
+    let mut keys = Vec::new();
+    for i in 0..15 {
+        keys.push(t.issue(&format!("Link {i}"), json!({})).await);
+    }
+    for pair in keys.windows(2) {
+        t.ok(
+            &owner(),
+            "POST",
+            &format!("/v1/issues/{}/relations", pair[0]),
+            json!({ "type": "blocks", "issue": pair[1] }),
+        )
+        .await;
+    }
+    let (status, v) = t
+        .call(
+            &owner(),
+            "POST",
+            &format!("/v1/issues/{}/relations", keys[14]),
+            json!({ "type": "blocks", "issue": keys[0] }),
+        )
+        .await;
+    assert_eq!(status, 422, "{v}");
+    assert_eq!(
+        v["error"]["details"]["cycle"].as_array().unwrap().len(),
+        16,
+        "{v}"
+    );
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("… 6 more blocks {} (all 16 keys", keys[14])),
+        "{message}"
+    );
+    t.stop().await;
+}
+
 /// LLM-857: an agent's status change that would end another session's
 /// claim needs `force`, as release does. The holder, the owner and a move
 /// that keeps the claim are not blocked.
@@ -2676,6 +2716,80 @@ async fn usage_goes_to_the_ticket_being_written() {
         json!({ "priority": "low" }),
     )
     .await;
+    t.stop().await;
+}
+
+/// LLM-840: usage that no request could use is never counted, so sums stay
+/// sane and the usage report still answers.
+#[tokio::test]
+async fn implausible_usage_is_not_counted() {
+    let t = T::new().await;
+    let a = t.issue("A", json!({})).await;
+    let b = t.issue("B", json!({})).await;
+    let with = |requests: u64, input: u64| {
+        let mut w = agent("u2");
+        w.0.transcript_path = Some("/tmp/transcript-u2.jsonl".into());
+        let u = TokenUsage {
+            requests,
+            input,
+            ..TokenUsage::default()
+        };
+        w.0.usage = Some([("claude-opus-5-5".to_string(), u)].into());
+        w
+    };
+    // One request with 2^63 input tokens: ignored, and not marked seen.
+    let v = t
+        .ok(
+            &with(1, 1 << 63),
+            "PATCH",
+            &format!("/v1/issues/{a}"),
+            json!({ "priority": "low" }),
+        )
+        .await;
+    assert!(v.get("cost_usd").is_none(), "{v}");
+    // The next sane report counts in full.
+    let v = t
+        .ok(
+            &with(2, 100),
+            "PATCH",
+            &format!("/v1/issues/{b}"),
+            json!({ "priority": "low" }),
+        )
+        .await;
+    let ub = &v["usage"]["by_model"]["claude-opus-5-5"];
+    assert_eq!(
+        (ub["requests"].as_u64(), ub["input"].as_u64()),
+        (Some(2), Some(100))
+    );
+    // A request that was counted while it was still being written adds
+    // tokens with no new request: they count.
+    let v = t
+        .ok(
+            &with(2, 150),
+            "PATCH",
+            &format!("/v1/issues/{b}"),
+            json!({ "priority": "high" }),
+        )
+        .await;
+    let ub = &v["usage"]["by_model"]["claude-opus-5-5"];
+    assert_eq!(
+        (ub["requests"].as_u64(), ub["input"].as_u64()),
+        (Some(2), Some(150))
+    );
+    // Counts at the top of the range on another transcript.
+    let mut w = with(1, u64::MAX);
+    w.0.transcript_path = Some("/tmp/transcript-u3.jsonl".into());
+    t.ok(
+        &w,
+        "PATCH",
+        &format!("/v1/issues/{a}"),
+        json!({ "priority": "high" }),
+    )
+    .await;
+
+    let r = t.ok(&owner(), "GET", "/v1/usage", Value::Null).await;
+    assert_eq!(r["total"]["total_tokens"], 150, "{r}");
+    assert_eq!(r["issues"].as_array().unwrap().len(), 1, "{r}");
     t.stop().await;
 }
 
@@ -5672,4 +5786,90 @@ async fn search_finds_words_inside_unspaced_text() {
     }
     let encoded: String = "メモ".bytes().map(|b| format!("%{b:02X}")).collect();
     assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
+}
+
+/// LLM-854: a read does not store a new actor, and a wanted executor names
+/// known fields once, with a `kind` of agent or human.
+#[tokio::test]
+async fn reads_store_no_actor_and_executors_are_checked() {
+    let t = T::new().await;
+    let o = owner();
+    let names = |v: Value| -> Vec<String> {
+        v["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut fresh = agent("fresh");
+    fresh.0.actor.model = Some("brand-new".into());
+    let me = t.ok(&fresh, "GET", "/v1/actors/me", Value::Null).await;
+    assert_eq!(me["name"], "claude-code/brand-new/high", "{me}");
+    assert_eq!(me["id"], "00000000-0000-0000-0000-000000000000", "{me}");
+    // A read sent as a POST, such as a query, stores none either.
+    t.ok(&fresh, "POST", "/v1/issues/query", json!({})).await;
+    t.ok(&fresh, "POST", "/v1/issues/query/ids", json!({}))
+        .await;
+    let list = t.ok(&o, "GET", "/v1/actors", Value::Null).await;
+    assert!(!names(list).contains(&"claude-code/brand-new/high".to_string()));
+
+    // Its first write stores it.
+    let k = t.issue("Work", json!({})).await;
+    t.ok(&fresh, "POST", &format!("/v1/issues/{k}/claim"), json!({}))
+        .await;
+    let list = t.ok(&o, "GET", "/v1/actors", Value::Null).await;
+    assert!(names(list).contains(&"claude-code/brand-new/high".to_string()));
+    let me = t.ok(&fresh, "GET", "/v1/actors/me", Value::Null).await;
+    assert_ne!(me["id"], "00000000-0000-0000-0000-000000000000", "{me}");
+
+    for bad in [
+        json!({ "kind": "alien" }),
+        json!({ "kind": "system" }),
+        json!({ "model": "" }),
+        json!({ "model": "   " }),
+        json!({ "color": "red" }),
+        json!({ "model": "a\nb" }),
+    ] {
+        let (s, v) = t
+            .call(
+                &o,
+                "PATCH",
+                &format!("/v1/issues/{k}"),
+                json!({ "wanted_executor": bad }),
+            )
+            .await;
+        assert_eq!(s, 422, "{bad}: {v}");
+        let (s, v) = t
+            .call(
+                &o,
+                "POST",
+                "/v1/issues",
+                json!({ "title": "x", "wanted_executor": bad }),
+            )
+            .await;
+        assert_eq!(s, 422, "{bad}: {v}");
+    }
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{k}"),
+        json!({ "wanted_executor": { "kind": "agent", "effort": "ultra" } }),
+    )
+    .await;
+    // A value sent over the API is stored trimmed, with the kind in
+    // lowercase, so it matches as the CLI's would.
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "wanted_executor": { "kind": "Agent", "model": " opus " } }),
+        )
+        .await;
+    assert_eq!(
+        v["wanted_executor"],
+        json!({ "kind": "agent", "model": "opus" })
+    );
+    t.stop().await;
 }
