@@ -238,9 +238,16 @@ pub async fn create_test_database_for(
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join(TEST_DATABASE_MARKER), &url)?;
     }
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+    let created = sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&mut c)
-        .await?;
+        .await;
+    if let Err(e) = created {
+        // No marker may name a database that was never made.
+        if let TestOwner::Folder(dir) = &owner {
+            std::fs::remove_file(dir.join(TEST_DATABASE_MARKER)).ok();
+        }
+        return Err(e.into());
+    }
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "COMMENT ON DATABASE {name} IS '{}'",
         owner.to_comment(this_host()).replace('\'', "''")
@@ -289,6 +296,8 @@ impl TestOwner {
 
 /// This machine, as test database comments name it. A process id or a
 /// folder means something only on the machine, or container, that wrote it.
+/// `localhost`, the name of a machine `hostname` cannot name, could be any
+/// machine, so its databases are no machine's.
 fn this_host() -> &'static str {
     static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
@@ -298,9 +307,16 @@ fn this_host() -> &'static str {
     })
 }
 
+/// The comment's host is this machine, and a real name.
+fn is_this_host(host: Option<&str>) -> bool {
+    let this = this_host();
+    this != "localhost" && host.is_none_or(|h| h == this)
+}
+
 /// The ids of the processes running on this machine, or `None` when `ps`
 /// cannot tell, so no process counts as ended. A list without this very
-/// process is not the whole machine, so it cannot tell either.
+/// process, or without the first process, which no one may hide, is not
+/// the whole machine, so it cannot tell either.
 fn live_processes() -> Option<std::collections::HashSet<u32>> {
     let out = std::process::Command::new("ps")
         .args(["-A", "-o", "pid="])
@@ -311,7 +327,7 @@ fn live_processes() -> Option<std::collections::HashSet<u32>> {
         .split_whitespace()
         .filter_map(|p| p.parse().ok())
         .collect();
-    live.contains(&std::process::id()).then_some(live)
+    (live.contains(&std::process::id()) && live.contains(&1)).then_some(live)
 }
 
 /// No test runs this long, so a database this old goes whatever its owner
@@ -338,7 +354,6 @@ pub async fn sweep_test_databases(
     .fetch_all(&mut *c)
     .await?;
     let now = Timestamp::now();
-    let host = this_host();
     let mut live: Option<Option<std::collections::HashSet<u32>>> = None;
     let mut dropped = Vec::new();
     for (db, comment) in found {
@@ -356,7 +371,7 @@ pub async fn sweep_test_databases(
         let owner = comment
             .as_deref()
             .and_then(TestOwner::from_comment)
-            .filter(|(h, _)| h.is_none_or(|h| h == host))
+            .filter(|(h, _)| is_this_host(*h))
             .map(|(_, owner)| owner);
         let ended = match owner {
             Some(_) if age > TEST_DATABASE_MAX_AGE => true,
@@ -376,8 +391,13 @@ pub async fn sweep_test_databases(
                     None => age > jiff::SignedDuration::from_mins(30),
                 }
             }
+            // Ended when the marker is gone, or names another database.
             Some(TestOwner::Folder(dir)) => {
-                age > grace && matches!(dir.join(TEST_DATABASE_MARKER).try_exists(), Ok(false))
+                age > grace
+                    && match std::fs::read_to_string(dir.join(TEST_DATABASE_MARKER)) {
+                        Ok(url) => !url.contains(&db),
+                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    }
             }
             None => age > jiff::SignedDuration::from_mins(30),
         };

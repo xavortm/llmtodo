@@ -634,11 +634,8 @@ async fn the_sweep_drops_databases_of_ended_tests() {
     }
     let marker = llmtodo_server::db::TEST_DATABASE_MARKER;
     let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
-    let ended_pid = {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        child.wait().unwrap();
-        child.id()
-    };
+    // Above any system's highest process id, so never a live one.
+    let ended_pid = u32::MAX - 1;
     // A folder's database: its marker holds the URL before the database
     // exists, so no sweep finds it without one.
     let folder = tempfile::tempdir().unwrap();
@@ -663,13 +660,30 @@ async fn the_sweep_drops_databases_of_ended_tests() {
     };
     let old = || aged(jiff::SignedDuration::from_mins(5));
     let running = tempfile::tempdir().unwrap();
-    std::fs::write(running.path().join(marker), "x").unwrap();
+    let running_db = old();
+    std::fs::write(
+        running.path().join(marker),
+        format!("postgres://x/{running_db}"),
+    )
+    .unwrap();
     let removed = tempfile::tempdir().unwrap().path().to_path_buf();
+    // A folder whose marker now names another database.
+    let moved_on = tempfile::tempdir().unwrap();
+    std::fs::write(
+        moved_on.path().join(marker),
+        "postgres://x/llmtodo_test_other",
+    )
+    .unwrap();
     let cases = [
         (old(), format!("pid={}", std::process::id()), true),
         (old(), format!("pid={ended_pid}"), false),
-        (old(), format!("dir={}", running.path().display()), true),
+        (
+            running_db,
+            format!("dir={}", running.path().display()),
+            true,
+        ),
         (old(), format!("dir={}", removed.display()), false),
+        (old(), format!("dir={}", moved_on.path().display()), false),
         // Another machine's process: its ids mean nothing here, so only
         // age counts.
         (old(), format!("host=elsewhere pid={ended_pid}"), true),
@@ -715,7 +729,7 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         .await
         .unwrap();
     assert!(!db_exists(&mut c, cases[2].0.clone()).await);
-    for name in [&cases[0].0, &cases[4].0, &fresh] {
+    for name in [&cases[0].0, &cases[5].0, &fresh] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {name}"
         )))
