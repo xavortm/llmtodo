@@ -11,6 +11,7 @@ pub mod markdown;
 pub mod project_style;
 pub mod questions;
 pub mod review;
+pub mod text;
 
 pub use domain::*;
 pub use executor::{ActorFields, WantedExecutor};
@@ -25,3 +26,4 @@ pub use questions::{Question, QuestionOption, open_questions, questions};
 pub use review::{
     Review, is_default_review_status, render_review, review, review_missing, review_notes,
 };
+pub use text::{LineError, MAX_BRANCH, MAX_NAME, MAX_PATH, MAX_TITLE, single_line};

@@ -170,6 +170,17 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
+impl From<llmtodo_core::LineError> for ApiError {
+    /// A title, name, branch or path that is not one short line (LLM-847).
+    fn from(e: llmtodo_core::LineError) -> Self {
+        let mut details = serde_json::json!({ "field": e.field(), "rule": e.rule() });
+        if let llmtodo_core::LineError::TooLong { max, .. } = &e {
+            details["max"] = (*max).into();
+        }
+        ApiError::validation(e.to_string()).with_details(details)
+    }
+}
+
 impl From<llmtodo_core::PatchError> for ApiError {
     fn from(e: llmtodo_core::PatchError) -> Self {
         match e {

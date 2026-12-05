@@ -48,7 +48,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String>
     let ctx = w.ctx;
 
     let p = projects::resolve(w.c(), &req.project).await?;
-    let title = req.title.trim();
+    let title = llmtodo_core::single_line("document title", &req.title, llmtodo_core::MAX_TITLE)?;
     if title.is_empty() {
         return Err(ApiError::validation("document title is empty"));
     }
@@ -99,7 +99,8 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateDocument) -> ApiResul
         ));
     }
     let mut changed = false;
-    if let Some(title) = req.title.as_deref().map(str::trim) {
+    if let Some(title) = req.title.as_deref() {
+        let title = llmtodo_core::single_line("document title", title, llmtodo_core::MAX_TITLE)?;
         if title.is_empty() {
             return Err(ApiError::validation("document title is empty"));
         }

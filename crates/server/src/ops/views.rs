@@ -15,7 +15,7 @@ fn clean_view_query(mut q: IssueQuery) -> IssueQuery {
 }
 
 pub async fn create(w: &mut Write<'_>, req: CreateView) -> ApiResult<String> {
-    let name = req.name.trim();
+    let name = llmtodo_core::single_line("view name", &req.name, llmtodo_core::MAX_NAME)?;
     if name.is_empty() {
         return Err(ApiError::validation("view name is empty"));
     }
@@ -45,7 +45,8 @@ pub async fn create(w: &mut Write<'_>, req: CreateView) -> ApiResult<String> {
 
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateView) -> ApiResult<String> {
     let v = views::row(w.c(), r).await?;
-    if let Some(name) = req.name.as_deref().map(str::trim) {
+    if let Some(name) = req.name.as_deref() {
+        let name = llmtodo_core::single_line("view name", name, llmtodo_core::MAX_NAME)?;
         if name.is_empty() {
             return Err(ApiError::validation("view name is empty"));
         }

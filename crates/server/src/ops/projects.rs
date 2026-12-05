@@ -91,9 +91,12 @@ async fn set_color(w: &mut Write<'_>, id: &str, old: Option<&str>, color: &str) 
 }
 
 pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> {
-    let name = req.name.trim();
+    let name = llmtodo_core::single_line("project name", &req.name, llmtodo_core::MAX_NAME)?;
     if name.is_empty() {
         return Err(ApiError::validation("project name is empty"));
+    }
+    if let Some(s) = &req.slug {
+        llmtodo_core::single_line("project slug", s, llmtodo_core::MAX_NAME)?;
     }
     let slug = projects::slugify(req.slug.as_deref().unwrap_or(name));
     if slug.is_empty() {
@@ -134,7 +137,8 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
 
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult<String> {
     let p = projects::resolve(w.c(), r).await?;
-    if let Some(name) = req.name.as_deref().map(str::trim) {
+    if let Some(name) = req.name.as_deref() {
+        let name = llmtodo_core::single_line("project name", name, llmtodo_core::MAX_NAME)?;
         if name.is_empty() {
             return Err(ApiError::validation("project name is empty"));
         }
@@ -150,7 +154,11 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult
         .await?;
     }
     if let Some(slug) = &req.slug {
-        let slug = projects::slugify(slug);
+        let slug = projects::slugify(llmtodo_core::single_line(
+            "project slug",
+            slug,
+            llmtodo_core::MAX_NAME,
+        )?);
         if slug.is_empty() {
             return Err(ApiError::validation("project slug is empty"));
         }
@@ -325,7 +333,7 @@ pub async fn create_milestone(
     req: CreateMilestone,
 ) -> ApiResult<String> {
     let p = projects::resolve(w.c(), r).await?;
-    let name = req.name.trim();
+    let name = llmtodo_core::single_line("milestone name", &req.name, llmtodo_core::MAX_NAME)?;
     if name.is_empty() {
         return Err(ApiError::validation("milestone name is empty"));
     }
@@ -359,7 +367,8 @@ pub async fn create_milestone(
 
 pub async fn update_milestone(w: &mut Write<'_>, id: &str, req: UpdateMilestone) -> ApiResult<()> {
     let m = projects::milestone_by_id(w.c(), id).await?;
-    if let Some(name) = req.name.as_deref().map(str::trim) {
+    if let Some(name) = req.name.as_deref() {
+        let name = llmtodo_core::single_line("milestone name", name, llmtodo_core::MAX_NAME)?;
         if name.is_empty() {
             return Err(ApiError::validation("milestone name is empty"));
         }

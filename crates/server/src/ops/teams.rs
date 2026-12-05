@@ -31,7 +31,8 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateTeam) -> ApiResult<St
     // Statuses, teams and the default team are cached per write.
     w.catalog_changed();
     let t = teams::team_row(w.c(), r).await?;
-    if let Some(name) = req.name.as_deref().map(str::trim) {
+    if let Some(name) = req.name.as_deref() {
+        let name = llmtodo_core::single_line("team name", name, llmtodo_core::MAX_NAME)?;
         if name.is_empty() {
             return Err(ApiError::validation("team name is empty"));
         }
@@ -77,7 +78,7 @@ pub async fn create_status(w: &mut Write<'_>, r: &str, req: CreateStatus) -> Api
     // Statuses, teams and the default team are cached per write.
     w.catalog_changed();
     let t = teams::team_row(w.c(), r).await?;
-    let name = req.name.trim();
+    let name = llmtodo_core::single_line("status name", &req.name, llmtodo_core::MAX_NAME)?;
     if name.is_empty() {
         return Err(ApiError::validation("status name is empty"));
     }
@@ -131,7 +132,8 @@ pub async fn update_status(w: &mut Write<'_>, id: &str, req: UpdateStatus) -> Ap
     w.catalog_changed();
     let s = teams::status_by_id(w.c(), id).await?;
     check_review_flags(req.review, req.review_role)?;
-    if let Some(name) = req.name.as_deref().map(str::trim) {
+    if let Some(name) = req.name.as_deref() {
+        let name = llmtodo_core::single_line("status name", name, llmtodo_core::MAX_NAME)?;
         if name.is_empty() {
             return Err(ApiError::validation("status name is empty"));
         }
