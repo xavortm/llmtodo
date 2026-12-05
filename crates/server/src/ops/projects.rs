@@ -155,7 +155,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
         return Err(ApiError::validation(match req.slug {
             Some(_) => "project slug is empty".to_string(),
             None => format!(
-                "project name {name:?} has no letters or digits to make a slug from; pass one with --slug"
+                "project name {name:?} has no letters or digits to make a slug from; pass a slug (`--slug` in the CLI)"
             ),
         }));
     }

@@ -67,7 +67,7 @@ pub enum ReviewCmd {
         /// answer you handled, so you miss none between two waits.
         #[arg(long)]
         after_seq: Option<i64>,
-        /// Give up after this many seconds, with exit code 1.
+        /// Give up after this many seconds, with exit code 13 (`timeout`).
         #[arg(long)]
         timeout: Option<u64>,
     },

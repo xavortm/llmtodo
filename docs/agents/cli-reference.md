@@ -371,7 +371,7 @@ Wait for the next review answer, by the reviewer agent or the owner, and print i
 
 - `<key>`: Only answers on this issue
 - `--after-seq <after_seq>`: Answers after this activity seq. Pass the `seq` of the last answer you handled, so you miss none between two waits
-- `--timeout <timeout>`: Give up after this many seconds, with exit code 1
+- `--timeout <timeout>`: Give up after this many seconds, with exit code 13 (`timeout`)
 
 ### `llmtodo issue questions`
 
