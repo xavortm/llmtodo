@@ -421,8 +421,9 @@ pub struct UpdateArgs {
     /// The git branch for the git panel, or `none` to clear.
     #[arg(long)]
     pub branch: Option<String>,
-    /// The worktree path for the git panel, or `none` to clear. This
-    /// machine's host name is stored with it.
+    /// The worktree path for the git panel, or `none` to clear. A relative
+    /// path is resolved from the current folder. This machine's host
+    /// name is stored with it.
     #[arg(long)]
     pub worktree: Option<String>,
     /// The PR URL for the git panel, or `none` to clear. It is also attached.
@@ -580,6 +581,31 @@ fn preview_change(
             }))
         }
     }
+}
+
+/// The `--worktree` flag as a change. A relative path is made absolute from
+/// the current folder, since the server stores only absolute paths
+/// (LLM-847).
+fn worktree_change(path: Option<String>) -> Result<Change<String>, CliError> {
+    Ok(match text_change(path) {
+        Change::Set(p) if !p.trim().is_empty() && !p.trim().starts_with('/') => {
+            // A relative path: the real path when it exists, so `..`
+            // resolves; else the path made absolute as typed. An absolute
+            // path is sent as given.
+            let p = p.trim();
+            // A quoted `~` is the home folder, as the shell would expand it.
+            let home = std::env::var("HOME").unwrap_or_default();
+            let p = match p.strip_prefix("~/") {
+                Some(rest) if !home.is_empty() => format!("{home}/{rest}"),
+                _ => p.to_string(),
+            };
+            let p = std::fs::canonicalize(&p)
+                .or_else(|_| std::path::absolute(&p))
+                .map_err(|e| CliError::Usage(format!("--worktree: {e}")))?;
+            Change::Set(p.to_string_lossy().into_owned())
+        }
+        c => c,
+    })
 }
 
 /// The `--waiting-on` flag as a change: unset keeps, `none` clears.
@@ -1039,7 +1065,7 @@ pub fn build_update(a: UpdateArgs) -> CliResult<UpdateIssue> {
         wanted_executor,
         waiting_on: waiting_change(a.waiting_on)?,
         branch: text_change(a.branch),
-        worktree: text_change(a.worktree),
+        worktree: worktree_change(a.worktree)?,
         pr: text_change(a.pr),
         preview_build: preview_change(a.preview_build, a.preview_commit)?,
         estimate_minutes: a.estimate_minutes,

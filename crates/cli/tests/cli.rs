@@ -528,6 +528,54 @@ async fn json_error_contract() {
         (code, body["error"]["code"].as_str()),
         (2, Some("bad_request"))
     );
+    // A missing argument is named in the message and in details (LLM-851).
+    let (code, body) = err(&["--json", "issue", "create"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        body["error"]["message"],
+        "the following required arguments were not provided: --title <TITLE>",
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"],
+        serde_json::json!({ "reason": "missing_arguments", "missing": ["--title <TITLE>"] })
+    );
+    let (code, body) = err(&["--json", "issue", "review", "set", "LLM-1"]);
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["details"]["reason"], "missing_arguments");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("not provided: --step <STEPS>, --check <CHECKS>"),
+        "{body}"
+    );
+    // Other clap errors keep their tip.
+    let (code, body) = err(&["--json", "issue", "create", "--bogus", "x"]);
+    assert_eq!(code, 2);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected argument '--bogus' found; tip:"),
+        "{body}"
+    );
+    // A missing subcommand names the command and its subcommands.
+    let (code, body) = err(&["--json", "issue"]);
+    assert_eq!(code, 2);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("'llmtodo issue' requires a subcommand: ")
+            && message.contains("create"),
+        "{body}"
+    );
+    // A flag's value is no subcommand.
+    let (_, body) = err(&["--json", "--fields", "status", "issue"]);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("'llmtodo issue' requires"),
+        "{body}"
+    );
     // Stdout is not a terminal here, so JSON is the default.
     let (code, body) = err(&["issue", "nosuchcommand"]);
     assert_eq!(
@@ -1722,6 +1770,54 @@ async fn list_commands_print_tables_for_people() {
     assert!(
         picked.contains("\"key\": \"LLM\""),
         "--fields keeps JSON: {picked}"
+    );
+    t.stop().await;
+}
+
+/// `--fields` that matches no field of the output warns on stderr and
+/// names the fields (LLM-852).
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_fields_warn() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["issue", "create", "-t", "One"]);
+    let run = |args: &[&str]| {
+        let out = t.cmd("s1", args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "version"]);
+    assert_eq!(stdout.trim(), "{}");
+    assert!(
+        stderr.contains("warning: no item of this output has --fields version."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("description_version"),
+        "lists the fields: {stderr}"
+    );
+
+    // A typo next to a good name is named too.
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "key,titel,status.nme"]);
+    assert!(stdout.contains("LLM-1"), "{stdout}");
+    assert!(stderr.contains("--fields titel, status.nme."), "{stderr}");
+
+    // Known fields and nested ones stay quiet.
+    let (_, stderr) = run(&["issue", "query", "--fields", "key,status.name"]);
+    assert!(!stderr.contains("--fields"), "{stderr}");
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", ","]);
+    assert!(
+        stdout.contains("\"key\""),
+        "an empty --fields filters nothing: {stdout}"
+    );
+    assert!(!stderr.contains("--fields"), "{stderr}");
+    let (_, stderr) = run(&["issue", "query", "--status", "Done", "--fields", "nope"]);
+    assert!(
+        !stderr.contains("--fields"),
+        "an empty list has no fields: {stderr}"
     );
     t.stop().await;
 }
