@@ -657,6 +657,9 @@ pub async fn apply_fields(
     }
     if let Some(s) = &req.status {
         let status = w.status_by_name(&row.team_id, s).await?;
+        if !creating && !req.description.force {
+            guard_claim_end(w, &row, &status).await?;
+        }
         // No step above changes the status, and a team move reads the row
         // again, so `row` holds the current one.
         let moved = set_status_fresh(w, &row, &status).await?;
@@ -672,6 +675,40 @@ pub async fn apply_fields(
         touch_updated(w, &row.id).await?;
     }
     Ok(())
+}
+
+/// An agent's status change that would end another session's live claim
+/// needs `force`, as `issue release` does (LLM-857). A move to a closed or
+/// review status ends the claim. A human, such as the owner in the app, is
+/// not blocked, nor is the session that holds the claim, nor an offline
+/// write that replays.
+async fn guard_claim_end(
+    w: &mut Write<'_>,
+    row: &IssueRow,
+    status: &teams::StatusRow,
+) -> ApiResult<()> {
+    let ends_claim = !status.kind().is_open() || status.review;
+    if w.ctx.actor.kind != ActorKind::Agent
+        || !ends_claim
+        || status.id == row.status_id
+        || crate::offline::replaying()
+    {
+        return Ok(());
+    }
+    let Some((_, _, holder_session)) = live_claim(w, &row.id).await? else {
+        return Ok(());
+    };
+    if w.ctx.session() == Some(holder_session.as_str()) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ErrorCode::ClaimHeld,
+        format!(
+            "{} is claimed by another session ({holder_session}), and moving it to {} would end that claim; pass --force to move it anyway",
+            row.key, status.name
+        ),
+    )
+    .with_details(json!({ "session_id": holder_session, "reason": "claim_held_by_other_session" })))
 }
 
 /// Sets the estimates of an update. Filling in an empty estimate is free.

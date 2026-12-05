@@ -723,6 +723,68 @@ async fn labels_and_groups() {
     t.stop().await;
 }
 
+/// LLM-857: an agent's status change that would end another session's
+/// claim needs `force`, as release does. The holder, the owner and a move
+/// that keeps the claim are not blocked.
+#[tokio::test]
+async fn a_status_change_keeps_another_sessions_claim() {
+    let t = T::new().await;
+    let k = t.issue("Work", json!({})).await;
+    let path = format!("/v1/issues/{k}");
+    let claim = format!("/v1/issues/{k}/claim");
+    t.ok(&agent("s1"), "POST", &claim, json!({})).await;
+    for status in ["Done", "Canceled", "In Review"] {
+        assert_eq!(
+            t.err(&agent("s2"), "PATCH", &path, json!({ "status": status }))
+                .await,
+            "claim_held",
+            "{status}"
+        );
+    }
+    // Other edits, and a move that keeps the claim, still work.
+    let v = t
+        .ok(
+            &agent("s2"),
+            "PATCH",
+            &path,
+            json!({ "status": "Todo", "title": "Work 2" }),
+        )
+        .await;
+    assert_eq!(v["claim"]["session_id"], "s1", "{v}");
+    let v = t
+        .ok(
+            &agent("s2"),
+            "PATCH",
+            &path,
+            json!({ "status": "Done", "force": true }),
+        )
+        .await;
+    assert_eq!(v["status"]["name"], "Done", "{v}");
+    assert_eq!(v["claim"], Value::Null, "{v}");
+
+    // The session that holds the claim, and the owner, move it freely.
+    for who in [agent("s1"), owner()] {
+        let k = t.issue("More", json!({})).await;
+        t.ok(
+            &agent("s1"),
+            "POST",
+            &format!("/v1/issues/{k}/claim"),
+            json!({}),
+        )
+        .await;
+        let v = t
+            .ok(
+                &who,
+                "PATCH",
+                &format!("/v1/issues/{k}"),
+                json!({ "status": "Done" }),
+            )
+            .await;
+        assert_eq!(v["status"]["name"], "Done", "{v}");
+    }
+    t.stop().await;
+}
+
 #[tokio::test]
 async fn claims_and_work_log() {
     let t = T::new().await;

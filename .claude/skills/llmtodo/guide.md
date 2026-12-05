@@ -24,7 +24,7 @@ llmtodo issue view ABC-12                                     # description, com
 llmtodo issue claim ABC-12                                    # assignee + In Progress; exit 4 if held
 ```
 
-A claim refuses a task that lacks a time estimate or a cost estimate, with exit code 6. See "Estimate before you claim", below. A claim by the same session again changes nothing, so retries are safe. A claim on a blocked issue works, but prints a warning with the open blockers. Claims never time out. `issue release ABC-12` frees one and moves it back to Todo. `--steal` takes one over and records who held it.
+A claim refuses a task that lacks a time estimate or a cost estimate, with exit code 6. See "Estimate before you claim", below. A claim by the same session again changes nothing, so retries are safe. A claim on a blocked issue works, but prints a warning with the open blockers. Claims never time out. `issue release ABC-12` frees one and moves it back to Todo. `--steal` takes one over and records who held it. An agent's `issue update --status` that would end another session's claim, a move to a closed or review status, fails with exit code 4 unless you pass `--force`, as `issue release` does. The owner and the app are not blocked.
 
 ## Estimate before you claim
 

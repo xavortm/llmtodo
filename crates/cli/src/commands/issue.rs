@@ -462,6 +462,8 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub base_version: Option<i64>,
     /// Replace the description even if it changed since you read it.
+    /// With --status, an agent may also end another session's claim: a
+    /// move to a closed or review status is refused otherwise (exit 4).
     #[arg(long)]
     pub force: bool,
     /// Replace the body of one section, chosen by heading or `+++` title.
