@@ -157,9 +157,21 @@ pub async fn create(
         },
     };
     if status.review
-        && let Some(e) = super::reviews::section_missing("The new issue", &req.description)
+        && let Some(e) = super::reviews::section_missing(None, &req.description)
     {
         return Err(e);
+    }
+    // The same rule as a status change (LLM-862): a duplicate names its
+    // original. The relation is added below, after the insert.
+    if is_duplicate_status(&status)
+        && req
+            .relations
+            .get(&RelationInput::Duplicate)
+            .is_none_or(Vec::is_empty)
+    {
+        return Err(ApiError::validation(
+            "The new issue cannot start as a duplicate without its original. Pass `--duplicate-of <KEY>`, or create it in another status first, then run `llmtodo issue relation add <NEW KEY> duplicate <KEY>` and move it",
+        ));
     }
     let number: i64 = match forced_number {
         Some(n) => {
@@ -1106,7 +1118,7 @@ async fn set_status_from(
     }
     if status.review {
         let description = store::issues::description(w.c(), &row.id).await?;
-        if let Some(e) = super::reviews::section_missing(&row.key, &description) {
+        if let Some(e) = super::reviews::section_missing(Some(&row.key), &description) {
             return Err(e);
         }
     }

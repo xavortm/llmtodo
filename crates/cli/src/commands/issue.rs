@@ -352,6 +352,10 @@ pub struct CreateArgs {
     pub blocked_by: Vec<String>,
     #[arg(long)]
     pub related: Vec<String>,
+    /// The original of this issue. A new issue in the Duplicate status
+    /// needs it.
+    #[arg(long)]
+    pub duplicate_of: Option<String>,
     /// Estimated agent working time in minutes. A claim needs this.
     #[arg(long)]
     pub estimate_minutes: Option<u32>,
@@ -667,6 +671,10 @@ async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> C
         (RelationInput::Blocks, a.blocks),
         (RelationInput::BlockedBy, a.blocked_by),
         (RelationInput::Related, a.related),
+        (
+            RelationInput::Duplicate,
+            a.duplicate_of.into_iter().collect(),
+        ),
     ] {
         if !v.is_empty() {
             relations.insert(k, v);

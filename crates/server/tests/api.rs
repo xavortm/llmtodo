@@ -1194,6 +1194,35 @@ async fn relations_cycles_and_duplicates() {
     assert_eq!(v["status"]["name"], "Duplicate");
     assert_eq!(v["relations"][0]["direction"], "duplicate");
 
+    // LLM-862: create follows the same rule, and takes the original.
+    let (code, body) = t
+        .call(
+            &owner(),
+            "POST",
+            "/v1/issues",
+            json!({ "title": "A once more", "status": "Duplicate" }),
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--duplicate-of <KEY>"),
+        "{body}"
+    );
+    let e = t
+        .issue(
+            "A once more",
+            json!({ "status": "Duplicate", "relations": { "duplicate": [a] } }),
+        )
+        .await;
+    let v = t
+        .ok(&owner(), "GET", &format!("/v1/issues/{e}"), json!(null))
+        .await;
+    assert_eq!(v["status"]["name"], "Duplicate");
+    assert_eq!(v["relations"][0]["direction"], "duplicate");
+
     let v = t
         .ok(
             &owner(),
