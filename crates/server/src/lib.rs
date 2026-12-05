@@ -204,6 +204,15 @@ pub async fn start(config: Config) -> anyhow::Result<Running> {
         .with_context(|| format!("open {}", lock_path.display()))?;
     take_lock(&lock, &lock_path, &data_dir)?;
 
+    // Errors after the lock are this folder's start failures: a client
+    // that waits on the lock holder reads them (LLM-842).
+    start_locked(config, data_dir, lock)
+        .await
+        .map_err(|e| e.context(StartFailed))
+}
+
+/// The rest of [`start`], once the server holds the data folder's lock.
+async fn start_locked(config: Config, data_dir: PathBuf, lock: File) -> anyhow::Result<Running> {
     let (pool, shared) = match &config.database {
         Database::Sqlite => (
             db::open(&data_dir)
@@ -430,16 +439,17 @@ pub fn init_logging(data_dir: &Path) -> tracing_appender::non_blocking::WorkerGu
     guard
 }
 
-/// Marks an error of [`run`] that came before the server answered, as
-/// opposed to one while it served or stopped. A client that waits for a
-/// server it did not start counts only these (LLM-842).
+/// Marks an error of [`start`] after the server took the data folder's
+/// lock and before it answered, as opposed to a lost lock or an error
+/// while it served or stopped. A client that waits for a server it did
+/// not start counts only these (LLM-842).
 #[derive(Debug, thiserror::Error)]
 #[error("the server could not start")]
 pub struct StartFailed;
 
 /// Runs until stopped by `/v1/server/stop` or Ctrl-C.
 pub async fn run(config: Config) -> anyhow::Result<()> {
-    let running = start(config).await.map_err(|e| e.context(StartFailed))?;
+    let running = start(config).await?;
     let state = running.state.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {

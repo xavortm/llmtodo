@@ -914,13 +914,19 @@ impl Connect {
         let log = self.data_dir.join("server-stderr.log");
         let log_start = std::fs::metadata(&log).map_or(0, |m| m.len());
         let mut spawned = spawn_server(bin, &self.data_dir)?;
-        // Set when the started server stopped because another process holds
-        // the data folder: another server, which should answer soon, or a
-        // `db migrate` or a server that is stopping.
-        let mut lost_lock = false;
+        // Each started server gets 5 seconds to answer.
+        let wait = Duration::from_secs(5);
+        let mut deadline = tokio::time::Instant::now() + wait;
+        // Set, to the log's length then, when the started server stopped
+        // because another process holds the data folder: another server,
+        // which should answer soon, or a `db migrate` or a server that is
+        // stopping.
+        let mut lost_lock_at: Option<u64> = None;
         let mut respawns = 0;
-        for tick in 0..100 {
+        let mut tick = 0u32;
+        while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
+            tick += 1;
             if let Some((c, _)) = find_server(&self.data_dir, &self.context).await {
                 return Ok(c);
             }
@@ -929,10 +935,12 @@ impl Connect {
             if let Some(e) = database_failure(&log, log_start, spawned.pid) {
                 return Err(e);
             }
-            if lost_lock {
+            if let Some(at) = lost_lock_at {
                 // The server that holds the lock may fail to start too.
-                // Its error is the one to show (LLM-842).
-                let other = logged_error(&log, log_start, |d| {
+                // Its error is the one to show (LLM-842). Only a failure
+                // after this client lost the lock counts: an older one
+                // came from a server that no longer holds it.
+                let other = logged_error(&log, at, |d| {
                     d.code != ErrorCode::Conflict && d.details["start"] == true
                 });
                 if let Some(detail) = other {
@@ -941,10 +949,11 @@ impl Connect {
                 // The holder went away without a server: start one again.
                 // The check takes the lock for a moment, so it runs only
                 // every half second, to rarely race another start.
-                if tick % 10 == 9 && tick < 90 && respawns < 3 && lock_is_free(&self.data_dir) {
+                if tick.is_multiple_of(10) && respawns < 3 && lock_is_free(&self.data_dir) {
                     respawns += 1;
-                    lost_lock = false;
+                    lost_lock_at = None;
                     spawned = spawn_server(bin, &self.data_dir)?;
+                    deadline = tokio::time::Instant::now() + wait;
                 }
                 continue;
             }
@@ -956,19 +965,22 @@ impl Connect {
                 continue;
             };
             match stopped_at_start(&log, log_start, spawned.pid, status) {
-                Stopped::OtherServer => lost_lock = true,
+                Stopped::OtherServer => {
+                    lost_lock_at = Some(std::fs::metadata(&log).map_or(0, |m| m.len()));
+                }
                 Stopped::Failed(e) => return Err(e),
             }
         }
-        Err(ClientError::Unreachable(match lost_lock {
-            true => format!(
+        Err(ClientError::Unreachable(if lost_lock_at.is_some() {
+            format!(
                 "another process holds the data folder, such as a server that does not answer, a stopping server or `llmtodo db migrate`, and no server answered within 5 seconds; see {}",
                 log.display()
-            ),
-            false => format!(
+            )
+        } else {
+            format!(
                 "started the server, but it did not answer within 5 seconds; see {}",
                 log.display()
-            ),
+            )
         }))
     }
 }

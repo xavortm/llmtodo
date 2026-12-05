@@ -123,11 +123,17 @@ fn a_freed_lock_starts_the_server_again() {
 #[test]
 fn the_lock_holders_start_error_ends_the_wait() {
     let dir = tempfile::tempdir().unwrap();
+    // The lock stays held until the command ends, so the CLI cannot start
+    // a server of its own.
     let lock = std::fs::File::create(dir.path().join("server.lock")).unwrap();
     lock.try_lock().unwrap();
     let log = dir.path().join("server-stderr.log");
     let holder = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1000));
+        // After the CLI's own server lost the lock and said so.
+        while !std::fs::read_to_string(&log).is_ok_and(|t| t.contains("\"conflict\"")) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
@@ -138,11 +144,11 @@ fn the_lock_holders_start_error_ends_the_wait() {
             "message": "the server could not start: disk on fire",
             "details": { "pid": 1, "start": true } } });
         writeln!(f, "{line}").unwrap();
-        drop(lock);
     });
     let started = Instant::now();
     let out = run(dir.path(), &["team", "list"]);
     holder.join().unwrap();
+    drop(lock);
     assert!(
         started.elapsed() < Duration::from_secs(4),
         "it waited it out"

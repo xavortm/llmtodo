@@ -92,8 +92,7 @@ pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
                 // Only a server that took the data folder's lock and then
                 // failed marks its error as a start failure: a client that
                 // waits on the lock holder reads it (LLM-842).
-                let at_start = e.is::<llmtodo_server::StartFailed>()
-                    && !e.is::<llmtodo_server::AlreadyRunning>();
+                let at_start = e.is::<llmtodo_server::StartFailed>();
                 if let Some(u) = e.downcast_ref::<llmtodo_server::db::Unreachable>() {
                     return start_error(
                         llmtodo_client::ClientError::database_unreachable(Some(&u.host), &u.reason),
