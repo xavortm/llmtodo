@@ -550,6 +550,23 @@ fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
     cx.executor().advance_clock(AIM_FOR);
     assert_eq!(shown(cx), ["LLM-109"]);
 
+    // A click mid climb pins the clicked day, and the readout shows it.
+    hover("day-2026-11-08", cx);
+    cx.update_window(handle, |_, window, cx| window.click("day-2026-11-02", cx))
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let readout = window.find("day-chart-readout").bounds();
+        let ring = window.find("day-ring").bounds();
+        let nov_2 = window.find("day-2026-11-02").bounds();
+        assert!(nov_2.contains(&ring.center()), "the ring is on Nov 2");
+        assert!(readout.size.width > gpui_kit::px(0.));
+    })
+    .unwrap();
+    assert_eq!(shown(cx), ["LLM-109"]);
+    cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+        .unwrap();
+
     // A move up two weeks aside is no climb to the list: Fri Oct 23
     // (LLM-119) takes over at once.
     hover("day-2026-11-08", cx);

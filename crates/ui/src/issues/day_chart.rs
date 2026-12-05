@@ -332,9 +332,13 @@ impl DayChart {
         if let Some(aim) = self.aim.as_mut()
             && aim.climbing(pointer)
         {
+            // Only a rise starts the wait again.
+            let rose = pointer.y < aim.y;
             aim.y = aim.y.min(pointer.y);
             self.pending = Some((next, pointer.x));
-            self.wait(cx);
+            if rose || self.settle.is_none() {
+                self.wait(cx);
+            }
             return;
         }
         self.pending = None;
@@ -356,6 +360,10 @@ impl DayChart {
         let Some(aim) = self.aim.as_mut() else {
             return;
         };
+        if let Some((_, x)) = self.pending.as_mut() {
+            // The day's list opens where the pointer is now.
+            *x = pointer.x;
+        }
         if aim.climbing(pointer) && pointer.y <= aim.y {
             if pointer.y < aim.y {
                 aim.y = pointer.y;
@@ -635,11 +643,14 @@ impl Render for DayChart {
                             // The bounds sit inside the 1 px top border.
                             let top = this.bounds.get().top() - px(1.);
                             let at = point(event.position().x, top);
-                            // A pinned list ignores the pointer, so no
-                            // climb waits for it.
-                            this.aim = None;
+                            // The clicked day is the hovered one, even mid
+                            // climb, and a pinned list ignores the pointer,
+                            // so no climb waits for it.
                             this.pending = None;
                             this.settle = None;
+                            this.aim = None;
+                            this.hovered = Some(ix);
+                            cx.notify();
                             cx.emit(DayChartEvent::Pick(date, at));
                         },
                     ))
