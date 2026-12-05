@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
-use crate::output::outln;
+use crate::output::{hprintln, safe};
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -85,20 +85,30 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             project,
             trashed,
             search,
-        } => app.out.ser(
+        } => app.out.list(
             &c.documents(app.project(project).as_deref(), trashed, search.as_deref())
                 .await?,
+            &["DOCUMENT", "VERSION", "UPDATED", "TITLE"],
+            |d| {
+                [
+                    format!("{}/{}", d.project, d.slug),
+                    d.version.to_string(),
+                    d.updated_at.to_string(),
+                    d.title.clone(),
+                ]
+            },
+            "No documents.",
         ),
         DocCmd::View { doc } => {
             let d = c.document(&doc).await?;
             if app.out.json {
                 app.out.ser(&d);
             } else {
-                outln!(
+                hprintln!(
                     "{}/{}  {}  ·  version {}\n\n{}",
                     d.project,
                     d.slug,
-                    d.title,
+                    safe(&d.title),
                     d.version,
                     d.body.unwrap_or_default().trim_end()
                 );
