@@ -345,8 +345,8 @@ Show the review section and every answer of an issue
 Write the `+++ Review` section. It replaces the section if there is one. Use short steps, one action per line, and no reasoning
 
 - `<key>`
-- `--step <steps>` (required; repeatable): One step to reproduce. Repeat it for each step, in order
-- `--check <checks>` (required; repeatable): One thing to check. Repeat it for each check
+- `--step <steps>` (required; repeatable): One step to reproduce, on one line. Repeat it for each step, in order. A blank or multi-line step fails with exit code 6
+- `--check <checks>` (required; repeatable): One thing to check, on one line. Repeat it for each check. A blank or multi-line check fails with exit code 6
 
 ### `llmtodo issue review queue`
 
