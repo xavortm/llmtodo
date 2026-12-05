@@ -169,16 +169,19 @@ pub async fn remove(w: &mut Write<'_>, r: &str, req: RemoveRelation) -> ApiResul
 /// `details.cycle` (LLM-869).
 const CYCLE_KEYS_SHOWN: usize = 10;
 
-/// `A blocks B blocks C`, cut after [`CYCLE_KEYS_SHOWN`] keys with
-/// `… N more`, so a long cycle keeps the message short.
+/// `A blocks B blocks C`. A cycle longer than [`CYCLE_KEYS_SHOWN`] keys
+/// shows its first keys, `… N more` and the last key, which closes the
+/// loop, so a long cycle keeps the message short.
 pub(super) fn cycle_text(cycle: &[String]) -> String {
-    if cycle.len() <= CYCLE_KEYS_SHOWN {
+    let n = cycle.len();
+    if n <= CYCLE_KEYS_SHOWN {
         return cycle.join(" blocks ");
     }
     format!(
-        "{} blocks … {} more (all in details.cycle)",
-        cycle[..CYCLE_KEYS_SHOWN].join(" blocks "),
-        cycle.len() - CYCLE_KEYS_SHOWN
+        "{} blocks … {} more blocks {} (all {n} keys are in details.cycle; the CLI shows it with --json)",
+        cycle[..CYCLE_KEYS_SHOWN - 1].join(" blocks "),
+        n - CYCLE_KEYS_SHOWN,
+        cycle[n - 1]
     )
 }
 
@@ -195,7 +198,7 @@ mod tests {
         assert!(long.len() < 1024, "{} bytes", long.len());
         assert!(long.starts_with("ABC-1 blocks ABC-2"), "{long}");
         assert!(
-            long.ends_with("blocks … 291 more (all in details.cycle)"),
+            long.contains("ABC-9 blocks … 291 more blocks ABC-301 (all 301 keys"),
             "{long}"
         );
         assert_eq!(long.matches("ABC-").count(), 10, "{long}");

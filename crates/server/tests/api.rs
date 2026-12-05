@@ -757,7 +757,7 @@ async fn a_long_cycle_keeps_the_message_short() {
     );
     let message = v["error"]["message"].as_str().unwrap();
     assert!(
-        message.ends_with("… 6 more (all in details.cycle)"),
+        message.contains(&format!("… 6 more blocks {} (all 16 keys", keys[14])),
         "{message}"
     );
     t.stop().await;
