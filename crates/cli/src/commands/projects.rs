@@ -3,6 +3,7 @@
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
+use crate::output::{or_dash, outln, wire};
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -100,7 +101,13 @@ pub async fn run(app: &App, cmd: ProjectCmd) -> CliResult {
         let names: Vec<&str> = llmtodo_core::project_style::icon_names()
             .filter(|n| n.contains(filter.as_str()))
             .collect();
-        app.out.ser(&names);
+        if app.out.json || app.out.fields.is_some() {
+            app.out.ser(&names);
+        } else if names.is_empty() {
+            outln!("No icons match.");
+        } else {
+            outln!("{}", names.join("\n"));
+        }
         return Ok(());
     }
     let c = app.client().await?;
@@ -109,7 +116,19 @@ pub async fn run(app: &App, cmd: ProjectCmd) -> CliResult {
             .ok_or_else(|| CliError::Usage("pass --project or set project in .llmtodo.toml".into()))
     };
     match cmd {
-        ProjectCmd::List { trashed } => app.out.ser(&c.projects(trashed).await?),
+        ProjectCmd::List { trashed } => app.out.list(
+            &c.projects(trashed).await?,
+            &["SLUG", "STATE", "TEAMS", "NAME"],
+            |p| {
+                [
+                    p.slug.clone(),
+                    wire(&p.state),
+                    or_dash(Some(p.teams.join(", ").as_str())),
+                    p.name.clone(),
+                ]
+            },
+            "No projects.",
+        ),
         ProjectCmd::View { project } => app.out.ser(&c.project(&project).await?),
         ProjectCmd::Create {
             name,

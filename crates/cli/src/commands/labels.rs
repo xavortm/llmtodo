@@ -3,6 +3,7 @@
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
+use crate::output::or_dash;
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -48,7 +49,23 @@ pub enum LabelCmd {
 pub async fn run(app: &App, cmd: LabelCmd) -> CliResult {
     let c = app.client().await?;
     match cmd {
-        LabelCmd::List => app.out.ser(&c.labels().await?),
+        LabelCmd::List => app.out.list(
+            &c.labels().await?,
+            &["NAME", "COLOR", "GROUP", "DESCRIPTION"],
+            |l| {
+                [
+                    if l.is_group {
+                        format!("{} (group)", l.full_name)
+                    } else {
+                        l.full_name.clone()
+                    },
+                    l.color.clone(),
+                    or_dash(l.group.as_deref()),
+                    or_dash(l.description.as_deref()),
+                ]
+            },
+            "No labels.",
+        ),
         LabelCmd::Create {
             name,
             group,
