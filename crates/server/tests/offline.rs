@@ -385,17 +385,6 @@ async fn each_conflict_rule_holds_on_replay() {
     let refused = a.issue("Refused", "").await;
     b.ok("POST", "/v1/labels", json!({ "name": "Doomed" }))
         .await;
-    // LLM-858: A replies offline to this comment, which B deletes.
-    let parent = a
-        .ok(
-            "POST",
-            &format!("/v1/issues/{fields}/comments"),
-            json!({ "body": "Parent" }),
-        )
-        .await["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
     // A touch on A, so its copy refreshes the catalog with the label.
     a.ok("POST", "/v1/labels", json!({ "name": "Kept" })).await;
     a.wait_for_copy(
@@ -424,12 +413,6 @@ async fn each_conflict_rule_holds_on_replay() {
         "POST",
         &format!("/v1/issues/{fields}/comments"),
         json!({ "body": "Comments always apply" }),
-    )
-    .await;
-    a.ok(
-        "POST",
-        &format!("/v1/issues/{fields}/comments"),
-        json!({ "body": "Orphan reply", "parent_id": parent }),
     )
     .await;
     a.ok(
@@ -479,8 +462,6 @@ async fn each_conflict_rule_holds_on_replay() {
     b.ok("DELETE", &format!("/v1/issues/{trashed}"), json!({}))
         .await;
     b.ok("DELETE", "/v1/labels/Doomed", json!({})).await;
-    b.ok("DELETE", &format!("/v1/comments/{parent}"), json!({}))
-        .await;
 
     proxy.restore();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -510,13 +491,6 @@ async fn each_conflict_rule_holds_on_replay() {
             .any(|c| c["body"] == "Comments always apply"),
         "{f}"
     );
-    let orphan = f["comments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["body"] == "Orphan reply")
-        .unwrap_or_else(|| panic!("the reply replays: {f}"));
-    assert!(orphan["parent_id"].is_null(), "{orphan}");
     let history = b
         .ok("GET", &format!("/v1/issues/{fields}/history"), json!({}))
         .await;

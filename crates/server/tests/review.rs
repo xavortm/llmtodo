@@ -1096,6 +1096,27 @@ async fn only_the_owner_approves() {
     assert_eq!(v["error"]["details"]["reason"], "owner_only", "{v}");
     let (_, v) = t.answer(&k, "pass", "").await;
     assert_eq!(v["error"]["details"]["reason"], "not_agent_review", "{v}");
+    // LLM-871: the message names the team's own reviewer status.
+    let team = t.ok(&owner(), "GET", "/v1/teams/ABC", json!({})).await;
+    let id = team["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["review_role"] == "agent")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.ok(
+        &owner(),
+        "PATCH",
+        &format!("/v1/statuses/{id}"),
+        json!({ "name": "Agent Review" }),
+    )
+    .await;
+    let (_, v) = t.answer(&k, "pass", "").await;
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("answer, in Agent Review"), "{message}");
     // LLM-855: another human, such as `LLMTODO_ACTOR=human:Mallory`, cannot
     // approve either: only the owner can.
     let mallory = ClientContext {

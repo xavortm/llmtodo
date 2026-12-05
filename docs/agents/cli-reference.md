@@ -49,6 +49,7 @@ Errors print `{"error": {"code": "...", "message": "..."}}` on stderr when the o
 | `patch_mismatch` | 10 |
 | `forbidden` | 11 |
 | `needs_network` | 12 |
+| `timeout` | 13 |
 
 ## Commands
 
@@ -116,7 +117,7 @@ List issues that match filters. Sorted by priority, then last update
 - `--trashed` (one of: true, false): List the trash
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
-- `--updated-after <updated_after>`
+- `--updated-after <updated_after>`: Only issues updated after this time, such as `2026-12-01` (the start of that day in UTC) or `2026-12-01T09:30:00Z`
 - `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
@@ -267,13 +268,13 @@ The dependency tree of an issue: what it waits for and what waits for it, with t
 `issue relation add ABC-1 blocks ABC-2`
 
 - `<key>`
-- `<kind>`
+- `<kind>`: The relation: blocks, blocked-by, related or duplicate
 - `<other>`
 
 ### `llmtodo issue relation remove`
 
 - `<key>`
-- `<kind>`
+- `<kind>`: The relation: blocks, blocked-by, related or duplicate
 - `<other>`
 
 ### `llmtodo issue order set`
@@ -654,7 +655,7 @@ Save the filters of `issue query` under a name
 - `--trashed` (one of: true, false): List the trash
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
-- `--updated-after <updated_after>`
+- `--updated-after <updated_after>`: Only issues updated after this time, such as `2026-12-01` (the start of that day in UTC) or `2026-12-01T09:30:00Z`
 - `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
@@ -687,7 +688,7 @@ Save the filters of `issue query` under a name
 - `--trashed` (one of: true, false): List the trash
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
-- `--updated-after <updated_after>`
+- `--updated-after <updated_after>`: Only issues updated after this time, such as `2026-12-01` (the start of that day in UTC) or `2026-12-01T09:30:00Z`
 - `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
@@ -848,7 +849,7 @@ Copy issues, comments, relations, attachments, labels, projects, documents and m
 
 ### `llmtodo file get`
 
-Save a stored file. Without --output it writes the raw bytes to stdout, which must then be a pipe or a file, not a terminal
+Save a stored file. Writes to stdout without --output
 
 - `<hash>`
 - `-o, --output <output>`

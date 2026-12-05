@@ -1011,6 +1011,19 @@ async fn review_set_answer_and_wait() {
     assert_eq!(heard["round"], 1);
     assert_eq!(heard["status"], "In Progress");
     assert_eq!(heard["waiting_on"], "agent");
+
+    // LLM-871: a wait that ends with nothing is a timeout, exit 13.
+    let out = t
+        .bare_cmd(
+            "s2",
+            &["--json", "issue", "review", "wait", "--timeout", "1"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(13));
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(body["error"]["code"], "timeout", "{body}");
+    assert_eq!(body["error"]["message"], "no review answer within 1 second");
     t.stop().await;
 }
 
@@ -2397,25 +2410,5 @@ async fn repo_config_problems_warn() {
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["project"], "alpha", "{v}");
     assert!(!stderr.contains("note:"), "{stderr}");
-    t.stop().await;
-}
-
-/// `file get` refuses a terminal (LLM-876), but a pipe and `-o` still get
-/// the raw bytes, escapes included. Tests run with stdout piped.
-#[tokio::test(flavor = "multi_thread")]
-async fn file_get_to_a_pipe_still_runs() {
-    let t = T::new().await;
-    let bytes: &[u8] = b"\x1b]0;pwned\x07\x00\xffpng";
-    let hash = "0".repeat(64);
-    let files = t.dir.path().join("files");
-    std::fs::create_dir_all(&files).unwrap();
-    std::fs::write(files.join(&hash), bytes).unwrap();
-    let out = t.bare_cmd("s1", &["file", "get", &hash]).output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(out.stdout, bytes);
-    let path = t.dir.path().join("out.bin");
-    let p = path.to_str().unwrap();
-    assert_eq!(t.code("s1", &["file", "get", &hash, "-o", p]), 0);
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     t.stop().await;
 }

@@ -254,7 +254,9 @@ pub struct QueryArgs {
     /// Include descriptions in the output.
     #[arg(long)]
     pub description: bool,
-    #[arg(long)]
+    /// Only issues updated after this time, such as `2026-12-01` (the start
+    /// of that day in UTC) or `2026-12-01T09:30:00Z`.
+    #[arg(long, value_parser = time_or_date)]
     pub updated_after: Option<jiff::Timestamp>,
     /// Stop after this many issues, 1 or more. All pages are fetched
     /// otherwise.
@@ -394,6 +396,21 @@ pub struct CreateArgs {
 
 /// A finite dollar amount. JSON has no NaN or infinity, so serde would send
 /// them as null, and the estimate would be dropped with no error (LLM-850).
+/// A timestamp, or a plain date as the start of that day in UTC (LLM-871).
+pub fn time_or_date(s: &str) -> Result<jiff::Timestamp, String> {
+    let s = s.trim();
+    if let Ok(t) = s.parse::<jiff::Timestamp>() {
+        return Ok(t);
+    }
+    s.parse::<jiff::civil::Date>()
+        .ok()
+        .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC).ok())
+        .map(|z| z.timestamp())
+        .ok_or_else(|| {
+            format!("{s:?} is not a date such as 2026-12-01 or a time such as 2026-12-01T09:30:00Z")
+        })
+}
+
 pub fn usd(s: &str) -> Result<f64, String> {
     match s.trim().parse::<f64>() {
         Ok(n) if n.is_finite() => Ok(n),
@@ -557,11 +574,13 @@ pub enum RelationCmd {
     /// `issue relation add ABC-1 blocks ABC-2`
     Add {
         key: String,
+        /// The relation: blocks, blocked-by, related or duplicate.
         kind: RelationInput,
         other: String,
     },
     Remove {
         key: String,
+        /// The relation: blocks, blocked-by, related or duplicate.
         kind: RelationInput,
         other: String,
     },
@@ -1169,4 +1188,17 @@ fn add_commits(app: &App, d: &mut IssueDetail) {
         app.detected.identity.context.host.as_deref(),
         app.detected.repo_root.as_deref(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    /// LLM-871: `--updated-after` takes a plain date too.
+    #[test]
+    fn a_plain_date_is_the_start_of_its_day() {
+        let t = super::time_or_date("2099-01-01").unwrap();
+        assert_eq!(t.to_string(), "2099-01-01T00:00:00Z");
+        let t = super::time_or_date("2099-01-01T09:30:00Z").unwrap();
+        assert_eq!(t.to_string(), "2099-01-01T09:30:00Z");
+        assert!(super::time_or_date("tomorrow").is_err());
+    }
 }

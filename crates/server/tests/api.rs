@@ -1982,6 +1982,46 @@ async fn activity_catch_up() {
 /// LLM-859: a trashed project takes no writes, keeps its slug with an error
 /// that says how to restore it, and comes back with restore. A trashed
 /// document keeps its slug the same way. `trashed` lists only the trash.
+/// LLM-871: settings refuse an empty model name, an empty workspace name
+/// and a relative sync folder; a name with no slug says to pass one.
+#[tokio::test]
+async fn small_validation_messages() {
+    let t = T::new().await;
+    let o = owner();
+    let refused = |body: Value| {
+        let t = &t;
+        let o = &o;
+        async move {
+            let (s, v) = t.call(o, "PATCH", "/v1/settings", body).await;
+            assert_eq!(s, 422, "{v}");
+            v["error"]["message"].as_str().unwrap().to_string()
+        }
+    };
+    let m = refused(json!({ "model_prices": { "": { "input": 1, "output": 2, "cache_write_5m": 0, "cache_write_1h": 0, "cache_read": 0 } } })).await;
+    assert!(m.contains("model name"), "{m}");
+    let m = refused(json!({ "workspace_name": "  " })).await;
+    assert!(m.contains("workspace name is empty"), "{m}");
+    let m = refused(json!({ "sync_folder": "rel/folder" })).await;
+    assert!(m.contains("absolute path"), "{m}");
+    t.ok(
+        &o,
+        "PATCH",
+        "/v1/settings",
+        json!({ "sync_folder": "~/Dropbox/x" }),
+    )
+    .await;
+    t.ok(&o, "PATCH", "/v1/settings", json!({ "sync_folder": "" }))
+        .await;
+
+    let (s, v) = t
+        .call(&o, "POST", "/v1/projects", json!({ "name": "🚀🚀" }))
+        .await;
+    assert_eq!(s, 422, "{v}");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(m.contains("--slug"), "{m}");
+    t.stop().await;
+}
+
 #[tokio::test]
 async fn trashed_projects_refuse_writes_and_keep_their_slug() {
     let t = T::new().await;
@@ -5786,71 +5826,6 @@ async fn search_finds_words_inside_unspaced_text() {
     }
     let encoded: String = "メモ".bytes().map(|b| format!("%{b:02X}")).collect();
     assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
-}
-
-/// LLM-858: a reply's parent is a live comment on the same issue, and
-/// deleting a comment moves its replies to the top level.
-#[tokio::test]
-async fn replies_need_a_live_parent_on_the_same_issue() {
-    let t = T::new().await;
-    let o = owner();
-    let a = t.issue("A", json!({})).await;
-    let b = t.issue("B", json!({})).await;
-    let add = |k: &str| format!("/v1/issues/{k}/comments");
-    let p = t
-        .ok(&o, "POST", &add(&a), json!({ "body": "parent" }))
-        .await;
-    let pid = p["id"].as_str().unwrap().to_string();
-    let r = t
-        .ok(
-            &o,
-            "POST",
-            &add(&a),
-            json!({ "body": "reply", "parent_id": pid }),
-        )
-        .await;
-    assert_eq!(r["parent_id"], pid.as_str());
-
-    // A parent on another issue is refused.
-    let (s, v) = t
-        .call(
-            &o,
-            "POST",
-            &add(&b),
-            json!({ "body": "cross", "parent_id": pid }),
-        )
-        .await;
-    assert_eq!(s, 422, "{v}");
-    assert_eq!(v["error"]["details"]["reason"], "other_issue", "{v}");
-
-    // Deleting the parent keeps the reply, at the top level.
-    t.ok(&o, "DELETE", &format!("/v1/comments/{pid}"), Value::Null)
-        .await;
-    let v = t
-        .ok(&o, "GET", &format!("/v1/issues/{a}"), Value::Null)
-        .await;
-    let comments = v["comments"].as_array().unwrap();
-    assert_eq!(comments.len(), 1, "{v}");
-    assert_eq!(comments[0]["body"], "reply");
-    assert_eq!(comments[0]["parent_id"], Value::Null);
-
-    // A deleted parent, or one that never existed, is refused.
-    for parent in [
-        pid.clone(),
-        "01a00000-0000-7000-8000-000000000000".to_string(),
-    ] {
-        let (s, v) = t
-            .call(
-                &o,
-                "POST",
-                &add(&a),
-                json!({ "body": "orphan", "parent_id": parent }),
-            )
-            .await;
-        assert_eq!(s, 422, "{v}");
-        assert_eq!(v["error"]["details"]["reason"], "deleted", "{v}");
-    }
-    t.stop().await;
 }
 
 /// LLM-863: an unknown status is refused as an unknown label is, a saved

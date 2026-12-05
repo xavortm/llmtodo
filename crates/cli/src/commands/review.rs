@@ -296,7 +296,10 @@ async fn wait(
     match timeout {
         Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), listen)
             .await
-            .map_err(|_| CliError::Other(format!("no review answer within {secs} seconds")))??,
+            .map_err(|_| {
+                let unit = if secs == 1 { "second" } else { "seconds" };
+                CliError::Timeout(format!("no review answer within {secs} {unit}"))
+            })??,
         None => listen.await?,
     }
     if let Some(e) = found {

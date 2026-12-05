@@ -62,6 +62,7 @@ where
             CliError::Usage(m)
             | CliError::Validation(m)
             | CliError::InputNeeded(m)
+            | CliError::Timeout(m)
             | CliError::Other(m) => llmtodo_client::ClientError::Other(m),
         })
     };

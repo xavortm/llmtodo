@@ -151,7 +151,13 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
     let slug = projects::slugify(req.slug.as_deref().unwrap_or(name));
     llmtodo_core::single_line("project slug", &slug, llmtodo_core::MAX_NAME)?;
     if slug.is_empty() {
-        return Err(ApiError::validation("project slug is empty"));
+        // Without --slug, the slug comes from the name (LLM-871).
+        return Err(ApiError::validation(match req.slug {
+            Some(_) => "project slug is empty".to_string(),
+            None => format!(
+                "project name {name:?} has no letters or digits to make a slug from; pass one with --slug"
+            ),
+        }));
     }
     let icon = req.icon.as_deref().map(check_icon).transpose()?.flatten();
     let color = req.color.as_deref().map(check_color).transpose()?.flatten();
