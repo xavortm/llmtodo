@@ -355,23 +355,29 @@ impl App {
             return true;
         };
         let has = |key: &str| p.teams.iter().any(|k| k.eq_ignore_ascii_case(key));
-        let mut in_project = teams.iter().any(|t| has(t));
-        // A team given by name or ID is looked up only when no key matched.
+        // The project scopes the query to its own teams, so it is kept only
+        // when every given team is in it. A team is looked up only when its
+        // key does not match; one that cannot be read keeps the project, so
+        // the command reports its own error.
+        let mut outside = Vec::new();
         for t in teams {
-            if in_project {
-                break;
+            if has(t) {
+                continue;
             }
-            if let Ok(team) = c.team(t).await {
-                in_project = has(&team.key);
+            match c.team(t).await {
+                Ok(team) if has(&team.key) => {}
+                Ok(_) => outside.push(t.as_str()),
+                Err(_) => return true,
             }
         }
-        if !in_project {
-            ehprintln!(
-                "note: not using project {project}, the default from .llmtodo.toml: it is not in team {}; pass --project to choose one",
-                teams.join(", ")
-            );
+        if outside.is_empty() {
+            return true;
         }
-        in_project
+        ehprintln!(
+            "note: not using project {project}, the default from .llmtodo.toml: it is not in team {}; pass --project to choose one",
+            outside.join(", ")
+        );
+        false
     }
 }
 

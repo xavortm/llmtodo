@@ -95,14 +95,18 @@ pub async fn run(app: &App, a: InitArgs) -> CliResult {
     let path = root.join(".llmtodo.toml");
     let interactive = app.interactive();
 
-    let existing: Option<RepoConfig> = if path.is_file() {
+    // With --force a file that cannot be read is replaced, not refused.
+    let read_existing = || -> CliResult<RepoConfig> {
         let text = crate::read_text(None, Some(path.clone()))?.unwrap_or_default();
-        Some(
-            toml::from_str(&text)
-                .map_err(|e| CliError::Usage(format!("cannot read {}: {e}", path.display())))?,
-        )
-    } else {
+        toml::from_str(&text)
+            .map_err(|e| CliError::Usage(format!("cannot read {}: {e}", path.display())))
+    };
+    let existing: Option<RepoConfig> = if !path.is_file() {
         None
+    } else if a.force {
+        read_existing().ok()
+    } else {
+        Some(read_existing()?)
     };
 
     // An existing file stays, unless --force or a yes on the terminal.

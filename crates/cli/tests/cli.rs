@@ -2138,6 +2138,10 @@ async fn repo_config_problems_warn() {
         body.contains(r#""code":"bad_request""#) && body.contains("not valid UTF-8 text"),
         "{stderr}"
     );
+    // --force replaces it.
+    let (code, _, stderr) = run(&["--json", "init", "--team", "ABC", "--force"]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(&cfg, [b't', b'e', 0xff]).unwrap();
 
     // A wrong type ignores the file; an unknown key is still named.
     std::fs::write(&cfg, "team = 5\nprojekt = \"alpha\"\n").unwrap();
@@ -2183,6 +2187,12 @@ async fn repo_config_problems_warn() {
         assert_eq!(code, 0, "{stderr}");
         assert!(!stderr.contains("note:"), "{args:?}: {stderr}");
     }
+    // With several teams, the project stays only when all are in it.
+    let (_, stdout, stderr) = run(&[
+        "--json", "issue", "query", "--team", "ABC", "--team", "XYZ", "--fields", "key",
+    ]);
+    assert!(stdout.contains("XYZ-1"), "{stdout}");
+    assert!(stderr.contains("it is not in team XYZ;"), "{stderr}");
     // A saved view follows the same rule.
     let (code, stdout, stderr) = run(&["--json", "view", "create", "xyz", "--team", "XYZ"]);
     assert_eq!(code, 0, "{stderr}");
