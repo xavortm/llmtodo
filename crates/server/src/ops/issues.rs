@@ -308,7 +308,15 @@ pub async fn create(
         estimate_cost_usd: req.estimate_cost_usd,
         ..Default::default()
     };
+    let wait_given = req.waiting_on.is_some();
     apply_fields(w, &row, update, true).await?;
+    // A new issue in a review status waits on its reviewer, as a move
+    // there does, unless the create names a `waiting_on` (LLM-882). Then
+    // `apply_fields` left it unset, so the row as the insert wrote it is
+    // current for this, with no read. A finished issue waits on no one.
+    if status.review && status.kind().is_open() && !wait_given {
+        wait_on_review(w, &row, &status).await?;
+    }
     for (kind, others) in req.relations {
         for other in others {
             relations::add(w, &id, kind, &other).await?;
