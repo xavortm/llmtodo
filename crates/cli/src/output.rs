@@ -14,8 +14,10 @@ pub fn set_json_errors(json: bool) {
     JSON_ERRORS.store(json, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Writes to stdout. Every stdout write of the CLI goes through here, by
-/// [`outln!`] and [`out!`] (LLM-839), and clippy refuses `println!`.
+/// Writes text to stdout. Every text write of the CLI goes through here, by
+/// [`outln!`] and [`out!`] (LLM-839), and clippy refuses `println!`. Only
+/// `file get` writes its bytes itself, because a file cut short by a closed
+/// pipe is a failure.
 ///
 /// `println!` panics when the reader closed the pipe early, as `| head`
 /// does. Here a closed pipe ends the run quietly with exit code 0: the
@@ -40,7 +42,7 @@ pub fn write_stdout(bytes: &[u8]) {
         } else {
             write_stderr(format!("error: {message}\n").as_bytes());
         }
-        std::process::exit(1);
+        std::process::exit(llmtodo_api_types::ErrorCode::Internal.exit_code());
     }
 }
 
