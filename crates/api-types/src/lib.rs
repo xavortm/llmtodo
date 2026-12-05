@@ -622,6 +622,9 @@ pub struct BodyChange {
     /// New full text. Needs `base_version`, or `force`.
     pub body: Option<String>,
     pub base_version: Option<i64>,
+    /// Replaces the body without `base_version`. On an issue update with a
+    /// `status`, it also lets an agent end another session's claim, which
+    /// is refused with `claim_held` otherwise (LLM-857).
     #[serde(default)]
     pub force: bool,
     /// Patches applied in order. A patch needs no version.

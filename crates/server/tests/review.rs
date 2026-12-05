@@ -373,7 +373,15 @@ async fn request_changes_hands_the_ticket_back() {
         json!({}),
     )
     .await;
-    let v = t.to_review(&k).await;
+    // The session that claimed it moves it (LLM-857).
+    let v = t
+        .ok(
+            &agent("a2"),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "status": "User review" }),
+        )
+        .await;
     assert_eq!(v["waiting_on"], "owner");
     let (_, v) = t.answer(&k, "approved", "").await;
     assert_eq!(v["status"]["name"], "Done");
