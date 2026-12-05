@@ -89,6 +89,11 @@ pub fn panel(
     cx: &App,
 ) -> Option<AnyElement> {
     let in_review = issue.status.review;
+    // The pass of this round shows above the buttons, not again below.
+    let earlier = match state.answers.split_last() {
+        Some((last, rest)) if in_review && last.verdict == ReviewVerdict::Passed => rest,
+        _ => state.answers,
+    };
     if !in_review && state.answers.is_empty() {
         return None;
     }
@@ -182,12 +187,16 @@ pub fn panel(
                 div()
                     .id("review-waiting-merge")
                     .test_support()
+                    // 8 px under the checks, as the feedback field.
+                    .pt_0p5()
                     .text_color(muted)
                     .child(crate::model::data::APPROVED_WAITING_TIP)
                     .into_any_element(),
             );
         } else {
-            body.push(controls(issue, &state, events, cx));
+            // An error or earlier rounds below keep the same 8 px step.
+            let followed = state.error.is_some() || !earlier.is_empty();
+            body.push(controls(issue, &state, events, followed, cx));
         }
     }
     if let Some(error) = &state.error {
@@ -200,11 +209,6 @@ pub fn panel(
                 .into_any_element(),
         );
     }
-    // The pass of this round shows above the buttons, not again below.
-    let earlier = match state.answers.split_last() {
-        Some((last, rest)) if in_review && last.verdict == ReviewVerdict::Passed => rest,
-        _ => state.answers,
-    };
     let rounds = rounds(earlier, cx);
     let title = if in_review { "Review" } else { "Review rounds" };
     let round_now = state.answers.len() + 1;
@@ -259,7 +263,13 @@ pub fn panel(
 }
 
 /// The feedback field and the two buttons.
-fn controls(issue: &Issue, state: &PanelState<'_>, events: ViewEvents, cx: &App) -> AnyElement {
+fn controls(
+    issue: &Issue,
+    state: &PanelState<'_>,
+    events: ViewEvents,
+    followed: bool,
+    cx: &App,
+) -> AnyElement {
     let id = issue.id;
     let sending = state.sending;
     let button = |verdict: ReviewVerdict, label: &'static str, tip: &'static str| {
@@ -286,11 +296,13 @@ fn controls(issue: &Issue, state: &PanelState<'_>, events: ViewEvents, cx: &App)
         )
     };
     // LLM-659: one even step of 8 px above the field, between the field and
-    // the buttons, and under the buttons, where the panel's padding ends.
-    // The panel's gap gives 6 px above, and the top padding the rest.
+    // the buttons, and under the buttons. The panel's gap gives 6 px above,
+    // and the top padding the rest. Under the buttons the panel's padding
+    // gives 8 px, or the gap and the bottom padding when more follows.
     v_flex()
         .gap_2()
         .pt_0p5()
+        .when(followed, |this| this.pb_0p5())
         .children(state.feedback.as_ref().map(|input| {
             div()
                 .id("review-feedback")

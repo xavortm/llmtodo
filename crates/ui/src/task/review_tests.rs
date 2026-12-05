@@ -996,6 +996,38 @@ fn agy_notes_sit_above_the_buttons(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// LLM-659: with an earlier round under the buttons, the buttons keep the
+/// same 8 px step below them as between the field and the buttons.
+#[gpui_kit::test]
+fn an_earlier_round_keeps_the_step_under_the_buttons(cx: &mut TestAppContext) {
+    let (handle, view, _) = open(cx);
+    let id = in_review(handle, &view, SECTION, cx);
+    set_reviews(
+        &view,
+        id,
+        vec![answer_by(
+            1,
+            ReviewVerdict::ChangesRequested,
+            "1. blocking: x.",
+            agy(),
+        )],
+        cx,
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let feedback = window.find("review-feedback").bounds();
+        let approve = window.find("review-approve").bounds();
+        let round = window.find(("review-round", 1usize)).bounds();
+        let between = approve.top() - feedback.bottom();
+        let below = round.top() - approve.bottom();
+        assert!(
+            (between - below).abs() <= gpui_kit::px(0.5),
+            "between {between:?}, below {below:?}"
+        );
+    })
+    .unwrap();
+}
+
 /// A pass with no notes says so, and there is nothing to number.
 #[gpui_kit::test]
 fn a_pass_without_notes_says_so(cx: &mut TestAppContext) {
