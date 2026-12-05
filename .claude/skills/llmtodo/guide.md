@@ -24,7 +24,7 @@ llmtodo issue view ABC-12                                     # description, com
 llmtodo issue claim ABC-12                                    # assignee + In Progress; exit 4 if held
 ```
 
-A claim refuses a task that lacks a time estimate or a cost estimate, with exit code 6. See "Estimate before you claim", below. A claim by the same session again changes nothing, so retries are safe. A claim on a blocked issue works, but prints a warning with the open blockers. Claims never time out. `issue release ABC-12` frees one and moves it back to Todo. `--steal` takes one over and records who held it.
+A claim refuses a task that lacks a time estimate or a cost estimate, with exit code 6. See "Estimate before you claim", below. A claim by the same session again changes nothing, so retries are safe. A claim on a blocked issue works, but prints a warning with the open blockers. Claims never time out. `issue release ABC-12` frees one and moves it back to Todo. `--steal` takes one over and records who held it. An agent's `issue update --status` that would end another session's claim, a move to a closed or review status, fails with exit code 4 unless you pass `--force`, as `issue release` does. The owner and the app are not blocked.
 
 ## Estimate before you claim
 
@@ -327,7 +327,7 @@ The server refuses a name that is not in the list, with exit code 6. Leave the c
 
 ## Create tickets
 
-Search for duplicates first. `--similar` searches every project. Other queries use the default project from `.llmtodo.toml`; pass `--all-projects` to search them all.
+Search for duplicates first. `--similar` searches every project. Other queries use the default project from `.llmtodo.toml`; pass `--all-projects` to search them all. With `--team` for a team the default project is not in, `issue query`, `issue create`, `view create` and `view update --replace-query` leave that project out and say so on stderr, unless `--milestone` is given. A project with no teams fits every team.
 
 ```sh
 llmtodo issue query --similar "websocket catch up test" --fields key,title,score --limit 5
