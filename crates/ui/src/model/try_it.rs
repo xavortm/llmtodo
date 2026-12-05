@@ -398,15 +398,16 @@ pub fn bring_forward(app: &Path) -> bool {
 }
 
 /// A shell loop that waits until `gate` exists. It also ends when the
-/// test's temporary folder is gone, as after a failed test, or after 30
-/// seconds, as after a killed one, so a stand-in script never loops on.
+/// test's temporary folder is gone, as after a failed test, or after 600
+/// polls, 30 seconds or more, as after a killed one, so a stand-in script
+/// never loops on.
 #[cfg(test)]
 pub(crate) fn wait_for_gate(gate: &Path) -> String {
     let dir = gate.parent().unwrap();
     format!(
-        "i=0\nwhile [ ! -f '{}' ] && [ -d '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
-        gate.display(),
-        dir.display()
+        "i=0\nwhile [ ! -f {} ] && [ -d {} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
+        shell_quote(&gate.to_string_lossy()),
+        shell_quote(&dir.to_string_lossy())
     )
 }
 
