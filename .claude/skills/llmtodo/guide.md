@@ -327,7 +327,7 @@ The server refuses a name that is not in the list, with exit code 6. Leave the c
 
 ## Create tickets
 
-Search for duplicates first. `--similar` searches every project. Other queries use the default project from `.llmtodo.toml`; pass `--all-projects` to search them all.
+Search for duplicates first. `--similar` searches every project. Other queries use the default project from `.llmtodo.toml`; pass `--all-projects` to search them all. With `--team` for a team the default project is not in, `issue query`, `issue create`, `view create` and `view update --replace-query` leave that project out and say so on stderr, unless `--milestone` is given. A project with no teams fits every team.
 
 ```sh
 llmtodo issue query --similar "websocket catch up test" --fields key,title,score --limit 5
