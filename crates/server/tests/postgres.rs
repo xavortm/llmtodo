@@ -710,11 +710,25 @@ async fn the_sweep_drops_databases_of_ended_tests() {
             false,
         ),
     ];
-    for (name, owner, _) in &cases {
+    // A database the test expects to stay is held open, as a running
+    // test's is, so that a cleanup of idle databases outside the test, such
+    // as a janitor on a shared container, leaves it alone.
+    let mut held = Vec::new();
+    for (name, owner, kept) in &cases {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&mut c)
             .await
             .unwrap();
+        if *kept {
+            let (base, query) = admin.split_once('?').unwrap_or((&admin, ""));
+            let (prefix, _) = base.rsplit_once('/').unwrap();
+            let url = format!("{prefix}/{name}?{query}");
+            held.push(
+                sqlx::PgConnection::connect(url.trim_end_matches('?'))
+                    .await
+                    .unwrap(),
+            );
+        }
         comment_db(&mut c, name.clone(), owner.clone()).await;
     }
     let grace = jiff::SignedDuration::from_mins(1);
@@ -739,6 +753,9 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         "an ended process needs no grace"
     );
 
+    for conn in held {
+        conn.close().await.ok();
+    }
     // The running test's folder goes, and its database with it.
     drop(running);
     llmtodo_server::db::sweep_test_databases(&mut c, grace)
