@@ -55,6 +55,28 @@ pub async fn attachment_by_id(conn: &mut Conn, id: &str) -> ApiResult<(String, A
 
 /// The number of a GitHub pull request URL, such as
 /// `https://github.com/o/r/pull/12`, or None for any other URL (LLM-856).
+/// A web URL with its scheme and host in lowercase, and `www.github.com`
+/// as `https://github.com`, the form the GitHub sync attaches. The path
+/// keeps its case. Any other URL comes back as it is.
+pub fn canonical_web(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return url.to_string();
+    }
+    let (host, path) = match rest.find(['/', '?', '#']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "github.com" || host == "www.github.com" {
+        return format!("https://github.com{path}");
+    }
+    format!("{scheme}://{host}{path}")
+}
+
 pub fn pr_number(url: &str) -> Option<u64> {
     // Scheme and host ignore case; the number is digits either way.
     let u = url.trim().to_ascii_lowercase();
@@ -190,6 +212,21 @@ pub async fn delete(c: &mut Conn, id: &str) -> ApiResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_urls_have_a_lowercase_scheme_and_host() {
+        assert_eq!(
+            canonical_web("HTTPS://WWW.GitHub.com/Owner/Repo/pull/10"),
+            "https://github.com/Owner/Repo/pull/10"
+        );
+        assert_eq!(
+            canonical_web("http://GitHub.com/o/r/pull/1"),
+            "https://github.com/o/r/pull/1"
+        );
+        assert_eq!(canonical_web("HTTP://Ghe.Corp/O/r"), "http://ghe.corp/O/r");
+        assert_eq!(canonical_web("https://x.io?Q=1"), "https://x.io?Q=1");
+        assert_eq!(canonical_web("/Users/A/b"), "/Users/A/b");
+    }
 
     #[test]
     fn only_github_pull_urls_have_a_pr_number() {

@@ -5861,7 +5861,7 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
             ("pull_request".to_string(), hand.to_string()),
             (
                 "pull_request".to_string(),
-                "HTTPS://GitHub.com/o/r/pull/10".to_string()
+                "https://github.com/o/r/pull/10".to_string()
             )
         ],
         "{v}"
@@ -5896,6 +5896,20 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
         .await;
     let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
     assert!(urls.contains(&pr13.to_string()), "{urls:?}");
+    // --pr stores the scheme and host the way the GitHub sync does.
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": " HTTPS://WWW.GitHub.com/o/r/pull/20 " }),
+        )
+        .await;
+    let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
+    assert!(
+        urls.contains(&"https://github.com/o/r/pull/20".to_string()),
+        "{urls:?}"
+    );
     t.stop().await;
 }
 

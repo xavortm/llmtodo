@@ -504,9 +504,14 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         }
     }
     if let Some(p) = req.pr.as_deref() {
-        let new = p.map(str::to_string);
+        let new = match p {
+            None => None,
+            Some(url) => {
+                let url = llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
+                Some(store::attachments::canonical_web(url))
+            }
+        };
         if let Some(url) = &new {
-            llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
             let web = url
                 .get(..8)
                 .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
@@ -523,11 +528,15 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         if new != pr {
             // The new PR replaces the attachment the old `--pr` made, so
             // the issue no longer lists it (LLM-856). One a person or the
-            // GitHub sync attached stays.
+            // GitHub sync attached stays, and so does one the sync saw
+            // merged: it records the work that landed.
             if let Some(old) = &pr
                 && let Some(old_id) = store::attachments::pr_attachment(w.c(), id, old).await?
             {
-                super::attachments::detach(w, &old_id).await?;
+                let (_, a) = store::attachments::attachment_by_id(w.c(), &old_id).await?;
+                if a.metadata["state"] != "merged" {
+                    super::attachments::detach(w, &old_id).await?;
+                }
             }
         }
         if let Some(url) = &new {
