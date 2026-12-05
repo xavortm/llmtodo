@@ -138,6 +138,8 @@ pub enum CliError {
     /// names a workflow state. Exit code 6, like the server's validation.
     Validation(String),
     InputNeeded(String),
+    /// A wait with a timeout ended with nothing (LLM-871).
+    Timeout(String),
     Other(String),
 }
 
@@ -148,6 +150,7 @@ impl CliError {
             CliError::Usage(_) => 2,
             CliError::Validation(_) => ErrorCode::Validation.exit_code(),
             CliError::InputNeeded(_) => 8,
+            CliError::Timeout(_) => ErrorCode::Timeout.exit_code(),
             CliError::Other(_) => 1,
         }
     }
@@ -158,6 +161,7 @@ impl CliError {
             CliError::Usage(m) => error_body(ErrorCode::BadRequest, m),
             CliError::Validation(m) => error_body(ErrorCode::Validation, m),
             CliError::InputNeeded(m) => error_body(ErrorCode::InputNeeded, m),
+            CliError::Timeout(m) => error_body(ErrorCode::Timeout, m),
             CliError::Other(m) => error_body(ErrorCode::Internal, m),
         }
     }

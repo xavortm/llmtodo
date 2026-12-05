@@ -174,7 +174,7 @@ llmtodo issue review answer ABC-12 ABC-14 ABC-15 approve   # several in one writ
 llmtodo issue review answer ABC-12 request-changes -m "The text is too small."
 ```
 
-`review wait` listens on the live events, so it does not poll. The answer it prints has `seq`, `key`, `round`, `verdict`, `feedback`, `author`, `status` and `waiting_on`. Pass that `seq` to `--after-seq` on the next wait, so you miss no answer between two waits. `--timeout <seconds>` gives up with exit code 1.
+`review wait` listens on the live events, so it does not poll. The answer it prints has `seq`, `key`, `round`, `verdict`, `feedback`, `author`, `status` and `waiting_on`. Pass that `seq` to `--after-seq` on the next wait, so you miss no answer between two waits. `--timeout <seconds>` gives up with exit code 13, `timeout`.
 
 ## Review on a branch, with a reviewer agent
 

@@ -1979,6 +1979,46 @@ async fn activity_catch_up() {
     t.stop().await;
 }
 
+/// LLM-871: settings refuse an empty model name, an empty workspace name
+/// and a relative sync folder; a name with no slug says to pass one.
+#[tokio::test]
+async fn small_validation_messages() {
+    let t = T::new().await;
+    let o = owner();
+    let refused = |body: Value| {
+        let t = &t;
+        let o = &o;
+        async move {
+            let (s, v) = t.call(o, "PATCH", "/v1/settings", body).await;
+            assert_eq!(s, 422, "{v}");
+            v["error"]["message"].as_str().unwrap().to_string()
+        }
+    };
+    let m = refused(json!({ "model_prices": { "": { "input": 1, "output": 2, "cache_write_5m": 0, "cache_write_1h": 0, "cache_read": 0 } } })).await;
+    assert!(m.contains("model name"), "{m}");
+    let m = refused(json!({ "workspace_name": "  " })).await;
+    assert!(m.contains("workspace name is empty"), "{m}");
+    let m = refused(json!({ "sync_folder": "rel/folder" })).await;
+    assert!(m.contains("absolute path"), "{m}");
+    t.ok(
+        &o,
+        "PATCH",
+        "/v1/settings",
+        json!({ "sync_folder": "~/Dropbox/x" }),
+    )
+    .await;
+    t.ok(&o, "PATCH", "/v1/settings", json!({ "sync_folder": "" }))
+        .await;
+
+    let (s, v) = t
+        .call(&o, "POST", "/v1/projects", json!({ "name": "🚀🚀" }))
+        .await;
+    assert_eq!(s, 422, "{v}");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(m.contains("--slug"), "{m}");
+    t.stop().await;
+}
+
 /// LLM-859: a trashed project takes no writes, keeps its slug with an error
 /// that says how to restore it, and comes back with restore. A trashed
 /// document keeps its slug the same way. `trashed` lists only the trash.

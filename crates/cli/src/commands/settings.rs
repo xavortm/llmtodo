@@ -16,7 +16,8 @@ pub enum SettingsCmd {
         default_team: Option<String>,
         #[arg(long)]
         github_poll_seconds: Option<u32>,
-        /// Folder for `sync push` and `sync pull`, such as a Dropbox folder.
+        /// Folder for `sync push` and `sync pull`, such as a Dropbox folder: an
+        /// absolute path or one that starts with `~/`. Empty clears it.
         #[arg(long)]
         sync_folder: Option<String>,
         /// USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`.

@@ -65,11 +65,14 @@ pub enum ErrorCode {
     /// and this command needs the shared database itself, such as a claim
     /// (LLM-471). Try again when online.
     NeedsNetwork,
+    /// A wait the caller limited with a timeout ended with nothing, such
+    /// as `issue review wait --timeout` (LLM-871). Only the CLI reports it.
+    Timeout,
 }
 
 impl ErrorCode {
     /// Every code, in exit code order.
-    pub const ALL: [ErrorCode; 14] = [
+    pub const ALL: [ErrorCode; 15] = [
         ErrorCode::Internal,
         ErrorCode::BadRequest,
         ErrorCode::NotFound,
@@ -84,6 +87,7 @@ impl ErrorCode {
         ErrorCode::PatchMismatch,
         ErrorCode::Forbidden,
         ErrorCode::NeedsNetwork,
+        ErrorCode::Timeout,
     ];
 
     /// The snake_case name used in error bodies, such as `claim_held`.
@@ -109,6 +113,7 @@ impl ErrorCode {
             ErrorCode::PatchMismatch => 10,
             ErrorCode::Forbidden => 11,
             ErrorCode::NeedsNetwork => 12,
+            ErrorCode::Timeout => 13,
         }
     }
 
@@ -124,6 +129,7 @@ impl ErrorCode {
             | ErrorCode::DatabaseUnreachable
             | ErrorCode::NeedsNetwork => 503,
             ErrorCode::Forbidden => 403,
+            ErrorCode::Timeout => 504,
         }
     }
 }
@@ -1639,6 +1645,7 @@ mod tests {
         assert_eq!(ErrorCode::ClaimHeld.exit_code(), 4);
         assert_eq!(ErrorCode::DatabaseUnreachable.exit_code(), 7);
         assert_eq!(ErrorCode::NeedsNetwork.exit_code(), 12);
+        assert_eq!(ErrorCode::Timeout.exit_code(), 13);
         assert_eq!(ErrorCode::NeedsNetwork.name(), "needs_network");
         assert_eq!(
             ErrorCode::DatabaseUnreachable.name(),

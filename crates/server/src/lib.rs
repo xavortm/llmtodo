@@ -462,7 +462,13 @@ pub fn init_logging(data_dir: &Path) -> tracing_appender::non_blocking::WorkerGu
         .unwrap_or_else(|_| "info,sqlx=warn".into());
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        // No colors when stderr is a file, such as `server-stderr.log`
+        // (LLM-871).
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+                .with_writer(std::io::stderr),
+        )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
