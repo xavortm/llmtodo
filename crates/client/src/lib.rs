@@ -1095,11 +1095,79 @@ fn database_failure(log: &Path, from: u64, pid: u32) -> Option<ClientError> {
 /// but only when that server is the one that wrote the file. A crashed server
 /// leaves `server.json` behind, and another llmtodo server for another data
 /// folder can take its port later.
+///
+/// When `server.json` is lost, damaged or names no live server, the record
+/// that the running server keeps in `server.lock` counts too, so a server
+/// never runs without a way to reach or stop it (LLM-841). A server found
+/// that way writes `server.json` again.
 pub async fn find_server(data_dir: &Path, context: &ClientContext) -> Option<(Client, Health)> {
-    let info = read_server_info(data_dir)?;
+    let json = read_server_info(data_dir);
+    if let Some(info) = &json
+        && let Some(found) = check_server(info, data_dir, context).await
+    {
+        return Some(found);
+    }
+    let locked = read_lock_info(data_dir)?;
+    if json
+        .as_ref()
+        .is_some_and(|j| j.pid == locked.pid && j.port == locked.port)
+    {
+        return None;
+    }
+    // A short wait: a server that stopped answering but still holds its
+    // port must not make every lookup wait the full request timeout.
+    let found = tokio::time::timeout(LOCK_RECORD_WAIT, check_server(&locked, data_dir, context))
+        .await
+        .ok()??;
+    restore_server_json(data_dir, &locked);
+    Some(found)
+}
+
+/// How long `find_server` waits for the health answer of a server named
+/// only in `server.lock`.
+const LOCK_RECORD_WAIT: Duration = Duration::from_secs(1);
+
+/// A client for the server that `info` names, and its health, when that
+/// server answers for `data_dir` with the same pid.
+async fn check_server(
+    info: &ServerInfo,
+    data_dir: &Path,
+    context: &ClientContext,
+) -> Option<(Client, Health)> {
     let c = Client::new(format!("http://127.0.0.1:{}", info.port), context);
     let h = c.health().await.ok()?;
     (h.pid == info.pid && same_dir(Path::new(&h.data_dir), data_dir)).then_some((c, h))
+}
+
+/// Reads the record that a running server keeps in `server.lock`. An
+/// older server leaves the file empty.
+pub fn read_lock_info(data_dir: &Path) -> Option<ServerInfo> {
+    let raw = std::fs::read(data_dir.join("server.lock")).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// Writes `server.json` again for a server found through `server.lock`,
+/// whole or not at all, so other readers find it the usual way. A failure
+/// changes nothing: `server.lock` still finds the server.
+fn restore_server_json(data_dir: &Path, info: &ServerInfo) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Ok(bytes) = serde_json::to_vec_pretty(info) else {
+        return;
+    };
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = data_dir.join(format!("server.json.{}-{n}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // Only while the lock still names this server: the server may have
+    // stopped since the lookup, which empties the record. A server that
+    // stops and another that starts between this check and the rename
+    // leave a stale `server.json`, which lookups check and skip.
+    let still = read_lock_info(data_dir).is_some_and(|l| l.pid == info.pid && l.port == info.port);
+    if !still || std::fs::rename(&tmp, data_dir.join("server.json")).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Compares two folders after resolving symlinks and relative parts. Falls
