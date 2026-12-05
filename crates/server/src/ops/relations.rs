@@ -171,7 +171,7 @@ const CYCLE_KEYS_SHOWN: usize = 10;
 
 /// `A blocks B blocks C`, cut after [`CYCLE_KEYS_SHOWN`] keys with
 /// `… N more`, so a long cycle keeps the message short.
-fn cycle_text(cycle: &[String]) -> String {
+pub(super) fn cycle_text(cycle: &[String]) -> String {
     if cycle.len() <= CYCLE_KEYS_SHOWN {
         return cycle.join(" blocks ");
     }
