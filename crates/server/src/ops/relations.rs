@@ -58,7 +58,7 @@ pub async fn add(w: &mut Write<'_>, this: &str, kind: RelationInput, other: &str
         cycle.extend(path);
         return Err(ApiError::validation(format!(
             "{from_key} blocks {to_key} would make a cycle: {}",
-            cycle.join(" blocks ")
+            cycle_text(&cycle)
         ))
         .with_details(json!({ "cycle": cycle })));
     }
@@ -163,4 +163,41 @@ pub async fn remove(w: &mut Write<'_>, r: &str, req: RemoveRelation) -> ApiResul
     touch_updated(w, &row.id).await?;
 
     Ok(row.id)
+}
+
+/// The keys of a cycle the message shows. The full list stays in
+/// `details.cycle` (LLM-869).
+const CYCLE_KEYS_SHOWN: usize = 10;
+
+/// `A blocks B blocks C`, cut after [`CYCLE_KEYS_SHOWN`] keys with
+/// `… N more`, so a long cycle keeps the message short.
+fn cycle_text(cycle: &[String]) -> String {
+    if cycle.len() <= CYCLE_KEYS_SHOWN {
+        return cycle.join(" blocks ");
+    }
+    format!(
+        "{} blocks … {} more (all in details.cycle)",
+        cycle[..CYCLE_KEYS_SHOWN].join(" blocks "),
+        cycle.len() - CYCLE_KEYS_SHOWN
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_cycle_is_cut_short() {
+        let keys = |n: usize| (1..=n).map(|i| format!("ABC-{i}")).collect::<Vec<_>>();
+        assert_eq!(cycle_text(&keys(3)), "ABC-1 blocks ABC-2 blocks ABC-3");
+        assert_eq!(cycle_text(&keys(10)).matches("ABC-").count(), 10);
+        let long = cycle_text(&keys(301));
+        assert!(long.len() < 1024, "{} bytes", long.len());
+        assert!(long.starts_with("ABC-1 blocks ABC-2"), "{long}");
+        assert!(
+            long.ends_with("blocks … 291 more (all in details.cycle)"),
+            "{long}"
+        );
+        assert_eq!(long.matches("ABC-").count(), 10, "{long}");
+    }
 }
