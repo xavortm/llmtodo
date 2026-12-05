@@ -316,8 +316,7 @@ impl App {
             )));
         }
         err!("{} [y/N] ", crate::output::safe(question));
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
+        let answer = read_stdin_line()?;
         if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             Ok(())
         } else {
@@ -333,6 +332,15 @@ impl App {
     pub fn project(&self, flag: Option<String>) -> Option<String> {
         flag.or_else(|| self.detected.repo.project.clone())
     }
+}
+
+/// Reads one line of stdin. Text that is not UTF-8 is a usage error, as in
+/// [`read_text`].
+pub fn read_stdin_line() -> CliResult<String> {
+    use std::io::BufRead;
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().read_until(b'\n', &mut bytes)?;
+    utf8(bytes, "stdin")
 }
 
 /// Text that is not UTF-8 is bad input, so it is a usage error that names

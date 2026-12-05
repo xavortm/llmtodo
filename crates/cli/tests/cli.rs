@@ -1830,5 +1830,16 @@ async fn non_utf8_text_is_a_bad_request() {
     // Nothing changed.
     let v = t.json("s1", &["--json", "issue", "view", "LLM-1"]);
     assert_eq!(v["description_version"], 1);
+
+    // A line read from stdin is checked too. The check runs before the
+    // Keychain.
+    let out = t
+        .bare_cmd("s1", &["--json", "db", "set-url"])
+        .write_stdin(bytes.clone())
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
     t.stop().await;
 }

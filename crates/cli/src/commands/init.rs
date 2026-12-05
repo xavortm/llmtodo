@@ -59,9 +59,7 @@ struct FileConfig<'a> {
 fn ask(question: &str) -> CliResult<String> {
     err!("{} ", crate::output::safe(question));
     std::io::stderr().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_string())
+    Ok(crate::read_stdin_line()?.trim().to_string())
 }
 
 fn yes(question: &str) -> CliResult<bool> {
