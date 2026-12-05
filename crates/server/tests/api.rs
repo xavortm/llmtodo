@@ -6452,3 +6452,26 @@ async fn reads_store_no_actor_and_executors_are_checked() {
     );
     t.stop().await;
 }
+
+/// LLM-865: a create that names the key the new issue would take, as its
+/// parent or a related issue, finds no such issue.
+#[tokio::test]
+async fn a_create_cannot_name_its_own_next_key() {
+    let t = T::new().await;
+    let o = owner();
+    t.issue("One", json!({})).await;
+    for extra in [
+        json!({ "parent": "ABC-2" }),
+        json!({ "relations": { "blocked-by": ["ABC-2"] } }),
+    ] {
+        let mut body = json!({ "title": "Child" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap());
+        assert_eq!(t.err(&o, "POST", "/v1/issues", body).await, "not_found");
+    }
+    // A real parent still works, and the next key is still free.
+    let child = t.issue("Child", json!({ "parent": "ABC-1" })).await;
+    assert_eq!(child, "ABC-2");
+    t.stop().await;
+}
