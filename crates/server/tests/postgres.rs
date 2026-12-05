@@ -629,14 +629,14 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         child.wait().unwrap();
         child.id()
     };
-    // A fresh database of an ended process stays for its first minute.
-    let fresh = llmtodo_server::db::create_test_database(&admin)
+    // A fresh database of a folder with no marker yet stays for a moment.
+    let unmarked = tempfile::tempdir().unwrap();
+    let fresh = llmtodo_server::db::create_test_database_for(&admin, Some(unmarked.path()))
         .await
         .unwrap();
     let fresh = fresh.rsplit('/').next().unwrap().to_string();
-    comment_db(&mut c, fresh.clone(), format!("pid={ended_pid}")).await;
 
-    // Names from five minutes ago, past the sweep's minute of grace.
+    // Names from five minutes ago, past the sweep's grace.
     let old = || {
         let t = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5);
         let ts = uuid::Timestamp::from_unix(
@@ -663,6 +663,12 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         comment_db(&mut c, name.clone(), owner.clone()).await;
     }
     let grace = jiff::SignedDuration::from_mins(1);
+    // A fresh database of an ended process goes at once.
+    let gone = llmtodo_server::db::create_test_database(&admin)
+        .await
+        .unwrap();
+    let gone = gone.rsplit('/').next().unwrap().to_string();
+    comment_db(&mut c, gone.clone(), format!("pid={ended_pid}")).await;
     llmtodo_server::db::sweep_test_databases(&mut c, grace)
         .await
         .unwrap();
@@ -670,6 +676,10 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         assert_eq!(db_exists(&mut c, name.clone()).await, *kept, "{owner}");
     }
     assert!(db_exists(&mut c, fresh.clone()).await, "a fresh one stays");
+    assert!(
+        !db_exists(&mut c, gone).await,
+        "an ended process needs no grace"
+    );
 
     // The running test's folder goes, and its database with it.
     drop(running);

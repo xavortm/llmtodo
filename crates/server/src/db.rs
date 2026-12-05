@@ -194,9 +194,9 @@ pub async fn create_test_database(admin_url: &str) -> anyhow::Result<String> {
 /// The file in a test's data folder that names its test database.
 pub const TEST_DATABASE_MARKER: &str = "test-postgres-url";
 
-/// How long a new test database is safe from the sweep, while its test
-/// writes the marker into its data folder.
-const TEST_DATABASE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
+/// How long a new test database of a data folder is safe from the sweep,
+/// while its test writes the marker into the folder.
+const TEST_DATABASE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
 
 /// Creates a test database as [`create_test_database`] does. With `folder`,
 /// it belongs to that data folder instead of the process: a sweep drops it
@@ -216,7 +216,8 @@ pub async fn create_test_database_for(
         .execute(&mut c)
         .await?;
     let owner = match folder {
-        Some(dir) => TestOwner::Folder(dir.to_path_buf()),
+        // Absolute, so a sweep from another working folder finds it.
+        Some(dir) => TestOwner::Folder(std::path::absolute(dir)?),
         None => TestOwner::Process(std::process::id()),
     };
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -281,9 +282,9 @@ fn live_processes() -> Option<std::collections::HashSet<u32>> {
 
 /// Drops the test databases whose test has ended, and returns their names:
 /// those of a process that no longer runs, and those of a data folder with
-/// no marker left. A database younger than `grace` stays, as its test may
-/// not have written its marker yet. A database with no owner, from an
-/// older build, stays for 30 minutes.
+/// no marker left. A folder's database younger than `grace` stays, as its
+/// test may not have written its marker yet. A database with no owner,
+/// from an older build, stays for 30 minutes.
 #[doc(hidden)]
 pub async fn sweep_test_databases(
     c: &mut sqlx::PgConnection,
@@ -311,9 +312,12 @@ pub async fn sweep_test_databases(
         };
         let age = now.duration_since(made);
         let ended = match comment.as_deref().and_then(TestOwner::from_comment) {
-            Some(TestOwner::Process(pid)) => {
-                age > grace && live.as_ref().is_some_and(|l| !l.contains(&pid))
-            }
+            // The process ran when it made the database, so it needs no
+            // grace. When `ps` cannot tell, the 30-minute rule holds.
+            Some(TestOwner::Process(pid)) => match &live {
+                Some(live) => !live.contains(&pid),
+                None => age > jiff::SignedDuration::from_mins(30),
+            },
             Some(TestOwner::Folder(dir)) => age > grace && !dir.join(TEST_DATABASE_MARKER).exists(),
             None => age > jiff::SignedDuration::from_mins(30),
         };
