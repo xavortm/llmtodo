@@ -617,7 +617,8 @@ async fn db_exists(c: &mut sqlx::PgConnection, name: String) -> bool {
 
 /// LLM-873: a test database goes once its test has ended: a process that no
 /// longer runs, or a data folder with no marker left. A database of a
-/// running test stays, and so does any database under a minute old. Other
+/// running test stays, and so does a folder's database in its first
+/// moments, before its marker is written. Any goes after three hours. Other
 /// test processes sweep too, so the test looks at which databases are left.
 #[tokio::test]
 async fn the_sweep_drops_databases_of_ended_tests() {
@@ -636,9 +637,9 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         .unwrap();
     let fresh = fresh.rsplit('/').next().unwrap().to_string();
 
-    // Names from five minutes ago, past the sweep's grace.
-    let old = || {
-        let t = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    // Names from the past: five minutes is past the sweep's grace.
+    let aged = |by: jiff::SignedDuration| {
+        let t = jiff::Timestamp::now() - by;
         let ts = uuid::Timestamp::from_unix(
             uuid::NoContext,
             t.as_second() as u64,
@@ -646,6 +647,7 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         );
         format!("llmtodo_test_{}", uuid::Uuid::new_v7(ts).simple())
     };
+    let old = || aged(jiff::SignedDuration::from_mins(5));
     let running = tempfile::tempdir().unwrap();
     std::fs::write(running.path().join("test-postgres-url"), "x").unwrap();
     let removed = tempfile::tempdir().unwrap().path().to_path_buf();
@@ -654,6 +656,12 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         (old(), format!("pid={ended_pid}"), false),
         (old(), format!("dir={}", running.path().display()), true),
         (old(), format!("dir={}", removed.display()), false),
+        // Past three hours, even a running process's database goes.
+        (
+            aged(jiff::SignedDuration::from_hours(4)),
+            format!("pid={}", std::process::id()),
+            false,
+        ),
     ];
     for (name, owner, _) in &cases {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))

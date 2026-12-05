@@ -207,19 +207,27 @@ pub async fn create_test_database_for(
     folder: Option<&Path>,
 ) -> anyhow::Result<String> {
     use sqlx::Connection as _;
-    let name = format!("llmtodo_test_{}", uuid::Uuid::now_v7().simple());
+    let owner = match folder {
+        // Absolute, so a sweep from another working folder finds it.
+        Some(dir) => {
+            let dir = std::path::absolute(dir)?;
+            anyhow::ensure!(
+                dir.to_str().is_some(),
+                "the test folder's path is not UTF-8"
+            );
+            TestOwner::Folder(dir)
+        }
+        None => TestOwner::Process(std::process::id()),
+    };
     let mut c = sqlx::PgConnection::connect(admin_url).await?;
     // Tests never drop their databases, as they may panic. Each new one
     // first drops those whose test has ended.
     sweep_test_databases(&mut c, TEST_DATABASE_GRACE).await?;
+    // Named after the sweep, so its age counts from its creation.
+    let name = format!("llmtodo_test_{}", uuid::Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&mut c)
         .await?;
-    let owner = match folder {
-        // Absolute, so a sweep from another working folder finds it.
-        Some(dir) => TestOwner::Folder(std::path::absolute(dir)?),
-        None => TestOwner::Process(std::process::id()),
-    };
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "COMMENT ON DATABASE {name} IS '{}'",
         owner.to_comment().replace('\'', "''")
@@ -265,26 +273,33 @@ impl TestOwner {
 }
 
 /// The ids of the processes running on this machine, or `None` when `ps`
-/// cannot tell, so no process counts as ended.
+/// cannot tell, so no process counts as ended. A list without this very
+/// process is not the whole machine, so it cannot tell either.
 fn live_processes() -> Option<std::collections::HashSet<u32>> {
     let out = std::process::Command::new("ps")
         .args(["-A", "-o", "pid="])
         .output()
         .ok()
         .filter(|o| o.status.success())?;
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect(),
-    )
+    let live: std::collections::HashSet<u32> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    live.contains(&std::process::id()).then_some(live)
 }
+
+/// No test runs this long, so a database this old goes whatever its owner
+/// says: a run killed before its folder was removed, or a process id the
+/// system gave again.
+const TEST_DATABASE_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_hours(3);
 
 /// Drops the test databases whose test has ended, and returns their names:
 /// those of a process that no longer runs, and those of a data folder with
 /// no marker left. A folder's database younger than `grace` stays, as its
 /// test may not have written its marker yet. A database with no owner,
-/// from an older build, stays for 30 minutes.
+/// from an older build, stays for 30 minutes, and any other for
+/// [`TEST_DATABASE_MAX_AGE`] at most. A folder that cannot be read keeps
+/// its database.
 #[doc(hidden)]
 pub async fn sweep_test_databases(
     c: &mut sqlx::PgConnection,
@@ -314,11 +329,14 @@ pub async fn sweep_test_databases(
         let ended = match comment.as_deref().and_then(TestOwner::from_comment) {
             // The process ran when it made the database, so it needs no
             // grace. When `ps` cannot tell, the 30-minute rule holds.
+            Some(_) if age > TEST_DATABASE_MAX_AGE => true,
             Some(TestOwner::Process(pid)) => match &live {
                 Some(live) => !live.contains(&pid),
                 None => age > jiff::SignedDuration::from_mins(30),
             },
-            Some(TestOwner::Folder(dir)) => age > grace && !dir.join(TEST_DATABASE_MARKER).exists(),
+            Some(TestOwner::Folder(dir)) => {
+                age > grace && matches!(dir.join(TEST_DATABASE_MARKER).try_exists(), Ok(false))
+            }
             None => age > jiff::SignedDuration::from_mins(30),
         };
         if ended
