@@ -6436,6 +6436,63 @@ async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
     t.stop().await;
 }
 
+/// A status filter by name folds case the same on SQLite and Postgres, so
+/// a name with a non-ASCII capital finds its issues (LLM-883).
+#[tokio::test(flavor = "multi_thread")]
+async fn status_filters_fold_non_ascii_case() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(
+        &o,
+        "POST",
+        "/v1/teams/ABC/statuses",
+        json!({ "name": "Écrit", "type": "started" }),
+    )
+    .await;
+    t.issue("A", json!({ "status": "Écrit" })).await;
+    t.issue("B", json!({})).await;
+    for name in ["Écrit", "écrit", "ÉCRIT", " écrit "] {
+        let v = t
+            .ok(
+                &o,
+                "POST",
+                "/v1/issues/query",
+                json!({ "statuses": [name] }),
+            )
+            .await;
+        assert_eq!(v["items"].as_array().unwrap().len(), 1, "{name}: {v}");
+    }
+    // A saved view whose status is gone matches nothing, as before.
+    t.ok(
+        &o,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Gone", "query": { "statuses": ["Écrit"] } }),
+    )
+    .await;
+    let id = t.ok(&o, "GET", "/v1/teams/ABC", json!(null)).await["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Écrit")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/statuses/{id}"),
+        json!({ "name": "Done-ish" }),
+    )
+    .await;
+    let v = t
+        .ok(&o, "POST", "/v1/issues/query", json!({ "view": "Gone" }))
+        .await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 0, "{v}");
+    t.stop().await;
+}
+
 /// LLM-865: a create that names the key the new issue would take, as its
 /// parent or a related issue, finds no such issue.
 #[tokio::test]

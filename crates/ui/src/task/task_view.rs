@@ -1423,10 +1423,22 @@ impl TaskView {
                 .w_full()
                 .gap_2()
                 .children(questions.iter().map(|q| {
-                    let input = answers
+                    let (input, error) = answers
                         .as_ref()
-                        .and_then(|a| a.read(cx).get(issue.id, q.number));
-                    crate::inbox::question_card(issue.id, q, input, false, self.events.clone(), cx)
+                        .map(|a| {
+                            let a = a.read(cx);
+                            (a.get(issue.id, q.number), a.error(issue.id, q.number))
+                        })
+                        .unwrap_or_default();
+                    crate::inbox::question_card(
+                        issue.id,
+                        q,
+                        input,
+                        error,
+                        false,
+                        self.events.clone(),
+                        cx,
+                    )
                 }))
                 .into_any_element();
         }

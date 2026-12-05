@@ -514,6 +514,9 @@ impl Workspace {
         if kind == WriteKind::UndoAnswer {
             self.undo_answer_done(&key, cx);
         }
+        if kind == WriteKind::Answer {
+            self.answers.update(cx, |a, _| a.taken(&key));
+        }
         if kind == WriteKind::Review {
             self.review_done(&key, cx);
         }
@@ -548,7 +551,12 @@ impl Workspace {
                 self.message = format!("Could not undo: {message}").into();
                 return;
             }
-            WriteKind::Answer => self.drop_answer_undo_for(&key, cx),
+            WriteKind::Answer => {
+                self.drop_answer_undo_for(&key, cx);
+                // The typed text comes back to its field, with the reason.
+                let error = format!("Could not answer: {message}").into();
+                self.answers.update(cx, |a, cx| a.refused(&key, error, cx));
+            }
             WriteKind::Review => {
                 self.review_failed(&key, message, cx);
                 return;

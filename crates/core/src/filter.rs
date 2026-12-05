@@ -104,11 +104,18 @@ impl IssueFilter {
 
     /// Whether `issue` passes every filter.
     pub fn matches(&self, issue: &impl FilterSubject) -> bool {
+        // Unicode case folding, as the server's status filter (LLM-883).
+        // ASCII names, the usual case, compare without allocating.
+        let name = issue.status_name();
         let name_ok = self.statuses.is_empty()
-            || self
-                .statuses
-                .iter()
-                .any(|s| issue.status_name().eq_ignore_ascii_case(s.trim()));
+            || self.statuses.iter().any(|s| {
+                let s = s.trim();
+                if s.is_ascii() && name.is_ascii() {
+                    s.eq_ignore_ascii_case(name)
+                } else {
+                    s.to_lowercase() == name.to_lowercase()
+                }
+            });
         let type_ok =
             self.status_types.is_empty() || self.status_types.contains(&issue.status_type());
         let open_ok = !self.open || issue.status_type().is_open();
@@ -202,6 +209,11 @@ mod tests {
         assert!(by(&["in review"]).matches(&todo()));
         assert!(by(&["Done", " IN REVIEW "]).matches(&todo()));
         assert!(!by(&["Done"]).matches(&todo()));
+        let ecrit = Row {
+            status: "Écrit",
+            ..Default::default()
+        };
+        assert!(by(&["écrit"]).matches(&ecrit), "Unicode case folds");
     }
 
     #[test]
