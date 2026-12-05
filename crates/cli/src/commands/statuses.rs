@@ -25,7 +25,8 @@ pub enum StatusCmd {
         /// Mark it a review status: tickets here wait for a review, and a
         /// move here ends the agent's claim. Only a `started` status can
         /// be one. `--review` alone means `--review true`, as in `status
-        /// update`.
+        /// update`. It may take a value, so put it after TEAM and NAME, or
+        /// write `--review=true`.
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         review: Option<bool>,
         /// Who reviews here: `agent` for a reviewer agent that passes

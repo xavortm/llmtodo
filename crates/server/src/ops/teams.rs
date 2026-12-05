@@ -155,10 +155,13 @@ async fn check_review_status(
         ))
         .with_details(serde_json::json!({ "reason": "review_needs_started" })));
     }
+    if role != ReviewRole::Agent {
+        return Ok(());
+    }
     let taken = teams::statuses(w.c(), Some(team_id))
         .await?
         .into_iter()
-        .find(|s| role == ReviewRole::Agent && Some(s.id.as_str()) != id && s.role() == Some(role));
+        .find(|s| Some(s.id.as_str()) != id && s.role() == Some(role));
     if let Some(other) = taken {
         return Err(ApiError::validation(
             format!(
@@ -226,7 +229,9 @@ pub async fn update_status(w: &mut Write<'_>, id: &str, req: UpdateStatus) -> Ap
     if let Some(r) = role
         && (role != s.role() || !s.review)
     {
-        check_review_status(w, &s.team_id, Some(id), &s.name, s.kind(), r).await?;
+        // The name this request gives it, when it renames the status too.
+        let name = req.name.as_deref().map(str::trim).unwrap_or(&s.name);
+        check_review_status(w, &s.team_id, Some(id), name, s.kind(), r).await?;
     }
     if role != s.role() || (review && s.review_role.is_none()) {
         store::teams::set_status_review_role(w.c(), role, id).await?;
