@@ -7,6 +7,9 @@
 #   scripts/preview empty      an empty database
 #   scripts/preview <folder>   a copy of another data folder, such as a Linear import
 #
+# A copy takes the folder's llmtodo.db, or its mirror.db when the folder is
+# on a shared Postgres database. A folder with neither fails the preview.
+#
 # Set LLMTODO_PREVIEW_TICKET=<KEY> to mark the window as that ticket's
 # preview build: a yellow title bar and a gray Dock icon (LLM-592).
 #
@@ -43,9 +46,24 @@ trap 'exit 143' TERM
 
 if [ "$mode" = demo ]; then
   scripts/seed-demo "$tmp" >"$tmp.seed.log" 2>&1 || { echo "demo seed failed; see $tmp.seed.log" >&2; exit 1; }
-elif [ -n "$source_dir" ] && [ -f "$source_dir/llmtodo.db" ]; then
+elif [ -n "$source_dir" ]; then
+  # A folder on a shared Postgres database keeps its data in mirror.db, the
+  # server's local copy, and its SQLite file moves to backups/ (LLM-658).
+  # A server on Postgres writes the copy at every start, so when a folder has
+  # both files, the newer one is the live one.
+  source_db="$source_dir/llmtodo.db"
+  if [ -f "$source_dir/mirror.db" ] && { [ ! -f "$source_db" ] || [ "$source_dir/mirror.db" -nt "$source_db" ]; }; then
+    source_db="$source_dir/mirror.db"
+  fi
+  if [ ! -f "$source_db" ]; then
+    echo "no llmtodo.db or mirror.db in $source_dir" >&2
+    exit 1
+  fi
   # An online backup is safe while the real server runs.
-  sqlite3 "$source_dir/llmtodo.db" ".backup '$tmp/llmtodo.db'"
+  sqlite3 "$source_db" ".backup '$tmp/llmtodo.db'" || { echo "could not copy $source_db" >&2; exit 1; }
+  # The copy's outbox holds writes waiting for Postgres. The preview never
+  # replays them, so it drops them.
+  sqlite3 "$tmp/llmtodo.db" "DROP TABLE IF EXISTS outbox" || exit 1
   [ -d "$source_dir/files" ] && cp -R "$source_dir/files" "$tmp/files"
 fi
 bin=target/debug

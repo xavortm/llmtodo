@@ -244,3 +244,85 @@ fn preview_leaves_no_server() {
     let app_log = std::fs::read_to_string(data.join("app.log")).unwrap();
     assert!(app_log.contains("DEMO"), "{app_log}");
 }
+
+/// Runs `scripts/preview <source>` with `app` in place of the app, and returns
+/// its output.
+fn preview_folder(home: &Path, tmp: &Path, source: &Path, app: &str) -> Output {
+    Command::new("sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/preview"))
+        .arg(source)
+        .env_clear()
+        .env("HOME", home)
+        .env("TMPDIR", tmp)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("LLMTODO_BIN", CLI)
+        .env("LLMTODO_PREVIEW_APP", app)
+        .output()
+        .unwrap()
+}
+
+/// LLM-658: a data folder on a shared Postgres database keeps its data in
+/// `mirror.db`. A preview of it copies that file, also when an older
+/// `llmtodo.db` is left beside it.
+#[test]
+fn preview_copies_the_mirror_of_a_postgres_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    // Demo data stands in for the shared tracker's copy.
+    let source = home.path().join("source");
+    let out = run_seed(home.path(), &source, CLI);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::rename(source.join("llmtodo.db"), source.join("mirror.db")).unwrap();
+    // A stale SQLite file from before the move to Postgres, with no teams.
+    let stale = Command::new("sqlite3")
+        .arg(source.join("llmtodo.db"))
+        .arg("CREATE TABLE stale (x)")
+        .status()
+        .unwrap();
+    assert!(stale.success());
+    let touched = Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(source.join("llmtodo.db"))
+        .status()
+        .unwrap();
+    assert!(touched.success());
+
+    let out = preview_folder(
+        home.path(),
+        tmp.path(),
+        &source,
+        "\"$LLMTODO_BIN\" --json --no-input team list",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let data = PathBuf::from(
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("PREVIEW_DATA="))
+            .expect("no PREVIEW_DATA line"),
+    );
+    let app_log = std::fs::read_to_string(data.join("app.log")).unwrap();
+    assert!(app_log.contains("DEMO"), "{app_log}");
+    assert_eq!(lock_holders(&data), "");
+}
+
+/// LLM-658: a source folder with no database fails the preview, instead of
+/// opening an empty one.
+#[test]
+fn preview_of_a_folder_with_no_database_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = home.path().join("empty-source");
+    std::fs::create_dir_all(&source).unwrap();
+    let out = preview_folder(home.path(), tmp.path(), &source, "true");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.contains("no llmtodo.db or mirror.db"), "{stderr}");
+    assert!(!stdout.contains("PREVIEW_DATA="), "{stdout}");
+}
