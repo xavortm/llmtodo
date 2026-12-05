@@ -177,8 +177,6 @@ fn is_checks_line(line: &str) -> bool {
     line.starts_with("Base:") || line.starts_with("Checks:")
 }
 
-/// The body of a review section, for `+++ Review`. Steps get numbers and
-/// checks get dashes.
 /// Checks the steps and checks for a new review section: each one a single
 /// line of text (LLM-846). An empty item would give an empty heading, which
 /// the move to a review status refuses one step too late. The error names
@@ -200,6 +198,8 @@ pub fn check_items(steps: &[String], checks: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The body of a review section, for `+++ Review`. Steps get numbers and
+/// checks get dashes.
 pub fn render_review(steps: &[String], checks: &[String]) -> String {
     let mut out = format!("### {STEPS_HEADING}\n");
     for (ix, s) in steps.iter().enumerate() {
