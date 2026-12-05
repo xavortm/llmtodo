@@ -54,23 +54,17 @@ pub async fn update(w: &mut Write<'_>, req: UpdateSettings) -> ApiResult<()> {
         db::set_setting(w.c(), "sync_folder", v.trim()).await?;
     }
     if let Some(new) = &req.model_prices {
-        if new.values().any(|p| {
-            [
-                p.input,
-                p.output,
-                p.cache_write_5m,
-                p.cache_write_1h,
-                p.cache_read,
-            ]
-            .iter()
-            .any(|x| !x.is_finite() || *x < 0.0)
-        }) {
-            return Err(ApiError::validation("prices must be zero or more"));
+        if new.values().any(|p| !p.in_range()) {
+            return Err(ApiError::validation(format!(
+                "prices must be from 0 to {MAX_MODEL_PRICE} USD per million tokens"
+            )));
         }
         let raw: Option<String> = store::settings::model_prices_raw(w.c()).await?;
         let mut stored: std::collections::BTreeMap<String, ModelPrice> = raw
             .and_then(|r| serde_json::from_str(&r).ok())
             .unwrap_or_default();
+        // A stored price out of range, saved before LLM-875, goes.
+        stored.retain(|_, p| p.in_range());
         stored.extend(new.clone());
         db::set_setting(w.c(), "model_prices", &serde_json::to_string(&stored)?).await?;
     }

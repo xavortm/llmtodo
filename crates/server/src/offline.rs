@@ -665,7 +665,7 @@ async fn ctx_of(twin: &AppState, context: Option<&str>) -> ApiResult<Ctx> {
     };
     let mut client = client;
     crate::state::clean_context(&mut client);
-    let actor = store::actors::resolve_input(&twin.pool(), &client.actor).await?;
+    let actor = store::actors::resolve_input(&twin.pool(), &client.actor, true).await?;
     Ok(Ctx { client, actor })
 }
 

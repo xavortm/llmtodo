@@ -597,3 +597,209 @@ async fn a_round_trip_through_postgres_keeps_every_row() {
     }
     back.close().await;
 }
+
+/// Writes the owner of `name`. A sweep from another test may drop a
+/// database between its CREATE and this, but only one it would drop anyway.
+async fn comment_db(c: &mut sqlx::PgConnection, name: String, owner: String) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "COMMENT ON DATABASE {name} IS 'llmtodo-test {owner}'"
+    )))
+    .execute(c)
+    .await
+    .ok();
+}
+
+async fn db_exists(c: &mut sqlx::PgConnection, name: String) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+        .bind(name)
+        .fetch_one(c)
+        .await
+        .unwrap()
+}
+
+/// LLM-873: a test database goes once its test has ended: a process that no
+/// longer runs, or a data folder with no marker left. A database of a
+/// running test stays, and so does a folder's database in its first
+/// moments, before its marker is written. Any goes after three hours. Other
+/// test processes sweep too, so the test looks at which databases are left.
+#[tokio::test]
+async fn the_sweep_drops_databases_of_ended_tests() {
+    use sqlx::Connection as _;
+    needs_postgres!(admin);
+    if !llmtodo_server::db::test_sweep_sees_processes() {
+        eprintln!("skipped: the sweep needs ps to tell which processes run");
+        return;
+    }
+    let marker = llmtodo_server::db::TEST_DATABASE_MARKER;
+    let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+    // Above any system's highest process id, so never a live one.
+    let ended_pid = u32::MAX - 1;
+    // A folder's database: its marker holds the URL before the database
+    // exists, so no sweep finds it without one.
+    let folder = tempfile::tempdir().unwrap();
+    let fresh = llmtodo_server::db::create_test_database_for(&admin, Some(folder.path()))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join(marker)).unwrap(),
+        fresh
+    );
+    let fresh = fresh.rsplit('/').next().unwrap().to_string();
+
+    // Names from the past: five minutes is past the sweep's grace.
+    let aged = |by: jiff::SignedDuration| {
+        let t = jiff::Timestamp::now() - by;
+        let ts = uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            t.as_second() as u64,
+            t.subsec_nanosecond() as u32,
+        );
+        format!("llmtodo_test_{}", uuid::Uuid::new_v7(ts).simple())
+    };
+    let old = || aged(jiff::SignedDuration::from_mins(5));
+    let running = tempfile::tempdir().unwrap();
+    let running_db = old();
+    std::fs::write(
+        running.path().join(marker),
+        format!("postgres://x/{running_db}"),
+    )
+    .unwrap();
+    let removed = tempfile::tempdir().unwrap().path().to_path_buf();
+    let killed = tempfile::tempdir().unwrap();
+    let killed_db = old();
+    std::fs::write(
+        killed.path().join(marker),
+        format!("postgres://x/{killed_db}"),
+    )
+    .unwrap();
+    // A folder whose marker now names another database.
+    let moved_on = tempfile::tempdir().unwrap();
+    std::fs::write(
+        moved_on.path().join(marker),
+        "postgres://x/llmtodo_test_other",
+    )
+    .unwrap();
+    let me = std::process::id();
+    let cases = [
+        (old(), format!("pid={me}"), true),
+        (old(), format!("pid={ended_pid}"), false),
+        (
+            running_db,
+            format!("pid={me} dir={}", running.path().display()),
+            true,
+        ),
+        (old(), format!("pid={me} dir={}", removed.display()), false),
+        (
+            old(),
+            format!("pid={me} dir={}", moved_on.path().display()),
+            false,
+        ),
+        // A killed run leaves its folder and marker, but not its process.
+        (
+            killed_db,
+            format!("pid={ended_pid} dir={}", killed.path().display()),
+            false,
+        ),
+        // Another machine's process: its ids mean nothing here, so only
+        // age counts.
+        (old(), format!("host=elsewhere pid={ended_pid}"), true),
+        // Past three hours, even a running process's database goes.
+        (
+            aged(jiff::SignedDuration::from_hours(4)),
+            format!("pid={}", std::process::id()),
+            false,
+        ),
+    ];
+    // A database the test expects to stay is held open, as a running
+    // test's is, so that a cleanup of idle databases outside the test, such
+    // as a janitor on a shared container, leaves it alone.
+    let mut held = Vec::new();
+    for (name, owner, kept) in &cases {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut c)
+            .await
+            .unwrap();
+        if *kept {
+            let (base, query) = admin.split_once('?').unwrap_or((&admin, ""));
+            let (prefix, _) = base.rsplit_once('/').unwrap();
+            let url = format!("{prefix}/{name}?{query}");
+            held.push(
+                sqlx::PgConnection::connect(url.trim_end_matches('?'))
+                    .await
+                    .unwrap(),
+            );
+        }
+        comment_db(&mut c, name.clone(), owner.clone()).await;
+    }
+    let grace = jiff::SignedDuration::from_mins(1);
+    // A fresh database of an ended process goes at once.
+    let gone = llmtodo_server::db::create_test_database(&admin)
+        .await
+        .unwrap();
+    let gone = gone.rsplit('/').next().unwrap().to_string();
+    comment_db(&mut c, gone.clone(), format!("pid={ended_pid}")).await;
+    llmtodo_server::db::sweep_test_databases(&mut c, grace)
+        .await
+        .unwrap();
+    for (name, owner, kept) in &cases {
+        assert_eq!(db_exists(&mut c, name.clone()).await, *kept, "{owner}");
+    }
+    assert!(
+        db_exists(&mut c, fresh.clone()).await,
+        "a marked folder's stays"
+    );
+    assert!(
+        !db_exists(&mut c, gone).await,
+        "an ended process needs no grace"
+    );
+
+    for conn in held {
+        conn.close().await.ok();
+    }
+    // The running test's folder goes, and its database with it.
+    drop(running);
+    llmtodo_server::db::sweep_test_databases(&mut c, grace)
+        .await
+        .unwrap();
+    assert!(!db_exists(&mut c, cases[2].0.clone()).await);
+    for name in [&cases[0].0, &cases[6].0, &fresh] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name}"
+        )))
+        .execute(&mut c)
+        .await
+        .unwrap();
+    }
+}
+
+/// LLM-873: a test's database goes with its data folder.
+#[tokio::test]
+async fn a_test_database_belongs_to_its_data_folder() {
+    use sqlx::Connection as _;
+    needs_postgres!(admin);
+    let dir = tempfile::tempdir().unwrap();
+    let llmtodo_server::Database::Postgres { url } =
+        llmtodo_server::test_database(dir.path()).await
+    else {
+        panic!("a Postgres test database");
+    };
+    let name = url.rsplit('/').next().unwrap().to_string();
+    let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+    let comment: Option<String> = sqlx::query_scalar(
+        "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    let comment = comment.unwrap();
+    assert!(
+        comment.starts_with("llmtodo-test host=")
+            && comment.ends_with(&format!(" dir={}", dir.path().display())),
+        "{comment}"
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&mut c)
+        .await
+        .unwrap();
+}

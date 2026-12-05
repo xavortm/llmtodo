@@ -144,7 +144,9 @@ struct UsageCache {
     marks: Vec<super::active_time::Mark>,
 }
 
-const USAGE_CACHE_FORMAT: u32 = 3;
+/// Bumped when the format or the parsing changes. 4 skips implausible lines
+/// (LLM-840), so a cache that summed one is parsed again.
+const USAGE_CACHE_FORMAT: u32 = 4;
 
 /// How many requests [`UsageCache::recent`] keeps by ID.
 const RECENT_REQUESTS: usize = 256;
@@ -262,6 +264,10 @@ fn parse_usage_lines(
             cache_write_1h: w1,
             cache_read: n64(&u["cache_read_input_tokens"]),
         };
+        // A damaged or made-up line counts nothing (LLM-840).
+        if !usage.is_plausible() {
+            continue;
+        }
         let id = v["requestId"]
             .as_str()
             .map(str::to_string)
@@ -479,6 +485,23 @@ mod tests {
             .unwrap()
             .write_all(text.as_bytes())
             .unwrap();
+    }
+
+    /// LLM-840: a line with counts no request can use counts nothing, so
+    /// the sums never overflow.
+    #[test]
+    fn implausible_lines_count_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("s1.jsonl");
+        append(&t, &usage_line("r1", "claude-opus-5-5", u64::MAX, 1));
+        append(&t, &usage_line("r2", "claude-opus-5-5", u64::MAX, 1));
+        append(
+            &t,
+            &usage_line("r3", "claude-opus-5-5", 9_223_372_036_854_775_808, 1),
+        );
+        append(&t, &usage_line("r4", "claude-opus-5-5", 10, 1));
+        let u = transcript_usage(&t)["claude-opus-5-5"];
+        assert_eq!((u.requests, u.input), (1, 10));
     }
 
     /// Each call parses only the new lines, and still gives the same totals
