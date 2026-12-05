@@ -645,21 +645,26 @@ fn like_pattern(word: &str) -> String {
     )
 }
 
-/// The `LIKE` pattern for a substring word. An emoji may come with or
-/// without a variation selector (U+FE0E, U+FE0F), in the text or in the
-/// query, so the pattern leaves them out: a trailing one is dropped, and
-/// one inside a sequence lets anything stand in its place.
+/// An emoji may come with or without a variation selector (U+FE0E,
+/// U+FE0F), in the text or in the query, so a substring match leaves them
+/// out of both.
+fn is_selector(c: char) -> bool {
+    matches!(c, '\u{FE0E}' | '\u{FE0F}')
+}
+
+/// The `LIKE` pattern for a substring word, with no variation selectors.
 fn substring_pattern(word: &str) -> String {
-    let parts: Vec<String> = word
-        .split(['\u{FE0E}', '\u{FE0F}'])
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            p.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        })
-        .collect();
-    format!("%{}%", parts.join("%"))
+    let word: String = word.chars().filter(|&c| !is_selector(c)).collect();
+    like_pattern(&word)
+}
+
+/// `column` with its variation selectors removed, for a substring match.
+fn without_selectors(backend: Backend, column: &str) -> String {
+    let (fe0e, fe0f) = match backend {
+        Backend::Sqlite => ("char(65038)", "char(65039)"),
+        Backend::Postgres => ("chr(65038)", "chr(65039)"),
+    };
+    format!("replace(replace({column}, {fe0f}, ''), {fe0e}, '')")
 }
 
 /// Pushes the `fts` common table for full-text search over `search_fts`,
@@ -708,11 +713,15 @@ pub fn push_text_matches(
             "ILIKE"
         }
     };
+    let (title, body) = (
+        without_selectors(backend, "title"),
+        without_selectors(backend, "body"),
+    );
     for w in &s.substrings {
         let pattern = substring_pattern(w);
-        b.push(format_args!(" AND (title {like} "))
+        b.push(format_args!(" AND ({title} {like} "))
             .push_bind(pattern.clone())
-            .push(format_args!(" ESCAPE '\\' OR body {like} "))
+            .push(format_args!(" ESCAPE '\\' OR {body} {like} "))
             .push_bind(pattern)
             .push(" ESCAPE '\\')");
     }

@@ -4983,7 +4983,7 @@ async fn search_finds_words_inside_unspaced_text() {
     let b = t
         .issue(
             "Quiet issue",
-            json!({ "description": "Ship it 🚀 today. ☀\u{FE0F}" }),
+            json!({ "description": "Ship it 🚀 today. ☀\u{FE0F} 🏳\u{FE0F}\u{200D}🌈" }),
         )
         .await;
     let c = t.issue("Z̷̢a̶l̸g̵o ⭐ ❤", json!({})).await;
@@ -5025,6 +5025,7 @@ async fn search_finds_words_inside_unspaced_text() {
     // A variation selector on either side does not count.
     assert_eq!(search_keys(&t, "text", "❤\u{FE0F}").await, [c.as_str()]);
     assert_eq!(search_keys(&t, "text", "☀").await, [b.as_str()]);
+    assert_eq!(search_keys(&t, "text", "🏳\u{200D}🌈").await, [b.as_str()]);
     assert_eq!(search_keys(&t, "text", "评论").await, [b.as_str()]);
     assert_eq!(search_keys(&t, "text", "Z̷̢a̶l̸g̵o").await, [c.as_str()]);
     if llmtodo_server::testing_postgres() {
