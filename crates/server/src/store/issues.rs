@@ -929,7 +929,7 @@ async fn push_filters(
     let refs = Refs::resolve(conn, q).await?;
     push_key_filter(b, q)?;
     push_org_filters(b, &refs)?;
-    filter::push(b, conn, me, &q.filter, &refs.labels).await?;
+    filter::push(b, conn, me, &q.filter, &refs.labels, &refs.statuses).await?;
     push_link_filters(b, conn, q).await?;
     push_waiting_on(b, q)?;
     if let Some(d) = &q.depends_on {
@@ -968,20 +968,36 @@ pub async fn check_request(conn: &mut Conn, q: &IssueQuery) -> ApiResult<()> {
     if q.filter.statuses.is_empty() {
         return Ok(());
     }
-    let all: Vec<(String, String)> = backend::query_as("SELECT id, name FROM statuses")
-        .fetch_all(&mut *conn)
-        .await?;
+    let all = all_statuses(conn).await?;
     for n in &q.filter.statuses {
-        let n = n.trim();
-        let lower = n.to_lowercase();
-        if !all
-            .iter()
-            .any(|(id, name)| id == n || name.to_lowercase() == lower)
-        {
-            return Err(ApiError::not_found("status", n));
+        if status_ids(&all, std::slice::from_ref(n)).is_empty() {
+            return Err(ApiError::not_found("status", n.trim()));
         }
     }
     Ok(())
+}
+
+async fn all_statuses(conn: &mut Conn) -> ApiResult<Vec<(String, String)>> {
+    Ok(backend::query_as("SELECT id, name FROM statuses")
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
+/// The IDs of the statuses `names` give, by ID or by name in any case.
+/// Names fold in Rust, the same on both backends: SQLite's `lower()` folds
+/// only ASCII, so "Écrit" never matched there (LLM-883).
+fn status_ids(all: &[(String, String)], names: &[String]) -> Vec<String> {
+    let wanted: Vec<(&str, String)> = names
+        .iter()
+        .map(|n| (n.trim(), n.trim().to_lowercase()))
+        .collect();
+    all.iter()
+        .filter(|(id, name)| {
+            let name = name.to_lowercase();
+            wanted.iter().any(|(n, lower)| id == n || name == *lower)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// Keeps only the issues named in `q.keys`. A key that names no issue is
@@ -1028,6 +1044,7 @@ struct Refs {
     teams: Vec<String>,
     projects: Vec<String>,
     labels: Vec<String>,
+    statuses: Vec<String>,
 }
 
 impl Refs {
@@ -1040,10 +1057,14 @@ impl Refs {
                 .map(|l| crate::store::labels::resolve_in(&all, l).map(|l| l.id))
                 .collect()
         };
+        let statuses_of = async |c: &mut Conn| -> ApiResult<Vec<String>> {
+            Ok(status_ids(&all_statuses(c).await?, &q.filter.statuses))
+        };
         let lists = [
             !q.teams.is_empty(),
             !q.projects.is_empty(),
             !q.filter.labels.is_empty(),
+            !q.filter.statuses.is_empty(),
         ];
         let pool = match lists.iter().filter(|x| **x).count() {
             0 => {
@@ -1051,6 +1072,7 @@ impl Refs {
                     teams: Vec::new(),
                     projects: Vec::new(),
                     labels: Vec::new(),
+                    statuses: Vec::new(),
                 });
             }
             1 => None,
@@ -1058,7 +1080,7 @@ impl Refs {
         };
         // Every list finishes before the errors are read, so a query with
         // several bad names fails on the same one each time.
-        let (teams, projects, labels) = match pool {
+        let (teams, projects, labels, statuses) = match pool {
             Some(pool) => {
                 let c = || async { pool.acquire().await.map_err(ApiError::from) };
                 tokio::join!(
@@ -1080,6 +1102,12 @@ impl Refs {
                             false => Ok(Vec::new()),
                         }
                     },
+                    async {
+                        match lists[3] {
+                            true => statuses_of(&mut c().await?).await,
+                            false => Ok(Vec::new()),
+                        }
+                    },
                 )
             }
             None => (
@@ -1095,12 +1123,17 @@ impl Refs {
                     true => labels_of(conn).await,
                     false => Ok(Vec::new()),
                 },
+                match lists[3] {
+                    true => statuses_of(conn).await,
+                    false => Ok(Vec::new()),
+                },
             ),
         };
         Ok(Self {
             teams: teams?,
             projects: projects?,
             labels: labels?,
+            statuses: statuses?,
         })
     }
 }

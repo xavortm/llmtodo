@@ -11,30 +11,30 @@ use super::issues::analyzing_cutoff;
 
 /// Pushes every condition of `f`. The query must name the issue `i` and its
 /// status `s`. `label_ids` are the labels of `f`, resolved by the caller
-/// beside its other names (LLM-651).
+/// beside its other names (LLM-651), and so are `status_ids`, the statuses
+/// of `f` (LLM-883).
 pub async fn push(
     b: &mut QueryBuilder,
     conn: &mut Conn,
     me: &Actor,
     f: &IssueFilter,
     label_ids: &[String],
+    status_ids: &[String],
 ) -> ApiResult<()> {
-    push_status(b, f)?;
+    push_status(b, f, status_ids)?;
     push_labels(b, label_ids);
     push_assignee(b, conn, me, f).await?;
     push_llm_status(b, f);
     Ok(())
 }
 
-fn push_status(b: &mut QueryBuilder, f: &IssueFilter) -> ApiResult<()> {
+fn push_status(b: &mut QueryBuilder, f: &IssueFilter, status_ids: &[String]) -> ApiResult<()> {
+    // A filter whose statuses are all gone matches nothing, so it is
+    // pushed even when `status_ids` is empty.
     if !f.statuses.is_empty() {
-        let names: Vec<String> = f.statuses.iter().map(|s| s.trim().to_lowercase()).collect();
-        let ids: Vec<&str> = f.statuses.iter().map(|s| s.trim()).collect();
-        b.push(" AND (lower(s.name) IN (SELECT value FROM json_each(")
-            .push_bind(serde_json::to_string(&names)?)
-            .push(")) OR s.id IN (SELECT value FROM json_each(")
-            .push_bind(serde_json::to_string(&ids)?)
-            .push(")))");
+        b.push(" AND s.id IN (SELECT value FROM json_each(")
+            .push_bind(serde_json::to_string(status_ids)?)
+            .push("))");
     }
     if !f.status_types.is_empty() {
         let types: Vec<&str> = f.status_types.iter().map(|t| t.as_str()).collect();
