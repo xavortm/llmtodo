@@ -372,33 +372,46 @@ fn wants_json(args: &[std::ffi::OsString]) -> bool {
     }
 }
 
-/// A clap error as the JSON error body. The message keeps every line of
-/// clap's text before the usage block, joined into one line, so it names
-/// the missing arguments and any tip. A missing argument also goes in
-/// `details.missing` (LLM-851).
+/// A clap error as the JSON error body. The message keeps clap's text
+/// before the usage block on one line, so it names the missing arguments
+/// and any tip. Missing arguments also go in `details.missing`, with
+/// `details.reason` set to `missing_arguments` (LLM-851).
 fn clap_error_body(e: &clap::Error) -> serde_json::Value {
-    let text = e.render().to_string();
-    let lines: Vec<&str> = text
-        .lines()
-        .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let message = lines.join(" ");
-    let message = message.trim_start_matches("error: ");
+    let missing = match e.get(clap::error::ContextKind::InvalidArg) {
+        Some(clap::error::ContextValue::Strings(m))
+            if e.kind() == clap::error::ErrorKind::MissingRequiredArgument =>
+        {
+            Some(m.clone())
+        }
+        _ => None,
+    };
+    let message = match &missing {
+        Some(m) => format!(
+            "the following required arguments were not provided: {}",
+            m.join(", ")
+        ),
+        None => {
+            let text = e.render().to_string();
+            let lines: Vec<&str> = text
+                .lines()
+                .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines.join("; ").trim_start_matches("error: ").to_string()
+        }
+    };
     let mut body = error_body(
         ErrorCode::BadRequest,
         if message.is_empty() {
             "bad arguments"
         } else {
-            message
+            &message
         },
     );
-    if e.kind() == clap::error::ErrorKind::MissingRequiredArgument
-        && let Some(clap::error::ContextValue::Strings(missing)) =
-            e.get(clap::error::ContextKind::InvalidArg)
-    {
-        body["error"]["details"] = serde_json::json!({ "missing": missing });
+    if let Some(m) = missing {
+        body["error"]["details"] =
+            serde_json::json!({ "reason": "missing_arguments", "missing": m });
     }
     body
 }

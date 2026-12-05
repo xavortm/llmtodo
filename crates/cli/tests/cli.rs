@@ -505,8 +505,8 @@ async fn json_error_contract() {
         "{body}"
     );
     assert_eq!(
-        body["error"]["details"]["missing"],
-        serde_json::json!(["--title <TITLE>"])
+        body["error"]["details"],
+        serde_json::json!({ "reason": "missing_arguments", "missing": ["--title <TITLE>"] })
     );
     let (_, body) = err(&["--json", "issue", "review", "set", "LLM-1"]);
     let missing = body["error"]["details"]["missing"].to_string();
