@@ -44,9 +44,9 @@ pub async fn run(app: &App, cmd: SettingsCmd) -> CliResult {
                 })?;
                 let n: Vec<f64> = nums
                     .split(',')
-                    .map(|x| x.trim().parse::<f64>())
+                    .map(super::issue::usd)
                     .collect::<Result<_, _>>()
-                    .map_err(|_| CliError::Usage(format!("prices must be numbers: {p:?}")))?;
+                    .map_err(|e| CliError::Usage(format!("bad price: {e} in {p:?}")))?;
                 if n.len() < 2 || n.len() > 5 {
                     return Err(CliError::Usage(format!(
                         "expected 2 to 5 prices, got {}: {p:?}",
@@ -54,16 +54,23 @@ pub async fn run(app: &App, cmd: SettingsCmd) -> CliResult {
                     )));
                 }
                 let at = |i: usize, d: f64| n.get(i).copied().unwrap_or(d);
-                prices.insert(
-                    model.trim().to_string(),
-                    ModelPrice {
-                        input: n[0],
-                        output: n[1],
-                        cache_write_5m: at(2, n[0] * 1.25),
-                        cache_write_1h: at(3, n[0] * 2.0),
-                        cache_read: at(4, n[0] * 0.1),
-                    },
-                );
+                let price = ModelPrice {
+                    input: n[0],
+                    output: n[1],
+                    cache_write_5m: at(2, n[0] * 1.25),
+                    cache_write_1h: at(3, n[0] * 2.0),
+                    cache_read: at(4, n[0] * 0.1),
+                };
+                // A huge input price makes the default cache prices infinite.
+                if [price.cache_write_5m, price.cache_write_1h]
+                    .iter()
+                    .any(|x| !x.is_finite())
+                {
+                    return Err(CliError::Usage(format!(
+                        "the input price is too large for the default cache prices: {p:?}"
+                    )));
+                }
+                prices.insert(model.trim().to_string(), price);
             }
             let model_prices = (!prices.is_empty()).then_some(prices);
             let default_team = default_team.map(|t| {
