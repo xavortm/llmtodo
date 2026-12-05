@@ -107,11 +107,11 @@ fn check_filter(k: &str, v: &str) -> Result<(), String> {
             EXECUTOR_FIELDS.join(", ")
         ));
     }
+    let v = crate::single_line(&format!("executor {k}"), v, crate::MAX_ACTOR_PART)
+        .map_err(|e| e.to_string())?;
     if v.is_empty() {
         return Err(format!("executor field {k:?} has no value"));
     }
-    crate::single_line(&format!("executor {k}"), v, crate::MAX_ACTOR_PART)
-        .map_err(|e| e.to_string())?;
     // Matching ignores case, so the kind check does too.
     if k == "kind" && !EXECUTOR_KINDS.contains(&v.to_ascii_lowercase().as_str()) {
         return Err(format!(

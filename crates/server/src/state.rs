@@ -98,7 +98,7 @@ impl Inner {
     }
 
     /// The actor a request names, from the cache when it was seen before.
-    /// The actor a request names. A read (`store` false) does not store a
+    /// A read (`store` false) does not store a
     /// new one (LLM-854), and an actor not stored yet is not cached.
     async fn resolve_actor(
         &self,
@@ -227,11 +227,12 @@ where
         let mut client = client;
         clean_context(&mut client);
         state.note_request();
-        let read = matches!(
-            parts.method,
-            axum::http::Method::GET | axum::http::Method::HEAD
-        );
-        let actor = state.resolve_actor(&client.actor, !read).await?;
+        // A read route, such as a GET or `POST /v1/issues/query`, stores no
+        // new actor (LLM-854).
+        use llmtodo_api_types::routes as route_table;
+        let write = route_table::Method::parse(parts.method.as_str())
+            .is_some_and(|m| route_table::is_write(m, parts.uri.path()));
+        let actor = state.resolve_actor(&client.actor, write).await?;
         Ok(Ctx { client, actor })
     }
 }

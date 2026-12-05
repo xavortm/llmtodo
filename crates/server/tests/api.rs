@@ -5340,6 +5340,10 @@ async fn reads_store_no_actor_and_executors_are_checked() {
     let me = t.ok(&fresh, "GET", "/v1/actors/me", Value::Null).await;
     assert_eq!(me["name"], "claude-code/brand-new/high", "{me}");
     assert_eq!(me["id"], "00000000-0000-0000-0000-000000000000", "{me}");
+    // A read sent as a POST, such as a query, stores none either.
+    t.ok(&fresh, "POST", "/v1/issues/query", json!({})).await;
+    t.ok(&fresh, "POST", "/v1/issues/query/ids", json!({}))
+        .await;
     let list = t.ok(&o, "GET", "/v1/actors", Value::Null).await;
     assert!(!names(list).contains(&"claude-code/brand-new/high".to_string()));
 
@@ -5356,6 +5360,7 @@ async fn reads_store_no_actor_and_executors_are_checked() {
         json!({ "kind": "alien" }),
         json!({ "kind": "system" }),
         json!({ "model": "" }),
+        json!({ "model": "   " }),
         json!({ "color": "red" }),
         json!({ "model": "a\nb" }),
     ] {
