@@ -346,7 +346,7 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
         // stop at the lock instead of replacing this copy.
         Err(e) if req.force && e.code == ErrorCode::Validation && req.release => {
             return Err(ApiError::validation(format!(
-                "{} Replace it with `llmtodo sync push --force` without --release first, so the lock names this machine",
+                "{}. Without --release: the damaged file's generation is lost, so the lock must name this machine",
                 e.message
             )));
         }
