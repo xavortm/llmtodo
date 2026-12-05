@@ -1534,7 +1534,37 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         )
         .await;
     let mid = m["id"].as_str().unwrap().to_string();
+    let inside = t.issue("Inside", json!({ "project": "dup" })).await;
+    t.ok(
+        &o,
+        "POST",
+        "/v1/documents",
+        json!({ "project": "dup", "title": "Plan", "body": "x" }),
+    )
+    .await;
     t.ok(&o, "DELETE", "/v1/projects/dup", Value::Null).await;
+    // A second delete says it is already in the trash, even when a live
+    // project is named the same: a slug match comes before a name match.
+    t.ok(
+        &o,
+        "POST",
+        "/v1/projects",
+        json!({ "name": "dup", "slug": "other" }),
+    )
+    .await;
+    assert_eq!(
+        t.err(&o, "DELETE", "/v1/projects/dup", Value::Null).await,
+        "validation"
+    );
+    // An issue already in the trashed project still takes other edits,
+    // even when the request names its current project.
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{inside}"),
+        json!({ "project": "dup", "priority": "high" }),
+    )
+    .await;
 
     let (s, v) = t
         .call(&o, "POST", "/v1/projects", json!({ "name": "Dup" }))
@@ -1577,6 +1607,21 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         ),
         ("PATCH", "/v1/projects/dup".into(), json!({ "name": "Y" })),
         (
+            "PATCH",
+            format!("/v1/issues/{inside}"),
+            json!({ "milestone": "M0" }),
+        ),
+        (
+            "PATCH",
+            "/v1/documents/dup%2Fplan".into(),
+            json!({ "title": "Plan 2" }),
+        ),
+        (
+            "POST",
+            "/v1/documents/dup%2Fplan/restore".into(),
+            json!({ "revision": 1 }),
+        ),
+        (
             "POST",
             "/v1/projects/dup/repos".into(),
             json!({ "repo": "o/r" }),
@@ -1604,7 +1649,9 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         .await;
     assert_eq!(slugs(trash), ["dup"]);
     let live = t.ok(&o, "GET", "/v1/projects", Value::Null).await;
-    assert_eq!(slugs(live), ["live"]);
+    let mut live = slugs(live);
+    live.sort();
+    assert_eq!(live, ["live", "other"]);
 
     let p = t
         .ok(&o, "POST", "/v1/projects/dup/restore", Value::Null)

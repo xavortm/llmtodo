@@ -847,10 +847,15 @@ async fn apply_project(
     creating: bool,
 ) -> ApiResult<bool> {
     let new = match p {
-        Some(p) => Some(projects::resolve_live(w.c(), p).await?),
+        Some(p) => Some(projects::resolve(w.c(), p).await?),
         None => None,
     };
     if new.as_ref().map(|p| &p.id) != row.project_id.as_ref() {
+        // A move into a trashed project is refused. Naming the project the
+        // issue already has is not a move (LLM-859).
+        if let Some(p) = &new {
+            super::projects::live(w, &p.id).await?;
+        }
         store::issues::set_project(
             w.c(),
             new.as_ref().map(|p| p.id.clone()),
@@ -879,6 +884,9 @@ async fn apply_milestone(w: &mut Write<'_>, row: &IssueRow, m: Option<&str>) -> 
     let new = match m {
         Some(m) => {
             let ms = projects::resolve_milestone(w.c(), row.project_id.as_deref(), m).await?;
+            if row.milestone_id.as_deref() != Some(ms.id.as_str()) {
+                super::projects::live(w, &ms.project_id).await?;
+            }
             if row.project_id.as_deref() != Some(ms.project_id.as_str()) {
                 return Err(ApiError::validation(format!(
                     "milestone {:?} belongs to project {:?}, not this issue's project",

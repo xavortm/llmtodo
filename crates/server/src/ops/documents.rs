@@ -47,7 +47,7 @@ pub async fn history(c: &mut Conn, r: &str, bodies: bool) -> ApiResult<History> 
 pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String> {
     let ctx = w.ctx;
 
-    let p = projects::resolve_live(w.c(), &req.project).await?;
+    let p = super::projects::live(w, &req.project).await?;
     let title = req.title.trim();
     if title.is_empty() {
         return Err(ApiError::validation("document title is empty"));
@@ -120,6 +120,7 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateDocument) -> ApiResul
             "document is in the trash; restore it first",
         ));
     }
+    super::projects::live(w, &d.project_id).await?;
     let mut changed = false;
     if let Some(title) = req.title.as_deref().map(str::trim) {
         if title.is_empty() {
@@ -193,6 +194,8 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
     let ctx = w.ctx;
 
     let d = documents::resolve(w.c(), r).await?;
+    // A document comes back, or changes, only in a live project (LLM-859).
+    super::projects::live(w, &d.project_id).await?;
     match req.revision {
         None => {
             if d.deleted_at.is_none() {

@@ -36,7 +36,8 @@ pub fn slugify(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// Resolves a slug, ID or name. Trashed projects resolve too.
+/// Resolves a slug, ID or name: an ID match first, then a slug, then a live
+/// project before a trashed one. Trashed projects resolve too.
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     resolve_preferring(conn, r, false).await
 }
@@ -45,19 +46,26 @@ pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
 /// with `trashed: true`, as for issues (LLM-859).
 pub async fn resolve_live(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     let p = resolve(conn, r).await?;
-    if p.deleted_at.is_some() {
-        let r = r.trim();
-        return Err(ApiError::not_found("project", r)
-            .with_details(serde_json::json!({ "kind": "project", "ref": r, "trashed": true }))
-            .with_message(format!(
-                "project {} is in the trash: restore it with `llmtodo project restore {}` first",
-                p.slug, p.slug
-            )));
-    }
+    refuse_trashed(&p)?;
     Ok(p)
 }
 
-/// Resolves a project to restore: a trashed one before a live one.
+/// Refuses a write into a trashed project with not_found and `trashed:
+/// true`, as for issues (LLM-859).
+pub fn refuse_trashed(p: &ProjectRow) -> ApiResult<()> {
+    if p.deleted_at.is_none() {
+        return Ok(());
+    }
+    Err(ApiError::not_found("project", &p.slug)
+        .with_details(serde_json::json!({ "kind": "project", "ref": p.slug, "trashed": true }))
+        .with_message(format!(
+            "project {} is in the trash: restore it with `llmtodo project restore {}` first",
+            p.slug, p.slug
+        )))
+}
+
+/// Resolves a project to restore: a trashed one before a live one when a
+/// name matches both.
 pub async fn resolve_trashed(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     resolve_preferring(conn, r, true).await
 }
@@ -65,13 +73,14 @@ pub async fn resolve_trashed(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> 
 async fn resolve_preferring(conn: &mut Conn, r: &str, trashed: bool) -> ApiResult<ProjectRow> {
     let r = r.trim();
     backend::query_as::<ProjectRow>(crate::sql!(
-        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY (CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END) = ? DESC, (id = ?) DESC LIMIT 1"
+        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY (id = ?) DESC, (slug = ? COLLATE NOCASE) DESC, (CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END) = ? DESC LIMIT 1"
     ))
     .bind(r)
     .bind(r)
     .bind(r)
-    .bind(trashed)
     .bind(r)
+    .bind(r)
+    .bind(trashed)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| ApiError::not_found("project", r))

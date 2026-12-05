@@ -27,7 +27,8 @@ pub async fn repos(
 ) -> ApiResult<Vec<(String, String, Option<String>, Option<String>)>> {
     Ok(
         backend::query_as::<(String, String, Option<String>, Option<String>)>(
-            "SELECT project_id, repo, etag, last_polled_at FROM project_repos ORDER BY repo",
+            // A trashed project's repos are not polled (LLM-859).
+            "SELECT r.project_id, r.repo, r.etag, r.last_polled_at FROM project_repos r JOIN projects p ON p.id = r.project_id WHERE p.deleted_at IS NULL ORDER BY r.repo",
         )
         .fetch_all(&mut *c)
         .await?,

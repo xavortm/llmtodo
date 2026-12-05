@@ -90,6 +90,17 @@ async fn set_color(w: &mut Write<'_>, id: &str, old: Option<&str>, color: &str) 
     .await
 }
 
+/// Resolves a project that a write goes into, and refuses a trashed one
+/// (LLM-859). An offline change replays even when the project was trashed
+/// meanwhile, as an offline edit to a trashed issue does (LLM-471).
+pub(crate) async fn live(w: &mut Write<'_>, r: &str) -> ApiResult<projects::ProjectRow> {
+    let p = projects::resolve(w.c(), r).await?;
+    if !crate::offline::replaying() {
+        projects::refuse_trashed(&p)?;
+    }
+    Ok(p)
+}
+
 /// A trashed project keeps its slug, so a new one cannot take it. The
 /// error says how to get it back (LLM-859). Checked before the write, since
 /// Postgres reads nothing more in a transaction after a failed statement.
@@ -163,7 +174,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
 }
 
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult<String> {
-    let p = projects::resolve_live(w.c(), r).await?;
+    let p = live(w, r).await?;
     if let Some(name) = req.name.as_deref().map(str::trim) {
         if name.is_empty() {
             return Err(ApiError::validation("project name is empty"));
@@ -298,7 +309,13 @@ pub async fn set_order(w: &mut Write<'_>, req: ProjectOrder) -> ApiResult<()> {
 }
 
 pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
-    let p = projects::resolve_live(w.c(), r).await?;
+    let p = projects::resolve(w.c(), r).await?;
+    if p.deleted_at.is_some() {
+        return Err(ApiError::validation(format!(
+            "project {} is already in the trash",
+            p.slug
+        )));
+    }
     store::projects::trash(w.c(), &p.id).await?;
     w.event(
         EntityType::Project,
@@ -336,7 +353,7 @@ pub async fn restore(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
 }
 
 pub async fn link_repo(w: &mut Write<'_>, r: &str, req: RepoLink) -> ApiResult<String> {
-    let p = projects::resolve_live(w.c(), r).await?;
+    let p = live(w, r).await?;
     let repo = check_repo(&req.repo)?;
     store::projects::link_repo(w.c(), &p.id, &repo).await?;
     w.event(
@@ -353,7 +370,7 @@ pub async fn link_repo(w: &mut Write<'_>, r: &str, req: RepoLink) -> ApiResult<S
 }
 
 pub async fn unlink_repo(w: &mut Write<'_>, r: &str, owner: &str, name: &str) -> ApiResult<String> {
-    let p = projects::resolve_live(w.c(), r).await?;
+    let p = live(w, r).await?;
     let repo = check_repo(&format!("{owner}/{name}"))?;
     let n = store::projects::unlink_repo(w.c(), &p.id, &repo)
         .await?
@@ -379,7 +396,7 @@ pub async fn create_milestone(
     r: &str,
     req: CreateMilestone,
 ) -> ApiResult<String> {
-    let p = projects::resolve_live(w.c(), r).await?;
+    let p = live(w, r).await?;
     let name = req.name.trim();
     if name.is_empty() {
         return Err(ApiError::validation("milestone name is empty"));
@@ -415,7 +432,7 @@ pub async fn create_milestone(
 
 pub async fn update_milestone(w: &mut Write<'_>, id: &str, req: UpdateMilestone) -> ApiResult<()> {
     let m = projects::milestone_by_id(w.c(), id).await?;
-    projects::resolve_live(w.c(), &m.project_id).await?;
+    live(w, &m.project_id).await?;
     if let Some(name) = req.name.as_deref().map(str::trim) {
         if name.is_empty() {
             return Err(ApiError::validation("milestone name is empty"));
@@ -452,7 +469,7 @@ pub async fn update_milestone(w: &mut Write<'_>, id: &str, req: UpdateMilestone)
 
 pub async fn delete_milestone(w: &mut Write<'_>, id: &str) -> ApiResult<()> {
     let m = projects::milestone_by_id(w.c(), id).await?;
-    projects::resolve_live(w.c(), &m.project_id).await?;
+    live(w, &m.project_id).await?;
     store::projects::delete_milestone(w.c(), id).await?;
     w.event(
         EntityType::Milestone,
