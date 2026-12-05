@@ -140,6 +140,7 @@ Create an issue
 - `--blocks <blocks>` (repeatable)
 - `--blocked-by <blocked_by>` (repeatable)
 - `--related <related>` (repeatable)
+- `--duplicate-of <duplicate_of>`: The original of this issue. The server adds a duplicate relation to it, which moves the new issue to the team's Duplicate status when the team has one. `--status Duplicate` needs this flag
 - `--estimate-minutes <estimate_minutes>`: Estimated agent working time in minutes. A claim needs this
 - `--estimate-cost <estimate_cost>`: Estimated token cost in USD. A claim needs this
 
@@ -454,7 +455,7 @@ Delete a status no issue uses and that is not the team's PR-open or PR-merged st
 
 ### `llmtodo project list`
 
-- `--trashed` (one of: true, false)
+- `--trashed` (one of: true, false): List the projects in the trash instead of the live ones
 
 ### `llmtodo project view`
 
@@ -498,6 +499,12 @@ Set the order of projects, as the app's sidebar shows them. The listed ones come
 ### `llmtodo project delete`
 
 Move a project to the trash
+
+- `<project>`
+
+### `llmtodo project restore`
+
+Take a project out of the trash
 
 - `<project>`
 
@@ -890,6 +897,7 @@ Send a raw API request, such as `llmtodo api GET /v1/teams`
 | GET | `/v1/projects/{project}` | `project view` | Read one project |
 | PATCH | `/v1/projects/{project}` | `project update` | Change a project |
 | DELETE | `/v1/projects/{project}` | `project delete` | Move a project to the trash |
+| POST | `/v1/projects/{project}/restore` | `project restore` | Take a project out of the trash |
 | POST | `/v1/projects/{project}/repos` | `project link-repo` | Link a GitHub repo to a project |
 | DELETE | `/v1/projects/{project}/repos/{owner}/{name}` | `project unlink-repo` | Unlink a GitHub repo |
 | GET | `/v1/projects/{project}/milestones` | `milestone list` | List a project's milestones |

@@ -215,6 +215,8 @@ async fn every_route_is_called_by_its_command() {
     );
     h.run("doc delete", &["doc", "delete", "plan"]);
     h.run("project delete", &["project", "delete", "alpha"]);
+    h.run("project restore", &["project", "restore", "alpha"]);
+    h.run("project delete", &["project", "delete", "alpha"]);
 
     h.run(
         "issue create",

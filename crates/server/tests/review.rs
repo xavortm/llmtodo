@@ -234,6 +234,10 @@ async fn user_review_needs_a_review_section() {
         )
         .await;
     assert_eq!(e["details"]["reason"], "review_section_missing");
+    // LLM-862: the hint names no key, since the issue has none yet.
+    let m = e["message"].as_str().unwrap();
+    assert!(m.contains("review set <KEY>"), "{m}");
+    assert!(!m.contains("review set The new issue"), "{m}");
 
     // One update can add the section and move the issue. It then waits on
     // the owner.

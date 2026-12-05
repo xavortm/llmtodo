@@ -158,9 +158,24 @@ pub async fn create(
         },
     };
     if status.review
-        && let Some(e) = super::reviews::section_missing("The new issue", &req.description)
+        && let Some(e) = super::reviews::section_missing(None, &req.description)
     {
         return Err(e);
+    }
+    // The same rule as a status change (LLM-862): a duplicate names its
+    // original. The relation is added below, after the insert.
+    // A create queued offline before this rule still replays.
+    if is_duplicate_status(&status)
+        && !crate::offline::replaying()
+        && req
+            .relations
+            .get(&RelationInput::Duplicate)
+            .is_none_or(|keys| keys.iter().all(|k| k.trim().is_empty()))
+    {
+        return Err(ApiError::validation(
+            "The new issue cannot start as a duplicate without its original. Send a duplicate relation with it (`--duplicate-of <KEY>` in the CLI), or create it in another status first, then run `llmtodo issue relation add <NEW KEY> duplicate <KEY>`",
+        )
+        .with_details(json!({ "reason": "duplicate_original_missing" })));
     }
     let number: i64 = match forced_number {
         Some(n) => {
@@ -278,7 +293,12 @@ pub async fn create(
         project: Change::text(req.project),
         milestone: Change::text(req.milestone),
         parent: Change::text(req.parent),
-        waiting_on: req.waiting_on.map_or(Change::Keep, Change::Set),
+        // A finished issue waits on no one, as on a status change.
+        waiting_on: match req.waiting_on {
+            Some(_) if !status.kind().is_open() => Change::Keep,
+            Some(wo) => Change::Set(wo),
+            None => Change::Keep,
+        },
         estimate_minutes: req.estimate_minutes,
         estimate_cost_usd: req.estimate_cost_usd,
         ..Default::default()
@@ -875,6 +895,13 @@ async fn apply_project(
         None => None,
     };
     if new.as_ref().map(|p| &p.id) != row.project_id.as_ref() {
+        // A move into a trashed project is refused. Naming the project the
+        // issue already has is not a move (LLM-859).
+        if let Some(p) = &new
+            && !crate::offline::replaying()
+        {
+            super::projects::refuse_trashed(p)?;
+        }
         store::issues::set_project(
             w.c(),
             new.as_ref().map(|p| p.id.clone()),
@@ -914,6 +941,10 @@ async fn apply_milestone(w: &mut Write<'_>, row: &IssueRow, m: Option<&str>) -> 
         None => None,
     };
     if new.as_ref().map(|m| &m.id) != row.milestone_id.as_ref() {
+        // A milestone change in a trashed project is refused (LLM-859).
+        if let Some(p) = &row.project_id {
+            super::projects::live(w, p).await?;
+        }
         store::issues::set_milestone(w.c(), new.as_ref().map(|m| m.id.clone()), &row.id).await?;
         w.event(
             EntityType::Issue,
@@ -1082,7 +1113,7 @@ pub(super) async fn set_assignee(
 }
 
 pub(super) fn is_duplicate_status(s: &teams::StatusRow) -> bool {
-    s.name.eq_ignore_ascii_case("duplicate")
+    llmtodo_core::is_duplicate_status_name(&s.name)
 }
 
 pub(crate) async fn set_status(
@@ -1125,12 +1156,13 @@ async fn set_status_from(
             return Err(ApiError::validation(format!(
                 "{} needs a duplicate relation to the original first: `llmtodo issue relation add {} duplicate <KEY>`",
                 row.key, row.key
-            )));
+            ))
+            .with_details(json!({ "reason": "duplicate_original_missing" })));
         }
     }
     if status.review {
         let description = store::issues::description(w.c(), &row.id).await?;
-        if let Some(e) = super::reviews::section_missing(&row.key, &description) {
+        if let Some(e) = super::reviews::section_missing(Some(&row.key), &description) {
             return Err(e);
         }
     }

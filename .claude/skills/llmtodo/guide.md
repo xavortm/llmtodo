@@ -338,6 +338,8 @@ Pass `-w agent` when the ticket is ready for an agent to pick up. Leave it out f
 
 `--for` sets the wanted executor, such as `kind=agent`, `model=opus-5.5,effort=high` or `kind=human`.
 
+To record a duplicate, pass `--duplicate-of ABC-9`. The server adds the duplicate relation, which moves the new issue to Duplicate. The Duplicate status needs the original, so `--status Duplicate` without `--duplicate-of` is refused with exit code 6.
+
 ## The work log
 
 Every write you make adds your session to the ticket's work log: harness, model, effort, branch, worktree, terminal pane and commits. You do not need a flag for it. Add a note or a link to your session:

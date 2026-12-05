@@ -1404,6 +1404,55 @@ async fn relations_cycles_and_duplicates() {
     assert_eq!(v["status"]["name"], "Duplicate");
     assert_eq!(v["relations"][0]["direction"], "duplicate");
 
+    // LLM-862: create follows the same rule, and takes the original.
+    let (code, body) = t
+        .call(
+            &owner(),
+            "POST",
+            "/v1/issues",
+            json!({ "title": "A once more", "status": "Duplicate" }),
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--duplicate-of <KEY>"),
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"]["reason"],
+        "duplicate_original_missing"
+    );
+    // A blank original is no original.
+    let (code, body) = t
+        .call(
+            &owner(),
+            "POST",
+            "/v1/issues",
+            json!({ "title": "A once more", "status": "Duplicate", "relations": { "duplicate": [" "] } }),
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(
+        body["error"]["details"]["reason"],
+        "duplicate_original_missing"
+    );
+    // A finished issue waits on no one, also when it is created finished.
+    let e = t
+        .issue(
+            "A once more",
+            json!({ "status": "Duplicate", "relations": { "duplicate": [a] }, "waiting_on": "owner" }),
+        )
+        .await;
+    let v = t
+        .ok(&owner(), "GET", &format!("/v1/issues/{e}"), json!(null))
+        .await;
+    assert_eq!(v["status"]["name"], "Duplicate");
+    assert_eq!(v["relations"][0]["direction"], "duplicate");
+    assert_eq!(v["waiting_on"], serde_json::Value::Null);
+
     let v = t
         .ok(
             &owner(),
@@ -1721,6 +1770,193 @@ async fn activity_catch_up() {
         .collect();
     assert_eq!(fields, ["created", "created"]);
     assert_eq!(page["reload"], false);
+    t.stop().await;
+}
+
+/// LLM-859: a trashed project takes no writes, keeps its slug with an error
+/// that says how to restore it, and comes back with restore. A trashed
+/// document keeps its slug the same way. `trashed` lists only the trash.
+#[tokio::test]
+async fn trashed_projects_refuse_writes_and_keep_their_slug() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(&o, "POST", "/v1/projects", json!({ "name": "Live" }))
+        .await;
+    let dup = t
+        .ok(&o, "POST", "/v1/projects", json!({ "name": "Dup" }))
+        .await;
+    let did = dup["id"].as_str().unwrap().to_string();
+    let m = t
+        .ok(
+            &o,
+            "POST",
+            "/v1/projects/dup/milestones",
+            json!({ "name": "M0" }),
+        )
+        .await;
+    let mid = m["id"].as_str().unwrap().to_string();
+    let inside = t.issue("Inside", json!({ "project": "dup" })).await;
+    let with_m = t
+        .issue("With M0", json!({ "project": "dup", "milestone": "M0" }))
+        .await;
+    t.ok(
+        &o,
+        "POST",
+        "/v1/documents",
+        json!({ "project": "dup", "title": "Plan", "body": "x" }),
+    )
+    .await;
+    t.ok(&o, "DELETE", "/v1/projects/dup", Value::Null).await;
+    // A second delete succeeds and changes nothing, so a retry is safe.
+    t.ok(&o, "DELETE", &format!("/v1/projects/{did}"), Value::Null)
+        .await;
+    // A live project named like the trashed one's slug wins over it.
+    t.ok(
+        &o,
+        "POST",
+        "/v1/projects",
+        json!({ "name": "dup", "slug": "other" }),
+    )
+    .await;
+    let v = t.ok(&o, "GET", "/v1/projects/dup", Value::Null).await;
+    assert_eq!(v["slug"], "other", "{v}");
+    // An issue already in the trashed project still takes other edits,
+    // even when the request names its current project.
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{inside}"),
+        json!({ "project": did, "priority": "high" }),
+    )
+    .await;
+
+    let (s, v) = t
+        .call(&o, "POST", "/v1/projects", json!({ "name": "Dup" }))
+        .await;
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["error"]["details"]["trashed"], true, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("llmtodo project restore dup"), "{msg}");
+    let (s, v) = t
+        .call(&o, "PATCH", "/v1/projects/live", json!({ "slug": "dup" }))
+        .await;
+    assert_eq!(
+        (s, &v["error"]["details"]["trashed"]),
+        (409, &json!(true)),
+        "{v}"
+    );
+
+    // A write that names "dup" goes into the same live project.
+    let x = t.issue("x", json!({ "project": "dup" })).await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{x}"), Value::Null)
+        .await;
+    assert_eq!(v["project"], "other", "{v}");
+
+    // Writes into the trashed project are refused as not found.
+    let writes = [
+        (
+            "POST",
+            "/v1/issues".to_string(),
+            json!({ "title": "x", "project": did }),
+        ),
+        (
+            "POST",
+            format!("/v1/projects/{did}/milestones"),
+            json!({ "name": "M" }),
+        ),
+        (
+            "PATCH",
+            format!("/v1/milestones/{mid}"),
+            json!({ "name": "M1" }),
+        ),
+        ("DELETE", format!("/v1/milestones/{mid}"), Value::Null),
+        (
+            "POST",
+            "/v1/documents".into(),
+            json!({ "project": did, "title": "D", "body": "x" }),
+        ),
+        (
+            "PATCH",
+            format!("/v1/projects/{did}"),
+            json!({ "name": "Y" }),
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{inside}"),
+            json!({ "milestone": "M0" }),
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{with_m}"),
+            json!({ "milestone": "" }),
+        ),
+        (
+            "PATCH",
+            "/v1/documents/dup%2Fplan".into(),
+            json!({ "title": "Plan 2" }),
+        ),
+        (
+            "POST",
+            "/v1/documents/dup%2Fplan/restore".into(),
+            json!({ "revision": 1 }),
+        ),
+        (
+            "POST",
+            format!("/v1/projects/{did}/repos"),
+            json!({ "repo": "o/r" }),
+        ),
+    ];
+    for (method, path, body) in writes {
+        let (s, v) = t.call(&o, method, &path, body).await;
+        assert_eq!(s, 404, "{method} {path}: {v}");
+        assert_eq!(
+            v["error"]["details"]["trashed"], true,
+            "{method} {path}: {v}"
+        );
+    }
+
+    // The trash lists only trashed projects, and the default only live ones.
+    let slugs = |v: Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["slug"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let trash = t
+        .ok(&o, "GET", "/v1/projects?trashed=true", Value::Null)
+        .await;
+    assert_eq!(slugs(trash), ["dup"]);
+    let live = t.ok(&o, "GET", "/v1/projects", Value::Null).await;
+    let mut live = slugs(live);
+    live.sort();
+    assert_eq!(live, ["live", "other"]);
+
+    let p = t
+        .ok(&o, "POST", "/v1/projects/dup/restore", Value::Null)
+        .await;
+    assert_eq!(p["deleted_at"], Value::Null);
+    // A restored project goes after the live ones, as a new one does.
+    let live = t.ok(&o, "GET", "/v1/projects", Value::Null).await;
+    assert_eq!(slugs(live).last().map(String::as_str), Some("dup"));
+    assert_eq!(
+        t.err(&o, "POST", "/v1/projects/dup/restore", Value::Null)
+            .await,
+        "validation"
+    );
+    t.issue("x", json!({ "project": "dup" })).await;
+
+    // A trashed document holds its slug too.
+    let doc = json!({ "project": "live", "title": "Spec", "body": "a" });
+    t.ok(&o, "POST", "/v1/documents", doc.clone()).await;
+    t.ok(&o, "DELETE", "/v1/documents/live%2Fspec", Value::Null)
+        .await;
+    let (s, v) = t.call(&o, "POST", "/v1/documents", doc).await;
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["error"]["details"]["trashed"], true, "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("llmtodo doc restore live/spec"), "{msg}");
     t.stop().await;
 }
 
