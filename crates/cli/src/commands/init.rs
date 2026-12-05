@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::commands::skill;
 use crate::context::{RepoConfig, git_root};
-use crate::output::ehprintln;
+use crate::output::{ehprintln, err};
 use crate::{App, CliError, CliResult};
 use llmtodo_client::git::main_checkout_root;
 
@@ -57,7 +57,7 @@ struct FileConfig<'a> {
 
 /// Reads one line from the terminal, after a prompt on stderr.
 fn ask(question: &str) -> CliResult<String> {
-    eprint!("{} ", crate::output::safe(question));
+    err!("{} ", crate::output::safe(question));
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;

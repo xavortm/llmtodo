@@ -2,8 +2,9 @@
 //!
 //! Every `--human` printer sends stored text through [`safe`] or
 //! [`safe_text`], or prints with [`hprintln!`] and [`ehprintln!`], so a title
-//! with terminal escapes cannot change the terminal (LLM-848). JSON output
-//! keeps the text as it is: serde escapes control characters there.
+//! with terminal escapes cannot change the terminal (LLM-848). Pretty JSON
+//! for a person goes through [`safe_text`] too, since serde escapes only
+//! U+0000 to U+001F. JSON for a program keeps the text as it is.
 
 use std::borrow::Cow;
 use std::io::IsTerminal;
@@ -11,23 +12,109 @@ use std::io::IsTerminal;
 use llmtodo_api_types::{DepNode, Issue, IssueDetail, RelationSource, format_active_time};
 use serde_json::{Map, Value};
 
-/// `println!` for `--human` output: escapes control characters in the line,
+/// Whether errors print as JSON bodies. `main` sets it once the flags are
+/// read, so a failed stdout write can report its error in the same shape.
+static JSON_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the shape of the error that [`write_stdout`] prints.
+pub fn set_json_errors(json: bool) {
+    JSON_ERRORS.store(json, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Writes text to stdout. Every text write of the CLI goes through here, by
+/// [`outln!`] and [`out!`] (LLM-839), and clippy refuses `println!`. Only
+/// `file get` writes its bytes itself, because a file cut short by a closed
+/// pipe is a failure.
+///
+/// `println!` panics when the reader closed the pipe early, as `| head`
+/// does. Here a closed pipe ends the run quietly with exit code 0: the
+/// reader took what it wanted. Any other write error, such as a full disk,
+/// ends the run with exit code 1 and the error on stderr.
+pub fn write_stdout(bytes: &[u8]) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let message = format!("cannot write to stdout: {e}");
+        if JSON_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
+            write_stderr(
+                format!(
+                    "{}\n",
+                    crate::error_body(llmtodo_api_types::ErrorCode::Internal, &message)
+                )
+                .as_bytes(),
+            );
+        } else {
+            write_stderr(format!("error: {message}\n").as_bytes());
+        }
+        std::process::exit(llmtodo_api_types::ErrorCode::Internal.exit_code());
+    }
+}
+
+/// Writes to stderr, and ignores a failure. `eprintln!` panics when stderr
+/// is a closed pipe, as in `2>&1 | head`, and stderr has no better place to
+/// report its own failure.
+pub fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(bytes).and_then(|()| stderr.flush());
+}
+
+/// `print!` that ends the run quietly on a closed pipe. See [`write_stdout`].
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::output::write_stdout(format!($($arg)*).as_bytes())
+    };
+}
+
+/// `println!` that ends the run quietly on a closed pipe. See
+/// [`write_stdout`].
+macro_rules! outln {
+    () => {
+        $crate::output::write_stdout(b"\n")
+    };
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::output::write_stdout(line.as_bytes())
+    }};
+}
+
+/// `eprint!` that never panics. See [`write_stderr`].
+macro_rules! err {
+    ($($arg:tt)*) => {
+        $crate::output::write_stderr(format!($($arg)*).as_bytes())
+    };
+}
+
+/// `eprintln!` that never panics. See [`write_stderr`].
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::output::write_stderr(line.as_bytes())
+    }};
+}
+
+pub(crate) use {err, errln, out, outln};
+
+/// [`outln!`] for `--human` output: escapes control characters in the line,
 /// but keeps newlines and tabs.
 macro_rules! hprintln {
     ($($arg:tt)*) => {
-        println!("{}", $crate::output::safe_text(&format!($($arg)*)))
+        $crate::output::outln!("{}", $crate::output::safe_text(&format!($($arg)*)))
     };
 }
 
-/// `eprintln!` with the same escaping as [`hprintln!`], for notes and
+/// [`errln!`] with the same escaping as [`hprintln!`], for notes and
 /// warnings that name stored text.
 macro_rules! ehprintln {
     ($($arg:tt)*) => {
-        eprintln!("{}", $crate::output::safe_text(&format!($($arg)*)))
+        $crate::output::errln!("{}", $crate::output::safe_text(&format!($($arg)*)))
     };
 }
-
-pub(crate) use {ehprintln, hprintln};
 
 /// Escapes every control character, newlines included, so the text stays on
 /// one line: ESC prints as `\u{1b}` and a newline as `\n`. Bidi overrides
@@ -43,10 +130,20 @@ pub fn safe_text(s: &str) -> Cow<'_, str> {
     escape(s, true)
 }
 
-/// Characters a terminal acts on or that reorder or break the shown text.
+/// Characters a terminal acts on, or that reorder or break the shown text:
+/// controls, bidi marks, overrides and isolates, and line separators.
 fn unsafe_char(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
 }
 
 fn escape(s: &str, multiline: bool) -> Cow<'_, str> {
@@ -66,6 +163,8 @@ fn escape(s: &str, multiline: bool) -> Cow<'_, str> {
     }
     out.map_or(Cow::Borrowed(s), Cow::Owned)
 }
+
+pub(crate) use {ehprintln, hprintln};
 
 #[derive(Debug, Clone)]
 pub struct Out {
@@ -114,9 +213,9 @@ impl Out {
     pub fn value(&self, v: Value) {
         let v = self.filter(v);
         if self.json {
-            println!("{}", serde_json::to_string(&v).unwrap_or_default());
+            outln!("{}", serde_json::to_string(&v).unwrap_or_default());
         } else {
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            hprintln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         }
     }
 
@@ -433,7 +532,7 @@ pub fn table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
                 s.push_str(&format!("{c:<w$}  ", w = widths[i]));
             }
         }
-        println!("{}", s.trim_end());
+        outln!("{}", s.trim_end());
     };
     line(headers.to_vec());
     for r in &rows {
@@ -472,5 +571,6 @@ mod tests {
         assert_eq!(safe_text("a\r\nb\rc"), "a\r\nb\\rc", "CRLF stays");
         assert_eq!(safe("a\r\n"), "a\\r\\n");
         assert_eq!(safe("x\u{202e}y\u{2028}"), "x\\u{202e}y\\u{2028}");
+        assert_eq!(safe("a\u{200f}b"), "a\\u{200f}b");
     }
 }
