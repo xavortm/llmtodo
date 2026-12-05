@@ -680,6 +680,21 @@ impl<'a> Write<'a> {
     }
 
     pub async fn commit(mut self) -> ApiResult<()> {
+        // A detected agent that acts as a human leaves a mark on each issue
+        // it changed (LLM-855).
+        if let Some(harness) = self.ctx.client.actor_override.clone() {
+            for id in self.touched.clone() {
+                self.event(
+                    EntityType::Issue,
+                    &id,
+                    Some(&id),
+                    ActivityField::ActorOverride,
+                    None,
+                    Some(serde_json::json!(harness)),
+                )
+                .await?;
+            }
+        }
         // The statements that end every write. On Postgres the ones that
         // need nothing back run as one statement with the activity insert
         // and the notice, so they cost one round trip (LLM-469). SQLite

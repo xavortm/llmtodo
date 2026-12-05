@@ -279,6 +279,44 @@ async fn repo_human_actor_does_not_hide_an_agent() {
     t.stop().await;
 }
 
+/// LLM-855: a detected agent harness may still act as a human through
+/// `LLMTODO_ACTOR`, but the issue's activity records the override. A call
+/// with no harness leaves no such mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_human_actor_inside_an_agent_harness_is_logged() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Work"]);
+    for (title, harness) in [
+        ("Owner edit", Some("ANTIGRAVITY_AGENT")),
+        ("Plain edit", None),
+    ] {
+        let mut c = t.cmd("s2", &["--json", "issue", "update", "ABC-1", "-t", title]);
+        c.env("LLMTODO_ACTOR", "human");
+        if let Some(var) = harness {
+            c.env(var, "1");
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let v = t.json("s1", &["--json", "activity", "--issue", "ABC-1"]);
+    let marks: Vec<&Value> = v["events"]
+        .as_array()
+        .or(v.as_array())
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override")
+        .collect();
+    assert_eq!(marks.len(), 1, "{v}");
+    assert_eq!(marks[0]["new"], "antigravity", "{v}");
+    assert_eq!(marks[0]["actor"]["is_owner"], true, "{v}");
+    t.stop().await;
+}
+
 /// agy (Antigravity) sets `ANTIGRAVITY_*` for its shell commands. Started
 /// from a Claude Code shell, it also inherits Claude's variables. The call
 /// is still agy's: an agent with harness `antigravity`, whose session is

@@ -171,6 +171,12 @@ pub struct ClientContext {
     /// The server gives what is new to the ticket being written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_seconds: Option<u64>,
+    /// The agent harness the client detected, such as `claude-code`, when
+    /// `LLMTODO_ACTOR` still names a human. The call acts as that human,
+    /// and the server records an `actor_override` event on each issue it
+    /// changes (LLM-855).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

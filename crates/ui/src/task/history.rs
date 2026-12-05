@@ -91,6 +91,9 @@ fn what(e: &ActivityEvent) -> String {
         ActivityField::CommentAdded => "added a comment".into(),
         ActivityField::Attached => format!("attached {}", value(new)),
         ActivityField::Claimed => "claimed it".into(),
+        ActivityField::ActorOverride => {
+            format!("acted as a person from an agent harness ({})", value(new))
+        }
         ActivityField::EstimateReason => {
             format!("gave a reason for the estimate change: {}", value(new))
         }

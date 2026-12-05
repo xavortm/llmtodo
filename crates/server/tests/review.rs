@@ -1088,8 +1088,62 @@ async fn only_the_owner_approves() {
     assert_eq!(v["error"]["details"]["reason"], "owner_only", "{v}");
     let (_, v) = t.answer(&k, "pass", "").await;
     assert_eq!(v["error"]["details"]["reason"], "not_agent_review", "{v}");
-    let (s, _) = t.answer(&k, "approved", "").await;
-    assert!(s < 300);
+    // LLM-855: another human, such as `LLMTODO_ACTOR=human:Mallory`, cannot
+    // approve either: only the owner can.
+    let mallory = ClientContext {
+        actor: ActorInput {
+            kind: ActorKind::Human,
+            name: Some("Mallory".into()),
+            harness: None,
+            model: None,
+            effort: None,
+        },
+        session_id: Some("mallory".into()),
+        ..Default::default()
+    };
+    let review = format!("/v1/issues/{k}/review");
+    let (s, v) = t
+        .call(
+            &mallory,
+            "POST",
+            &review,
+            json!({ "verdict": "approved", "feedback": "" }),
+        )
+        .await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["error"]["details"]["reason"], "owner_only", "{v}");
+    // An agent harness that names the owner still approves, and the
+    // activity log records the override.
+    let overridden = ClientContext {
+        actor_override: Some("claude-code".into()),
+        ..owner()
+    };
+    let (s, v) = t
+        .call(
+            &overridden,
+            "POST",
+            &review,
+            json!({ "verdict": "approved", "feedback": "" }),
+        )
+        .await;
+    assert!(s < 300, "{v}");
+    let page = t
+        .ok(
+            &owner(),
+            "GET",
+            &format!("/v1/activity?issue={k}"),
+            json!(null),
+        )
+        .await;
+    let marks: Vec<&Value> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override")
+        .collect();
+    assert_eq!(marks.len(), 1, "{page}");
+    assert_eq!(marks[0]["new"], "claude-code", "{page}");
+    assert_eq!(marks[0]["actor"]["is_owner"], true, "{page}");
     t.stop().await;
 }
 

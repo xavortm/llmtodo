@@ -162,8 +162,15 @@ pub fn detect(
     });
 
     let repo_actor = repo_actor.map(parse_actor).transpose()?;
+    // A detected agent may still act as a human through `LLMTODO_ACTOR`,
+    // and the server logs it as an override (LLM-855).
+    let mut actor_override = None;
     let mut actor = if let Some(a) = env("LLMTODO_ACTOR") {
-        parse_actor(&a)?
+        let a = parse_actor(&a)?;
+        if detected_agent && a.kind == ActorKind::Human {
+            actor_override = Some(harness_name.clone().unwrap_or_else(|| "agent".to_string()));
+        }
+        a
     } else if let Some(a) = repo_actor.filter(|a| !detected_agent || a.kind == ActorKind::Agent) {
         a
     } else if detected_agent {
@@ -240,6 +247,7 @@ pub fn detect(
         client_version: Some(VERSION.to_string()),
         usage: None,
         active_seconds: None,
+        actor_override,
     };
     // Usage is read later, and only for writes: see `usage_source`.
     let usage_transcript = transcript
