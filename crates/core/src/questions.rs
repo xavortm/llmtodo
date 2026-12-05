@@ -550,7 +550,7 @@ fn write_answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError>
         && crate::markdown::leaves_fence_open(&src[start..span.end])
     {
         return Err(PatchError::Structure(format!(
-            "Q{number}'s earlier answer leaves a code fence open, so a new answer would drop the text after it. Fix the description first"
+            "Q{number}'s earlier answer leaves a code fence open, so changing that answer would drop the text after it. Fix the description first"
         )));
     }
     let text = span.q.answer_text(answer);

@@ -117,8 +117,9 @@ pub enum IssueCmd {
         key: String,
         /// `Q1`, or just `1`.
         id: String,
-        /// The answer. It may run over several lines, but outside a code
-        /// fence no line may be a `### Q<n>.` heading or a `+++` or `+++
+        /// The answer. A one-line answer stays on the answer line. A longer
+        /// answer starts on the next line, and outside a code fence none of
+        /// its lines may be a `### Q<n>.` heading or a `+++` or `+++
         /// Title` line, no code fence may stay open, and the answer may not
         /// hold a lone carriage return (`\r`). An empty answer fails: `issue
         /// undo-answer` opens an answered question again.

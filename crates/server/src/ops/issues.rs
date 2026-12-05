@@ -311,7 +311,7 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateIssue) -> ApiResult<S
         .any(|p| matches!(p, Patch::AnswerQuestion { answer, .. } if answer.trim().is_empty()));
     if empty_answer && !replaying {
         return Err(ApiError::validation(
-            "an answer needs text. To open an answered question again, run `llmtodo issue undo-answer`",
+            "an answer needs text. To open an answered question again, run `llmtodo issue undo-answer` as the actor who answered, before anyone else writes to the issue, or edit the description",
         ));
     }
     apply_fields(w, &row, req, false).await?;
