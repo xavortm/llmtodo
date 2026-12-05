@@ -89,6 +89,18 @@ pub async fn search_documents(
     Ok(b.build_query_as::<DocRow>().fetch_all(&mut *conn).await?)
 }
 
+/// True when a trashed document in the project holds `slug` (LLM-859).
+pub async fn trashed_with_slug(conn: &mut Conn, project_id: &str, slug: &str) -> ApiResult<bool> {
+    Ok(backend::query_scalar::<i64>(
+        "SELECT count(*) FROM documents WHERE project_id = ? AND slug = ? AND deleted_at IS NOT NULL",
+    )
+    .bind(project_id)
+    .bind(slug)
+    .fetch_one(&mut *conn)
+    .await?
+        > 0)
+}
+
 /// Resolves a document by ID, or by `project/slug`.
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<DocRow> {
     let r = r.trim();

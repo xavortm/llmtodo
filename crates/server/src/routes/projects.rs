@@ -73,6 +73,17 @@ pub async fn delete_project(
     view_project(State(st), Path(id)).await
 }
 
+pub async fn restore_project(
+    State(st): State<AppState>,
+    ctx: Ctx,
+    Path(r): Path<String>,
+) -> ApiResult<Json<Project>> {
+    let mut w = Write::begin(&st, &ctx).await?;
+    let id = ops::projects::restore(&mut w, &r).await?;
+    w.commit().await?;
+    view_project(State(st), Path(id)).await
+}
+
 pub async fn link_repo(
     State(st): State<AppState>,
     ctx: Ctx,
