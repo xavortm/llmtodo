@@ -117,11 +117,13 @@ pub async fn submit(w: &mut Write<'_>, r: &str, req: SubmitReview) -> ApiResult<
             ),
         ));
     }
-    if req.verdict == ReviewVerdict::Approved && w.ctx.actor.kind == ActorKind::Agent {
+    // Only the owner approves (LLM-855): not an agent, a system actor or
+    // another human such as `LLMTODO_ACTOR=human:Mallory`.
+    if req.verdict == ReviewVerdict::Approved && !w.ctx.actor.is_owner {
         return Err(refuse(
             "owner_only",
             format!(
-                "{key}: only the owner can approve. A reviewer agent answers pass or request-changes"
+                "{key}: only the owner can approve. A reviewer agent answers pass or request-changes, and another person can request changes"
             ),
         ));
     }
