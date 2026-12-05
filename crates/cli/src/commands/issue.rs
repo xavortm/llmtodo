@@ -265,15 +265,28 @@ pub struct QueryArgs {
 }
 
 impl QueryArgs {
-    pub fn into_query(self, app: &App) -> IssueQuery {
-        // Duplicate search always spans every project, so an agent finds a
-        // duplicate that lives outside the repo's default project.
-        let use_default = self.project.is_empty()
+    /// Whether the default project from `.llmtodo.toml` applies. Duplicate
+    /// search always spans every project, so an agent finds a duplicate
+    /// that lives outside the repo's default project.
+    fn uses_default_project(&self) -> bool {
+        self.project.is_empty()
             && self.keys.is_empty()
             && !self.all_projects
             && self.similar.is_none()
             && self.view.is_none()
-            && self.parent.is_none();
+            && self.parent.is_none()
+    }
+
+    /// Leaves out the default project when `--team` names a team it is not
+    /// in (LLM-870).
+    async fn check_default_project(&mut self, app: &App, c: &llmtodo_client::Client) {
+        if self.uses_default_project() && !app.default_project_fits(c, &self.team).await {
+            self.all_projects = true;
+        }
+    }
+
+    pub fn into_query(self, app: &App) -> IssueQuery {
+        let use_default = self.uses_default_project();
         let projects: Vec<String> = if use_default {
             app.project(None).into_iter().collect()
         } else {
@@ -635,12 +648,12 @@ pub async fn run(app: &App, cmd: IssueCmd) -> CliResult {
             app.out.issue_detail(&d);
         }
         IssueCmd::Query(mut a) if a.ids => {
-            a.all_projects |= a.project.is_empty() && !app.default_project_fits(c, &a.team).await;
+            a.check_default_project(app, c).await;
             let q = a.into_query(app);
             app.out.ser(&c.query_ids(&q).await?);
         }
         IssueCmd::Query(mut a) => {
-            a.all_projects |= a.project.is_empty() && !app.default_project_fits(c, &a.team).await;
+            a.check_default_project(app, c).await;
             let q = a.into_query(app);
             let items = c.query_all(&q).await?;
             app.out.issues(&items);

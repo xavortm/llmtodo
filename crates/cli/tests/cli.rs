@@ -1981,6 +1981,18 @@ async fn repo_config_problems_warn() {
     ]);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("XYZ-1"), "{stdout}");
+    // When the default project would not apply anyway, nothing is said.
+    for extra in [
+        &["--all-projects"][..],
+        &["--similar", "yellow"][..],
+        &["--key", "XYZ-1"][..],
+    ] {
+        let mut args = vec!["--json", "issue", "query", "--team", "XYZ"];
+        args.extend_from_slice(extra);
+        let (code, _, stderr) = run(&args);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!stderr.contains("note:"), "{args:?}: {stderr}");
+    }
     // The repo's own team keeps the default project.
     let (_, stdout, stderr) = run(&["--json", "issue", "create", "-t", "z", "--team", "abc"]);
     let v: Value = serde_json::from_str(&stdout).unwrap();
