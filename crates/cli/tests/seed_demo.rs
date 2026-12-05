@@ -248,16 +248,19 @@ fn preview_leaves_no_server() {
 }
 
 /// LLM-880: a preview removes its temporary folder when it ends, whether the
-/// app succeeds or fails, and a failed app's last lines still reach stderr.
+/// app succeeds or fails. Only the last preview's logs stay, in one folder
+/// each preview replaces, and a failed app's panic and last lines reach stderr.
 #[test]
 fn preview_leaves_no_temporary_folder() {
     let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let panic = "echo \"thread 'main' panicked at src/view.rs:1:1:\"; echo the app broke; \
+                 for i in $(seq 1 40); do echo \"  frame $i\"; done; exit 3";
     for (mode, app, code) in [
         ("empty", "\"$LLMTODO_BIN\" --json --no-input team list", 0),
-        ("empty", "echo the app broke; exit 3", 3),
-        ("demo", "true", 0),
+        ("empty", panic, 3),
+        ("demo", "echo demo ran", 0),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
         let out = Command::new("sh")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/preview"))
             .arg(mode)
@@ -274,20 +277,24 @@ fn preview_leaves_no_temporary_folder() {
         assert_eq!(out.status.code(), Some(code), "{app}: {stdout}\n{stderr}");
         assert!(!stderr.contains("LEFTOVER"), "{stderr}");
         assert!(!stderr.contains("kept "), "{stderr}");
-        let data = stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("PREVIEW_DATA="))
-            .expect("no PREVIEW_DATA line");
-        assert!(data.starts_with(&*tmp.path().to_string_lossy()), "{data}");
         let left: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert!(left.is_empty(), "{app} left {left:?}");
+        assert_eq!(left, ["llmtodo-preview-logs"], "{app}");
+        let app_log = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("PREVIEW_APP_LOG="))
+            .expect("no PREVIEW_APP_LOG line");
+        let logged = std::fs::read_to_string(app_log).unwrap();
         if code != 0 {
+            assert!(logged.contains("the app broke"), "{logged}");
+            // The panic's message, though the backtrace pushes it out of the tail.
             assert!(stderr.contains("the app broke"), "{stderr}");
             let last = stderr.lines().last().unwrap_or("");
-            assert!(last.starts_with("the app exited with 3"), "{stderr}");
+            assert!(last.starts_with("the app exited with 3; log: "), "{stderr}");
+        } else if mode == "demo" {
+            assert_eq!(logged.trim(), "demo ran");
         }
     }
 }
