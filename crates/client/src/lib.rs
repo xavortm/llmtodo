@@ -937,20 +937,9 @@ impl Connect {
             let Ok(status) = spawned.exited.try_recv() else {
                 continue;
             };
-            match logged_error(&log, log_start) {
-                Some(detail) if detail.code == ErrorCode::Conflict => lost_lock = Some(detail),
-                Some(detail) => {
-                    return Err(ClientError::Unreachable(format!(
-                        "the server stopped at start: {}",
-                        detail.message
-                    )));
-                }
-                None => {
-                    return Err(ClientError::Unreachable(format!(
-                        "the server stopped at start with {status}; see {}",
-                        log.display()
-                    )));
-                }
+            match stopped_at_start(&log, log_start, status) {
+                Stopped::OtherServer(detail) => lost_lock = Some(detail),
+                Stopped::Failed(e) => return Err(e),
             }
         }
         Err(ClientError::Unreachable(match lost_lock {
@@ -960,6 +949,38 @@ impl Connect {
                 log.display()
             ),
         }))
+    }
+}
+
+/// Why a started server exited before it answered.
+#[derive(Debug)]
+enum Stopped {
+    /// It could not start: the caller fails with this error.
+    Failed(ClientError),
+    /// Another server holds the data folder. That one may still answer, so
+    /// the caller keeps waiting.
+    OtherServer(ErrorDetail),
+}
+
+/// Reads why a started server exited before it answered, from the last
+/// error it logged after byte `from` (LLM-842).
+fn stopped_at_start(log: &Path, from: u64, status: std::process::ExitStatus) -> Stopped {
+    match logged_error(log, from) {
+        Some(detail) if detail.code == ErrorCode::Conflict => Stopped::OtherServer(detail),
+        Some(detail) if detail.code == ErrorCode::DatabaseUnreachable => {
+            Stopped::Failed(ClientError::Api {
+                status: ErrorCode::DatabaseUnreachable.http_status(),
+                detail,
+            })
+        }
+        Some(detail) => Stopped::Failed(ClientError::Unreachable(format!(
+            "the server stopped at start: {}",
+            detail.message
+        ))),
+        None => Stopped::Failed(ClientError::Unreachable(format!(
+            "the server stopped at start with {status}; see {}",
+            log.display()
+        ))),
     }
 }
 
@@ -1259,6 +1280,50 @@ mod tests {
         let e = logged_error(&log, start).unwrap();
         assert_eq!((e.code, e.message.as_str()), (ErrorCode::Internal, "last"));
         assert!(database_failure(&log, start).is_none());
+    }
+
+    /// LLM-842: what a started server that exited at once logged decides
+    /// the error, or whether to keep waiting.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_stopped_at_start_gives_its_own_error() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("server-stderr.log");
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let with = |line: &str| {
+            std::fs::write(&log, format!("{line}\n")).unwrap();
+            match stopped_at_start(&log, 0, status) {
+                Stopped::Failed(e) => Ok(e),
+                Stopped::OtherServer(d) => Err(d),
+            }
+        };
+        let e =
+            with(r#"{"error":{"code":"internal","message":"file is not a database"}}"#).unwrap();
+        assert_eq!(e.code(), ErrorCode::Unreachable);
+        assert!(
+            e.to_string()
+                .contains("stopped at start: file is not a database"),
+            "{e}"
+        );
+        // A lost database keeps its code and host.
+        let lost = ClientError::database_unreachable(Some("db.example.com/llmtodo"), "refused");
+        let e = with(&serde_json::to_string(&lost.to_body()).unwrap()).unwrap();
+        assert_eq!(
+            e.lost_database(),
+            Some(Some("db.example.com/llmtodo".into()))
+        );
+        // Another server holds the folder: keep waiting.
+        let other = with(
+            r#"{"error":{"code":"conflict","message":"another llmtodo server already runs"}}"#,
+        );
+        assert!(other.is_err());
+        let e = with("2026-12-05 INFO no JSON").unwrap();
+        assert!(
+            e.to_string()
+                .contains("stopped at start with exit status: 1"),
+            "{e}"
+        );
     }
 
     #[test]
