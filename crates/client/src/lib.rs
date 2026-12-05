@@ -532,6 +532,9 @@ impl Client {
     pub async fn delete_project(&self, r: &str) -> Result<Project> {
         self.call::<ep::DeleteProject, _>(r, &()).await
     }
+    pub async fn restore_project(&self, r: &str) -> Result<Project> {
+        self.call::<ep::RestoreProject, _>(r, &()).await
+    }
     pub async fn link_repo(&self, r: &str, repo: &str) -> Result<Project> {
         let link = RepoLink {
             repo: repo.to_string(),

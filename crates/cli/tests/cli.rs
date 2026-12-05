@@ -453,6 +453,36 @@ async fn upsert_section_cannot_break_out() {
     t.stop().await;
 }
 
+/// LLM-862: a new issue in the Duplicate status needs `--duplicate-of`.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_as_duplicate_needs_the_original() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Original"]);
+    assert_eq!(
+        t.code(
+            "s1",
+            &["issue", "create", "-t", "Again", "--status", "Duplicate"]
+        ),
+        6
+    );
+    let v = t.json(
+        "s1",
+        &[
+            "issue",
+            "create",
+            "-t",
+            "Again",
+            "--status",
+            "Duplicate",
+            "--duplicate-of",
+            "ABC-1",
+        ],
+    );
+    assert_eq!(v["status"]["name"], "Duplicate");
+    t.stop().await;
+}
+
 /// LLM-846: `review set` refuses blank or multi-line steps and checks at
 /// once, not at the later move to a review status.
 #[tokio::test(flavor = "multi_thread")]
@@ -922,6 +952,86 @@ async fn review_set_answer_and_wait() {
     assert_eq!(heard["round"], 1);
     assert_eq!(heard["status"], "In Progress");
     assert_eq!(heard["waiting_on"], "agent");
+    t.stop().await;
+}
+
+/// LLM-861: `--review` has one shape in `status create` and `status
+/// update`, and only a started status can be a review status.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_flag_needs_a_started_status() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    let statuses = t.json("s1", &["--json", "status", "list", "--team", "LLM"]);
+    let id_of = |name: &str| {
+        statuses
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let done = id_of("Done");
+    assert_eq!(t.code("s1", &["status", "update", &done, "--review"]), 6);
+    assert_eq!(
+        t.code("s1", &["status", "update", &done, "--review", "true"]),
+        6
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "status",
+                "create",
+                "LLM",
+                "Canceled review",
+                "--type",
+                "canceled",
+                "--review"
+            ],
+        ),
+        6
+    );
+    let v = t.json(
+        "s1",
+        &[
+            "status", "create", "LLM", "QA", "--type", "started", "--review", "false",
+        ],
+    );
+    assert_eq!(v["review"], false, "{v}");
+    let qa = v["id"].as_str().unwrap().to_string();
+    let v = t.json("s1", &["status", "update", &qa, "--review"]);
+    assert_eq!(v["review"], true, "{v}");
+    let v = t.json("s1", &["status", "update", &qa, "--review", "false"]);
+    assert_eq!(v["review"], false, "{v}");
+    t.json(
+        "s1",
+        &[
+            "status",
+            "update",
+            &id_of("In Review"),
+            "--review-role",
+            "agent",
+        ],
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "status",
+                "create",
+                "LLM",
+                "Agent Review 2",
+                "--type",
+                "started",
+                "--review-role",
+                "agent"
+            ],
+        ),
+        6
+    );
     t.stop().await;
 }
 

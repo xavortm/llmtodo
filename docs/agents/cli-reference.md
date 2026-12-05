@@ -140,6 +140,7 @@ Create an issue
 - `--blocks <blocks>` (repeatable)
 - `--blocked-by <blocked_by>` (repeatable)
 - `--related <related>` (repeatable)
+- `--duplicate-of <duplicate_of>`: The original of this issue. The server adds a duplicate relation to it, which moves the new issue to the team's Duplicate status when the team has one. `--status Duplicate` needs this flag
 - `--estimate-minutes <estimate_minutes>`: Estimated agent working time in minutes. A claim needs this
 - `--estimate-cost <estimate_cost>`: Estimated token cost in USD. A claim needs this
 
@@ -434,8 +435,8 @@ List statuses of one team, or of every team
 - `--type <kind>` (required)
 - `--color <color>`
 - `--position <position>`
-- `--review` (one of: true, false): Mark it a review status: tickets here wait for a review, and a move here ends the agent's claim
-- `--review-role <review_role>`: Who reviews here: `agent` for a reviewer agent that passes tickets on to the owner, or `owner`. Implies `--review`. The owner when left out
+- `--review <review>` (one of: true, false): Mark it a review status: tickets here wait for a review, and a move here ends the agent's claim. Only a `started` status can be one. `--review` alone means `--review true`, as in `status update`. It may take a value, so put it after TEAM and NAME, or write `--review=true`
+- `--review-role <review_role>`: Who reviews here: `agent` for a reviewer agent that passes tickets on to the owner, or `owner`. Implies `--review`. The owner when left out. A team has at most one status with the `agent` role
 
 ### `llmtodo status update`
 
@@ -443,18 +444,18 @@ List statuses of one team, or of every team
 - `--name <name>`
 - `--color <color>`
 - `--position <position>`
-- `--review <review>` (one of: true, false): Set or clear the review flag. `true` also ends the claims on issues in this status
-- `--review-role <review_role>`: Who reviews here: `agent` or `owner`. Also sets the review flag
+- `--review <review>` (one of: true, false): Set or clear the review flag: `--review` or `--review true` sets it, `--review false` clears it. Setting it also ends the claims on issues in this status. Only a `started` status can be a review status
+- `--review-role <review_role>`: Who reviews here: `agent` or `owner`. Also sets the review flag. A team has at most one status with the `agent` role
 
 ### `llmtodo status delete`
 
-Delete a status no issue uses
+Delete a status no issue uses and that is not the team's PR-open or PR-merged status
 
 - `<id>`
 
 ### `llmtodo project list`
 
-- `--trashed` (one of: true, false)
+- `--trashed` (one of: true, false): List the projects in the trash instead of the live ones
 
 ### `llmtodo project view`
 
@@ -498,6 +499,12 @@ Set the order of projects, as the app's sidebar shows them. The listed ones come
 ### `llmtodo project delete`
 
 Move a project to the trash
+
+- `<project>`
+
+### `llmtodo project restore`
+
+Take a project out of the trash
 
 - `<project>`
 
@@ -890,6 +897,7 @@ Send a raw API request, such as `llmtodo api GET /v1/teams`
 | GET | `/v1/projects/{project}` | `project view` | Read one project |
 | PATCH | `/v1/projects/{project}` | `project update` | Change a project |
 | DELETE | `/v1/projects/{project}` | `project delete` | Move a project to the trash |
+| POST | `/v1/projects/{project}/restore` | `project restore` | Take a project out of the trash |
 | POST | `/v1/projects/{project}/repos` | `project link-repo` | Link a GitHub repo to a project |
 | DELETE | `/v1/projects/{project}/repos/{owner}/{name}` | `project unlink-repo` | Unlink a GitHub repo |
 | GET | `/v1/projects/{project}/milestones` | `milestone list` | List a project's milestones |

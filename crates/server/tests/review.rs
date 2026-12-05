@@ -234,6 +234,10 @@ async fn user_review_needs_a_review_section() {
         )
         .await;
     assert_eq!(e["details"]["reason"], "review_section_missing");
+    // LLM-862: the hint names no key, since the issue has none yet.
+    let m = e["message"].as_str().unwrap();
+    assert!(m.contains("review set <KEY>"), "{m}");
+    assert!(!m.contains("review set The new issue"), "{m}");
 
     // One update can add the section and move the issue. It then waits on
     // the owner.
@@ -1304,5 +1308,106 @@ async fn the_migration_sets_review_roles() {
         .await;
     assert!(s < 300, "{v}");
     assert_eq!(v["reviews"][0]["verdict"], "passed");
+    t.stop().await;
+}
+
+/// LLM-861: only a started status can be a review status, a team has one
+/// reviewer-agent status, and a team's PR status cannot be deleted.
+#[tokio::test]
+async fn review_statuses_are_started_and_one_agent() {
+    let t = T::new().await;
+    let team = t.ok(&owner(), "GET", "/v1/teams/ABC", json!({})).await;
+    let id_of = |name: &str| {
+        team["statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let refused = async |method: &str, path: &str, body: Value, reason: &str| {
+        let (s, v) = t.call(&owner(), method, path, body).await;
+        assert_eq!(s, 422, "{v}");
+        assert_eq!(v["error"]["details"]["reason"], reason, "{v}");
+    };
+
+    let done = format!("/v1/statuses/{}", id_of("Done"));
+    refused(
+        "PATCH",
+        &done,
+        json!({ "review": true }),
+        "review_needs_started",
+    )
+    .await;
+    refused(
+        "PATCH",
+        &done,
+        json!({ "review_role": "owner" }),
+        "review_needs_started",
+    )
+    .await;
+    for kind in ["backlog", "unstarted", "completed", "canceled"] {
+        refused(
+            "POST",
+            "/v1/teams/ABC/statuses",
+            json!({ "name": format!("R {kind}"), "type": kind, "review": true }),
+            "review_needs_started",
+        )
+        .await;
+    }
+
+    // One reviewer-agent status. In Review keeps its own role and can
+    // still change.
+    t.agent_review().await;
+    let in_review = format!("/v1/statuses/{}", id_of("In Review"));
+    refused(
+        "POST",
+        "/v1/teams/ABC/statuses",
+        json!({ "name": "Agent Review 2", "type": "started", "review_role": "agent" }),
+        "review_role_taken",
+    )
+    .await;
+    let v = t
+        .ok(
+            &owner(),
+            "PATCH",
+            &in_review,
+            json!({ "review_role": "agent", "color": "#123456" }),
+        )
+        .await;
+    assert_eq!(v["review_role"], "agent", "{v}");
+    // Several owner statuses stay allowed: a pass goes to the first.
+    let qa = t
+        .ok(
+            &owner(),
+            "POST",
+            "/v1/teams/ABC/statuses",
+            json!({ "name": "QA", "type": "started", "review": true }),
+        )
+        .await;
+    assert_eq!(qa["review_role"], "owner", "{qa}");
+    let qa = format!("/v1/statuses/{}", qa["id"].as_str().unwrap());
+    refused(
+        "PATCH",
+        &qa,
+        json!({ "review_role": "agent" }),
+        "review_role_taken",
+    )
+    .await;
+
+    // In Review is the team's PR-open status, and Done its PR-merged one.
+    refused("DELETE", &in_review, json!({}), "pr_status_in_use").await;
+    refused("DELETE", &done, json!({}), "pr_status_in_use").await;
+    t.ok(
+        &owner(),
+        "PATCH",
+        "/v1/teams/ABC",
+        json!({ "pr_open_status": "" }),
+    )
+    .await;
+    t.ok(&owner(), "DELETE", &in_review, json!({})).await;
     t.stop().await;
 }
