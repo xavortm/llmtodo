@@ -196,6 +196,68 @@ pub async fn leave(w: &mut Write<'_>, row: &IssueRow) -> ApiResult<bool> {
     move_one(w, row, None).await
 }
 
+/// Ends the order of a parent going to the trash: its sub-issues lose their
+/// steps, and one `order` entry records the order they had (LLM-866).
+pub async fn release(w: &mut Write<'_>, parent: &IssueRow) -> ApiResult<bool> {
+    let children = order::children(w.c(), &parent.id).await?;
+    apply(w, parent, &children, Vec::new()).await
+}
+
+/// Puts back the order [`release`] ended, for the live sub-issues that came
+/// back with the parent. Does nothing when the parent's last order change
+/// is not a release after its `deleted` entry (`deleted`), or when the
+/// order would now close a cycle with other `blocks` relations: the
+/// restore goes on without it.
+pub async fn restore_released(
+    w: &mut Write<'_>,
+    parent: &IssueRow,
+    deleted: i64,
+) -> ApiResult<bool> {
+    let Some((Some(old), Some(new), seq)) = issues::last_order_change(w.c(), &parent.id).await?
+    else {
+        return Ok(false);
+    };
+    if new != "[]" || seq <= deleted {
+        return Ok(false);
+    }
+    let Ok(old) = serde_json::from_str::<Vec<Vec<String>>>(&old) else {
+        return Ok(false);
+    };
+    let children = order::children(w.c(), &parent.id).await?;
+    let ids: HashMap<&str, &str> = children
+        .iter()
+        .filter(|ch| !ch.deleted)
+        .map(|ch| (ch.key.as_str(), ch.id.as_str()))
+        .collect();
+    let steps: Steps = old
+        .iter()
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|k| ids.get(k.as_str()).map(|id| id.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|ids| !ids.is_empty())
+        .collect();
+    if steps.is_empty() {
+        return Ok(false);
+    }
+    // The order makes each task block every task of a later step, so it
+    // closes a cycle exactly when another relation already leads from a
+    // later step back to an earlier one.
+    for (i, earlier) in steps.iter().enumerate() {
+        for later in &steps[i + 1..] {
+            for from in earlier {
+                for to in later {
+                    if deps::blocks_path(w.c(), to, from).await?.is_some() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    apply(w, parent, &children, steps).await
+}
+
 /// Writes `new` as the order of `parent` when it differs from the order in
 /// `children`. One activity event on the parent records the change, and the
 /// app reloads the parent's sub-issues from it.

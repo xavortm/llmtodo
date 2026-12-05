@@ -6493,6 +6493,216 @@ async fn reads_store_no_actor_and_executors_are_checked() {
     t.stop().await;
 }
 
+/// LLM-866: trashing a parent moves its live children to the top level, and
+/// restoring it attaches again the ones that still have no parent.
+#[tokio::test]
+async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
+    let t = T::new().await;
+    let o = owner();
+    let parent = t.issue("Parent", json!({})).await;
+    let kept = t.issue("Kept", json!({ "parent": parent })).await;
+    let moved = t.issue("Moved", json!({ "parent": parent })).await;
+    let trashed = t.issue("Trashed", json!({ "parent": parent })).await;
+    let other = t.issue("Other", json!({})).await;
+    let parent_of = |v: &Value| v["parent"].clone();
+    let get = |k: String| {
+        let t = &t;
+        let o = owner();
+        async move { t.ok(&o, "GET", &format!("/v1/issues/{k}"), json!({})).await }
+    };
+    t.ok(&o, "DELETE", &format!("/v1/issues/{trashed}"), json!({}))
+        .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    for k in [&kept, &moved] {
+        assert!(parent_of(&get(k.clone()).await).is_null(), "{k}");
+    }
+    let history = t
+        .ok(&o, "GET", &format!("/v1/issues/{kept}/history"), json!({}))
+        .await;
+    assert!(
+        history["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["field"] == "parent" && e["old"] == json!(parent)),
+        "{history}"
+    );
+    // A child given another parent meanwhile stays there.
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{moved}"),
+        json!({ "parent": other }),
+    )
+    .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
+    assert_eq!(parent_of(&get(moved.clone()).await), json!(other));
+    // The trashed child kept its parent all along.
+    let (_, v) = t
+        .call(&o, "GET", &format!("/v1/issues/{trashed}"), json!({}))
+        .await;
+    assert_eq!(v["parent"], json!(parent), "{v}");
+    // A child moved to another parent and back to the top level stays.
+    let wandered = t.issue("Wandered", json!({ "parent": parent })).await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    for p in [json!(other), json!("")] {
+        t.ok(
+            &o,
+            "PATCH",
+            &format!("/v1/issues/{wandered}"),
+            json!({ "parent": p }),
+        )
+        .await;
+    }
+    // A trashed child restored while its parent is in the trash goes to
+    // the top level, and comes back with the parent.
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{trashed}/restore"),
+        json!({}),
+    )
+    .await;
+    assert!(parent_of(&get(trashed.clone()).await).is_null());
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    assert!(parent_of(&get(wandered.clone()).await).is_null());
+    assert_eq!(parent_of(&get(trashed.clone()).await), json!(parent));
+    assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
+    // The order of the children comes back with the parent.
+    t.ok(
+        &o,
+        "PUT",
+        &format!("/v1/issues/{parent}/order"),
+        json!({ "steps": [[trashed.clone()], [kept.clone()]] }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    assert!(get(kept.clone()).await["order_step"].is_null());
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(get(trashed.clone()).await["order_step"], 1);
+    assert_eq!(get(kept.clone()).await["order_step"], 2);
+    // A child the trash moved and that was trashed before its parent came
+    // back returns to it on its own restore.
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{kept}"), json!({}))
+        .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{kept}/restore"), json!({}))
+        .await;
+    assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
+    // A child whose parent was cleared by hand after a restore stays put.
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{kept}"),
+        json!({ "parent": "" }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{kept}"), json!({}))
+        .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{kept}/restore"), json!({}))
+        .await;
+    assert!(parent_of(&get(kept.clone()).await).is_null());
+    // An order cleared before the trash stays cleared, and an order that
+    // would now close a cycle does not block the restore.
+    let q = t.issue("Q", json!({})).await;
+    let x = t.issue("X", json!({ "parent": q })).await;
+    let y = t.issue("Y", json!({ "parent": q })).await;
+    let order = format!("/v1/issues/{q}/order");
+    t.ok(
+        &o,
+        "PUT",
+        &order,
+        json!({ "steps": [[x.clone()], [y.clone()]] }),
+    )
+    .await;
+    t.ok(&o, "PUT", &order, json!({ "steps": [] })).await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{q}"), json!({}))
+        .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{q}/restore"), json!({}))
+        .await;
+    assert!(get(x.clone()).await["order_step"].is_null());
+    t.ok(
+        &o,
+        "PUT",
+        &order,
+        json!({ "steps": [[x.clone()], [y.clone()]] }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{q}"), json!({}))
+        .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{y}/relations"),
+        json!({ "type": "blocks", "issue": x }),
+    )
+    .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{q}/restore"), json!({}))
+        .await;
+    assert_eq!(parent_of(&get(x.clone()).await), json!(q));
+    assert!(get(x.clone()).await["order_step"].is_null());
+    // A three-step order whose ends another relation now joins backwards.
+    let r = t.issue("R", json!({})).await;
+    let ks: Vec<String> = {
+        let mut v = Vec::new();
+        for name in ["R1", "R2", "R3"] {
+            v.push(t.issue(name, json!({ "parent": r })).await);
+        }
+        v
+    };
+    t.ok(
+        &o,
+        "PUT",
+        &format!("/v1/issues/{r}/order"),
+        json!({ "steps": [[ks[0].clone()], [ks[1].clone()], [ks[2].clone()]] }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{r}"), json!({}))
+        .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{}/relations", ks[2]),
+        json!({ "type": "blocks", "issue": ks[0] }),
+    )
+    .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{r}/restore"), json!({}))
+        .await;
+    assert_eq!(parent_of(&get(ks[1].clone()).await), json!(r));
+    assert!(get(ks[1].clone()).await["order_step"].is_null());
+    t.stop().await;
+}
+
 /// A status filter by name folds case the same on SQLite and Postgres, so
 /// a name with a non-ASCII capital finds its issues (LLM-883).
 #[tokio::test(flavor = "multi_thread")]

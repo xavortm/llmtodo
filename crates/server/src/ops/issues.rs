@@ -366,6 +366,8 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateIssue) -> ApiResult<S
 
 pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
     let row = issues::resolve_live(w.c(), r).await?;
+    // Touched first, so the work log counts the write for this issue.
+    w.touch(&row.id);
     // A trashed task drops out of its parent's order. Closed tasks keep
     // their step.
     super::order::leave(w, &row).await?;
@@ -383,6 +385,25 @@ pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
         None,
     )
     .await?;
+    // LLM-866: the live children move to the top level, each with an entry
+    // in its own activity, after the `deleted` entry, so a restore can tell
+    // them from earlier changes. Its `new` is SQL NULL, where a parent
+    // cleared by hand stores the JSON text `null`. One `order` entry on the trashed issue
+    // records the order they leave, and a restore puts it back.
+    super::order::release(w, &row).await?;
+    for child_id in store::issues::live_children(w.c(), &row.id).await? {
+        store::issues::set_parent(w.c(), None, &child_id).await?;
+        w.event(
+            EntityType::Issue,
+            &child_id,
+            Some(&child_id),
+            ActivityField::Parent,
+            j(&row.key),
+            None,
+        )
+        .await?;
+        touch_updated(w, &child_id).await?;
+    }
 
     Ok(row.id)
 }
@@ -399,10 +420,54 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
                 )));
             }
             store::issues::untrash(w.c(), &id).await?;
+            w.touch(&id);
             // The task came back with no step, so the order stays as it
             // is. The rewrite keeps the parent's order edges exact anyway.
+            // A parent still in the trash lets it go to the top level, as
+            // trashing the parent did for its live children, so restoring
+            // that parent takes it back (LLM-866). This comes before the
+            // children below, so their cycle check sees the final tree.
             if let Some(parent) = &row.parent_id {
-                super::order::rewrite_edges(w, parent).await?;
+                if issues::row(w.c(), parent).await?.deleted_at.is_some() {
+                    store::issues::set_parent(w.c(), None, &id).await?;
+                    w.event(
+                        EntityType::Issue,
+                        &id,
+                        Some(&id),
+                        ActivityField::Parent,
+                        j(&row.parent_key),
+                        None,
+                    )
+                    .await?;
+                } else {
+                    super::order::rewrite_edges(w, parent).await?;
+                }
+            }
+            // LLM-866: the children the trash moved to the top level come
+            // back when nobody moved them since and no cycle forms, and so
+            // does their order. One trashed meanwhile comes back too, as a
+            // trashed child keeps its parent; its own restore then finds
+            // the parent live.
+            if let Some(deleted) = store::issues::last_event_seq(w.c(), &id, "deleted").await? {
+                let key = serde_json::Value::String(row.key.clone()).to_string();
+                for child_id in store::issues::detached_by_trash(w.c(), &key, deleted).await? {
+                    if child_id == id || issues::is_ancestor(w.c(), &child_id, &id).await? {
+                        continue;
+                    }
+                    store::issues::set_parent(w.c(), Some(id.clone()), &child_id).await?;
+                    w.event(
+                        EntityType::Issue,
+                        &child_id,
+                        Some(&child_id),
+                        ActivityField::Parent,
+                        None,
+                        j(&row.key),
+                    )
+                    .await?;
+                    touch_updated(w, &child_id).await?;
+                }
+                let fresh = issues::row(w.c(), &id).await?;
+                super::order::restore_released(w, &fresh, deleted).await?;
             }
             w.event(
                 EntityType::Issue,
