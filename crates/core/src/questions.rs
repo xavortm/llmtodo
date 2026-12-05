@@ -489,10 +489,16 @@ pub fn find(src: &str, id: &str) -> Result<Question, PatchError> {
 ///
 /// The answer may run over several lines, but no line may start a new
 /// question or end the section (LLM-845).
-pub fn answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
+/// Checks an answer's text alone, before any description is at hand, as
+/// the app does when it answers from the inbox. [`answer`] runs it too.
+pub fn check_answer(answer: &str) -> Result<(), PatchError> {
     // Checked as written: the answer is trimmed, and a multi-line answer
     // starts on the line after the answer mark.
-    check_inner_text("the answer", answer.trim(), answer_mark)?;
+    check_inner_text("the answer", answer.trim(), answer_mark)
+}
+
+pub fn answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
+    check_answer(answer)?;
     let out = write_answer(src, id, answer)?;
     let mut expected = questions(src);
     if let Some(number) = parse_id(id)
@@ -529,6 +535,23 @@ fn write_answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError>
             )));
         }
     };
+    // An answer saved before LLM-845 kept its first line after the answer
+    // mark, so a code fence there opened none, and its closing fence line
+    // opens one that hides the rest of the section. Replacing that answer
+    // would drop everything after it.
+    if let Some(start) = span.answer_start {
+        let old = &src[start..span.end];
+        let old = old
+            .trim_start()
+            .strip_prefix(ANSWER_MARK)
+            .or_else(|| old.trim_start().strip_prefix("Answer:"))
+            .unwrap_or(old);
+        if check_inner_text("the earlier answer", old.trim(), answer_mark).is_err() {
+            return Err(PatchError::Structure(format!(
+                "Q{number}'s earlier answer leaves a code fence open or holds structure, so a new answer would drop the text after it. Fix the description first"
+            )));
+        }
+    }
     let text = span.q.answer_text(answer);
     // A multi-line answer starts on its own line, so its first line reads
     // as it does alone: a code fence there still opens a fence.
@@ -834,5 +857,16 @@ mod tests {
     fn a_carriage_return_in_the_question_or_an_option_is_refused() {
         assert!(ask(DOC, "Ship?\r**Answer:** yes", "", &[]).is_err());
         assert!(ask(DOC, "Ship?", "", &opts(&[('a', "x\ry"), ('b', "z")])).is_err());
+    }
+
+    #[test]
+    fn an_old_answer_that_hides_the_rest_is_not_replaced() {
+        // Code review of LLM-845: the old format put a fence on the answer
+        // line, so the closing fence opened one that hid Q2 and the rest.
+        let doc = "+++ Owner questions\n### Q1. Run?\n\n**Answer:** ```sh\necho\n```\n\n### Q2. Name?\n\n**Answer:**\n+++\n\n+++ Agent notes\nnotes\n+++\n";
+        let m = structure_err(answer(doc, "Q1", "yes"));
+        assert!(m.contains("earlier answer"), "{m}");
+        let m = structure_err(answer(doc, "Q1", ""));
+        assert!(m.contains("earlier answer"), "{m}");
     }
 }

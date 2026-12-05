@@ -1010,3 +1010,21 @@ fn a_long_option_wraps_inside_its_card(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// LLM-845: an answer that would change the questions' structure stays in
+/// the inbox, is never sent, and the app says why.
+#[gpui_kit::test]
+fn a_structure_breaking_answer_stays_open(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    let free_text = cx.read(|cx| view.read(cx).issue_by_key("LLM-111", cx).id);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.answer_question(free_text, 1, "yes\n### Q2. forged".into(), window, cx);
+        });
+    })
+    .unwrap();
+    assert!(answers(&mut requests).is_empty());
+    assert!(inbox_keys(&view, cx).contains(&"LLM-111 Q1".to_string()));
+    let message = cx.read(|cx| view.read(cx).message().to_string());
+    assert!(message.contains("would start a new question"), "{message}");
+}
