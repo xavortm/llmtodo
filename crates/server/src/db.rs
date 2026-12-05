@@ -278,6 +278,52 @@ fn options(path: &Path) -> SqliteConnectOptions {
         .pragma("mmap_size", "268435456")
 }
 
+/// SQLite's primary result codes for a file that is not a database (26)
+/// or whose pages are damaged (11). sqlx reports extended codes, such as
+/// 779 for a damaged index, whose low byte is the primary code.
+const SQLITE_NOTADB: i64 = 26;
+const SQLITE_CORRUPT: i64 = 11;
+
+/// Adds what to do to an error about a damaged database file in the data
+/// folder: name the newest backup, or say that there is none (LLM-842).
+/// Only the server's start uses it: other callers of [`open`], such as a
+/// sync staging copy, open files that are no live database.
+pub fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
+    // Some steps keep only the error's text, so the text counts too.
+    let damaged = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|d| d.code())
+            .is_some_and(|c| damaged_code(&c))
+    }) || {
+        let text = format!("{e:#}");
+        text.contains("file is not a database") || text.contains("database disk image is malformed")
+    };
+    if !damaged {
+        return e;
+    }
+    let path = db_path(data_dir);
+    let advice = match newest_backup(data_dir) {
+        Some(b) => format!(
+            "stop every llmtodo server, move it aside with its -wal and -shm files, and copy the newest backup, {}, in its place",
+            b.display()
+        ),
+        None => format!("no backup exists in {}", data_dir.join("backups").display()),
+    };
+    e.context(format!(
+        "{} is damaged or not a SQLite database; {advice}",
+        path.display()
+    ))
+}
+
+/// Whether a SQLite result code, primary or extended, says the file is
+/// damaged or not a database.
+fn damaged_code(code: &str) -> bool {
+    code.parse::<i64>()
+        .is_ok_and(|c| matches!(c & 0xff, SQLITE_NOTADB | SQLITE_CORRUPT))
+}
+
 /// Opens the pool and runs pending migrations. A backup is written before any
 /// migration of an existing database.
 pub async fn open(data_dir: &Path) -> anyhow::Result<Pool> {
@@ -511,6 +557,38 @@ fn trim_backups(dir: &Path, reason: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The kinds of whole copies that [`backup`] writes. `db use` and
+/// `db migrate` also set files aside in `backups/`, such as a failed
+/// copy, which are no backups to restore.
+const BACKUP_KINDS: [&str; 7] = [
+    "daily",
+    "manual",
+    "pre-migrate",
+    "pre-import",
+    "pre-pull",
+    "pre-prune",
+    "pre-db-migrate",
+];
+
+/// The newest whole backup that [`backup`] wrote, by its modified time,
+/// or None when there is none.
+pub fn newest_backup(data_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(data_dir.join("backups"))
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".db")
+                && BACKUP_KINDS
+                    .iter()
+                    .any(|k| name.starts_with(&format!("llmtodo-{k}-")))
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, p)| p)
+}
+
 /// The newest daily backup's age, or None when there is none.
 pub fn newest_daily_backup(data_dir: &Path) -> Option<std::time::SystemTime> {
     let dir = data_dir.join("backups");
@@ -652,3 +730,52 @@ pub async fn listen_loop(state: crate::state::AppState) {
 /// How long the listener stays after the last live client leaves, so an
 /// app that reconnects finds it still there.
 const LISTEN_GRACE: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LLM-842: extended codes, such as 779 for a damaged index, count.
+    #[test]
+    fn damaged_codes_include_extended_ones() {
+        for code in ["26", "11", "779", "267", "523"] {
+            assert!(damaged_code(code), "{code}");
+        }
+        for code in ["8", "5", "2067", "x"] {
+            assert!(!damaged_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_newest_backup_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(newest_backup(dir.path()), None);
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let old = backups.join("llmtodo-daily-20261201T000000.000Z.db");
+        let new = backups.join("llmtodo-pre-migrate-20261202T000000.000Z.db");
+        std::fs::write(&old, b"").unwrap();
+        std::fs::write(backups.join("llmtodo-daily-x.db.partial"), b"").unwrap();
+        // A file set aside by `db migrate` is no backup.
+        std::fs::write(
+            backups.join("llmtodo-failed-copy-20261203T000000.000Z.db"),
+            b"",
+        )
+        .unwrap();
+        std::fs::write(&new, b"").unwrap();
+        let t = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(t - Duration::from_secs(3600))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&new)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        assert_eq!(newest_backup(dir.path()), Some(new));
+    }
+}

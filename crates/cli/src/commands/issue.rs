@@ -102,7 +102,11 @@ pub enum IssueCmd {
         /// `a=Fork` or just `Fork`. Letters go a, b, c ... when left out.
         #[arg(long = "option", short = 'o')]
         options: Vec<String>,
-        /// Background for the owner, in Markdown.
+        /// Background for the owner, in Markdown. Outside a code fence, no
+        /// line may be a `### Q<n>.` heading, an answer line (`**Answer:**` or
+        /// `Answer:`), an option line (`- a)`, `- a.`, `* a)` or `* a.`) or a
+        /// `+++` or `+++ Title` line. A code fence left open or a lone
+        /// carriage return fails too.
         #[arg(long)]
         context: Option<String>,
     },
@@ -113,7 +117,12 @@ pub enum IssueCmd {
         key: String,
         /// `Q1`, or just `1`.
         id: String,
-        /// The answer. An empty string opens the question again.
+        /// The answer. A one-line answer stays on the answer line. A longer
+        /// answer starts on the next line, and outside a code fence none of
+        /// its lines may be a `### Q<n>.` heading or a `+++` or `+++
+        /// Title` line, no code fence may stay open, and the answer may not
+        /// hold a lone carriage return (`\r`). An empty answer fails: `issue
+        /// undo-answer` opens an answered question again.
         answer: String,
     },
     /// Take back an answer: the question opens again and the issue waits on
