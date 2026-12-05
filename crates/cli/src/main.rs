@@ -1,5 +1,9 @@
 //! `llmtodo`: the CLI for agents and people, and the server binary.
 
+// `println!` panics on a closed pipe, such as `| head`. Write through
+// `output::outln!`, which ends the run quietly instead (LLM-839).
+#![deny(clippy::print_stdout)]
+
 mod commands;
 mod context;
 mod output;

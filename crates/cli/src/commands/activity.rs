@@ -3,6 +3,7 @@
 use clap::Args;
 use llmtodo_api_types::*;
 
+use crate::output::outln;
 use crate::{App, CliError, CliResult};
 
 #[derive(Args)]
@@ -32,7 +33,7 @@ pub async fn run(app: &App, a: ActivityArgs) -> CliResult {
         return Ok(());
     }
     follow(app, q, |e| {
-        println!("{}", serde_json::to_string(e).unwrap_or_default());
+        outln!("{}", serde_json::to_string(e).unwrap_or_default());
         false
     })
     .await

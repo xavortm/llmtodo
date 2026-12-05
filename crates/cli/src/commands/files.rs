@@ -23,7 +23,7 @@ pub async fn run(app: &App, cmd: FileCmd) -> CliResult {
             let bytes = c.file(&hash).await?;
             match output {
                 Some(p) => std::fs::write(&p, &bytes)?,
-                None => std::io::Write::write_all(&mut std::io::stdout(), &bytes)?,
+                None => crate::output::write_stdout(&bytes),
             }
         }
     }

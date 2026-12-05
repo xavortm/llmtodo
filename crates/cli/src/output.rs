@@ -5,6 +5,55 @@ use std::io::IsTerminal;
 use llmtodo_api_types::{DepNode, Issue, IssueDetail, RelationSource, format_active_time};
 use serde_json::{Map, Value};
 
+/// Writes to stdout. Every stdout write of the CLI goes through here, by
+/// [`outln!`] and [`out!`] (LLM-839), and clippy refuses `println!`.
+///
+/// `println!` panics when the reader closed the pipe early, as `| head`
+/// does. Here a closed pipe ends the run quietly with exit code 0: the
+/// reader took what it wanted. Any other write error ends the run with
+/// exit code 1 and a message on stderr.
+pub fn write_stdout(bytes: &[u8]) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        stdout_failed(&e);
+    }
+}
+
+/// Ends the run after a failed stdout write. See [`write_stdout`].
+fn stdout_failed(e: &std::io::Error) -> ! {
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("error: cannot write to stdout: {e}\n").as_bytes(),
+    );
+    std::process::exit(1);
+}
+
+/// `print!` that ends the run quietly on a closed pipe. See [`write_stdout`].
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::output::write_stdout(format!($($arg)*).as_bytes())
+    };
+}
+
+/// `println!` that ends the run quietly on a closed pipe. See
+/// [`write_stdout`].
+macro_rules! outln {
+    () => {
+        $crate::output::write_stdout(b"\n")
+    };
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::output::write_stdout(line.as_bytes())
+    }};
+}
+
+pub(crate) use {out, outln};
+
 #[derive(Debug, Clone)]
 pub struct Out {
     pub json: bool,
@@ -12,7 +61,7 @@ pub struct Out {
 }
 
 fn print_dep(n: &DepNode, indent: usize) {
-    println!(
+    outln!(
         "{}{}  {}  depth {}  {}{}",
         "  ".repeat(indent),
         n.issue.key,
@@ -52,9 +101,9 @@ impl Out {
     pub fn value(&self, v: Value) {
         let v = self.filter(v);
         if self.json {
-            println!("{}", serde_json::to_string(&v).unwrap_or_default());
+            outln!("{}", serde_json::to_string(&v).unwrap_or_default());
         } else {
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            outln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         }
     }
 
@@ -67,7 +116,7 @@ impl Out {
             return self.ser(&items);
         }
         if items.is_empty() {
-            println!("No issues.");
+            outln!("No issues.");
             return;
         }
         let rows: Vec<[String; 5]> = items
@@ -100,7 +149,7 @@ impl Out {
         print_dep(root, 0);
         for (title, list) in [("Depends on", &root.depends_on), ("Blocks", &root.blocks)] {
             if !list.is_empty() {
-                println!("{title}:");
+                outln!("{title}:");
                 for node in list {
                     print_dep_tree(node, 1);
                 }
@@ -113,7 +162,7 @@ impl Out {
             return self.ser(d);
         }
         let i = &d.issue;
-        println!("{}  {}", i.key, i.title);
+        outln!("{}  {}", i.key, i.title);
         let mut meta = vec![
             format!("status: {}", i.status.name),
             format!("priority: {}", i.priority),
@@ -139,17 +188,17 @@ impl Out {
         if !i.wanted_executor.is_empty() {
             meta.push(format!("for: {}", i.wanted_executor));
         }
-        println!(
+        outln!(
             "{}  ·  version {}",
             meta.join("  ·  "),
             i.description_version
         );
         if !i.open_blockers.is_empty() {
             let keys: Vec<String> = i.open_blockers.iter().map(|b| b.key.to_string()).collect();
-            println!("depth {}  ·  waits for {}", i.depth, keys.join(", "));
+            outln!("depth {}  ·  waits for {}", i.depth, keys.join(", "));
         }
         if let Some(c) = &i.claim {
-            println!(
+            outln!(
                 "claimed by {} in session {}{}",
                 c.actor.name,
                 c.session_id,
@@ -160,26 +209,28 @@ impl Out {
             );
         }
         if let Some(a) = &i.analyzing {
-            println!(
+            outln!(
                 "analyzed by {} in session {} until {}",
-                a.actor.name, a.session_id, a.expires_at
+                a.actor.name,
+                a.session_id,
+                a.expires_at
             );
         }
         if let Some(desc) = &i.description
             && !desc.trim().is_empty()
         {
-            println!("\n{}", desc.trim_end());
+            outln!("\n{}", desc.trim_end());
         }
         if !d.children.is_empty() {
-            println!("\nSub-issues:");
+            outln!("\nSub-issues:");
             for c in &d.children {
-                println!("  {}  [{}]  {}", c.key, c.status.name, c.title);
+                outln!("  {}  [{}]  {}", c.key, c.status.name, c.title);
             }
         }
         if !d.relations.is_empty() {
-            println!("\nRelations:");
+            outln!("\nRelations:");
             for r in &d.relations {
-                println!(
+                outln!(
                     "  {} {}  [{}]  {}{}",
                     r.direction,
                     r.issue.key,
@@ -195,14 +246,14 @@ impl Out {
         }
         let g = &d.git;
         if g.branch.is_some() || g.worktree.is_some() || g.pr.is_some() || !g.commits.is_empty() {
-            println!("\nGit:");
+            outln!("\nGit:");
             if let Some(b) = &g.branch {
-                println!("  branch: {b}");
+                outln!("  branch: {b}");
             }
             if let Some(w) = &g.worktree {
                 match &g.host {
-                    Some(h) => println!("  worktree: {w} (on {h})"),
-                    None => println!("  worktree: {w}"),
+                    Some(h) => outln!("  worktree: {w} (on {h})"),
+                    None => outln!("  worktree: {w}"),
                 }
             }
             if let Some(pr) = &g.pr {
@@ -211,17 +262,17 @@ impl Out {
                     .as_deref()
                     .map(|s| format!(" [{s}]"))
                     .unwrap_or_default();
-                println!("  pr: {}{state}", pr.url);
+                outln!("  pr: {}{state}", pr.url);
             }
             for c in &g.commits {
-                println!("  {c}");
+                outln!("  {c}");
             }
         }
         if let Some(b) = &d.preview_build {
-            println!("\nPreview build:");
+            outln!("\nPreview build:");
             match &b.host {
-                Some(h) => println!("  path: {} (on {h})", b.path),
-                None => println!("  path: {}", b.path),
+                Some(h) => outln!("  path: {} (on {h})", b.path),
+                None => outln!("  path: {}", b.path),
             }
             let short = b.commit.get(..7).unwrap_or(&b.commit);
             let stale = if b.stale {
@@ -229,13 +280,13 @@ impl Out {
             } else {
                 ""
             };
-            println!("  commit: {short}{stale}");
-            println!("  built: {}", b.built_at);
+            outln!("  commit: {short}{stale}");
+            outln!("  built: {}", b.built_at);
         }
         if !d.attachments.is_empty() {
-            println!("\nAttachments:");
+            outln!("\nAttachments:");
             for a in &d.attachments {
-                println!(
+                outln!(
                     "  {}  {}",
                     a.kind,
                     a.title
@@ -246,9 +297,9 @@ impl Out {
             }
         }
         if !d.comments.is_empty() {
-            println!("\nComments:");
+            outln!("\nComments:");
             for c in &d.comments {
-                println!(
+                outln!(
                     "  {} ({}):\n    {}",
                     c.author.as_ref().map(|a| a.name.as_str()).unwrap_or("?"),
                     c.created_at,
@@ -257,9 +308,9 @@ impl Out {
             }
         }
         if !d.sessions.is_empty() {
-            println!("\nWork log:");
+            outln!("\nWork log:");
             for s in &d.sessions {
-                println!(
+                outln!(
                     "  {}  {}  {}{}",
                     s.session_id,
                     s.actor.name,
@@ -270,28 +321,28 @@ impl Out {
                         .unwrap_or_default()
                 );
                 if s.usage.total_tokens > 0 {
-                    println!("    usage: {}", crate::commands::usage::fmt_usage(&s.usage));
+                    outln!("    usage: {}", crate::commands::usage::fmt_usage(&s.usage));
                 }
                 if let Some(t) = s.active_seconds {
-                    println!("    active time: {}", format_active_time(t));
+                    outln!("    active time: {}", format_active_time(t));
                 }
                 for c in &s.commits {
-                    println!("    {c}");
+                    outln!("    {c}");
                 }
                 for n in &s.notes {
-                    println!("    note: {}", n.body.trim());
+                    outln!("    note: {}", n.body.trim());
                 }
             }
         }
         if d.usage.total_tokens > 0 {
-            println!("\nUsage: {}", crate::commands::usage::fmt_usage(&d.usage));
+            outln!("\nUsage: {}", crate::commands::usage::fmt_usage(&d.usage));
         }
         if let Some(t) = d.issue.active_seconds {
-            println!("Active time: {}", format_active_time(t));
+            outln!("Active time: {}", format_active_time(t));
         }
         let minutes = d.issue.estimate_minutes.map(|m| format!("{m} minutes"));
         let cost = d.issue.estimate_cost_usd.map(|c| format!("${c:.2}"));
-        println!(
+        outln!(
             "Estimate: {} · {}",
             minutes.as_deref().unwrap_or("no time"),
             cost.as_deref().unwrap_or("no cost")
@@ -364,7 +415,7 @@ pub fn table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
                 s.push_str(&format!("{c:<w$}  ", w = widths[i]));
             }
         }
-        println!("{}", s.trim_end());
+        outln!("{}", s.trim_end());
     };
     line(headers.to_vec());
     for r in rows {

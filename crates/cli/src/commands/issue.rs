@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use llmtodo_api_types::*;
 
+use crate::output::outln;
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -712,7 +713,7 @@ async fn claim_issue(app: &App, c: &llmtodo_client::Client, key: &str, steal: bo
     if app.out.json {
         app.out.ser(&r);
     } else {
-        println!(
+        outln!(
             "{} {} by {}",
             r.issue.key,
             if r.changed {
@@ -744,7 +745,7 @@ async fn analyze_issue(app: &App, c: &llmtodo_client::Client, key: &str, done: b
             (true, true) => "no longer analyzing",
             (true, false) => "had no analyzing mark from this session",
         };
-        println!("{} {what}", r.issue.key);
+        outln!("{} {what}", r.issue.key);
     }
     Ok(())
 }
@@ -870,7 +871,7 @@ async fn ask_question(
             "waiting_on": d.issue.waiting_on,
         }));
     } else if let Some(q) = asked {
-        println!("{} {}: {}", d.issue.key, q.id, q.text);
+        outln!("{} {}: {}", d.issue.key, q.id, q.text);
     }
     Ok(())
 }
@@ -912,7 +913,7 @@ fn print_answer_result(app: &App, d: &IssueDetail, id: &str) {
             "waiting_on": d.issue.waiting_on,
         }));
     } else {
-        println!(
+        outln!(
             "{} {}: {} ({open} open)",
             d.issue.key,
             q.map_or(id, |q| q.id.as_str()),
@@ -944,15 +945,15 @@ async fn list_questions(
     if app.out.json {
         app.out.ser(&rows);
     } else if rows.is_empty() {
-        println!("No questions.");
+        outln!("No questions.");
     } else {
         for r in &rows {
-            println!("{} {}  {}", r.key, r.question.id, r.question.text);
+            outln!("{} {}  {}", r.key, r.question.id, r.question.text);
             for o in &r.question.options {
-                println!("    {}) {}", o.letter, o.text);
+                outln!("    {}) {}", o.letter, o.text);
             }
             if let Some(a) = &r.question.answer {
-                println!("    Answer: {a}");
+                outln!("    Answer: {a}");
             }
         }
     }
