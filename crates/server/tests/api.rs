@@ -1523,8 +1523,10 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
     let o = owner();
     t.ok(&o, "POST", "/v1/projects", json!({ "name": "Live" }))
         .await;
-    t.ok(&o, "POST", "/v1/projects", json!({ "name": "Dup" }))
+    let dup = t
+        .ok(&o, "POST", "/v1/projects", json!({ "name": "Dup" }))
         .await;
+    let did = dup["id"].as_str().unwrap().to_string();
     let m = t
         .ok(
             &o,
@@ -1582,16 +1584,24 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         "{v}"
     );
 
+    // A write that names "dup" goes into the live project named dup, not
+    // the trashed one whose slug it is.
+    let x = t.issue("x", json!({ "project": "dup" })).await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{x}"), Value::Null)
+        .await;
+    assert_eq!(v["project"], "other", "{v}");
+
     // Writes into the trashed project are refused as not found.
     let writes = [
         (
             "POST",
             "/v1/issues".to_string(),
-            json!({ "title": "x", "project": "dup" }),
+            json!({ "title": "x", "project": did }),
         ),
         (
             "POST",
-            "/v1/projects/dup/milestones".into(),
+            format!("/v1/projects/{did}/milestones"),
             json!({ "name": "M" }),
         ),
         (
@@ -1603,9 +1613,13 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         (
             "POST",
             "/v1/documents".into(),
-            json!({ "project": "dup", "title": "D", "body": "x" }),
+            json!({ "project": did, "title": "D", "body": "x" }),
         ),
-        ("PATCH", "/v1/projects/dup".into(), json!({ "name": "Y" })),
+        (
+            "PATCH",
+            format!("/v1/projects/{did}"),
+            json!({ "name": "Y" }),
+        ),
         (
             "PATCH",
             format!("/v1/issues/{inside}"),
@@ -1623,7 +1637,7 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         ),
         (
             "POST",
-            "/v1/projects/dup/repos".into(),
+            format!("/v1/projects/{did}/repos"),
             json!({ "repo": "o/r" }),
         ),
     ];
@@ -1657,6 +1671,9 @@ async fn trashed_projects_refuse_writes_and_keep_their_slug() {
         .ok(&o, "POST", "/v1/projects/dup/restore", Value::Null)
         .await;
     assert_eq!(p["deleted_at"], Value::Null);
+    // A restored project goes after the live ones, as a new one does.
+    let live = t.ok(&o, "GET", "/v1/projects", Value::Null).await;
+    assert_eq!(slugs(live).last().map(String::as_str), Some("dup"));
     assert_eq!(
         t.err(&o, "POST", "/v1/projects/dup/restore", Value::Null)
             .await,

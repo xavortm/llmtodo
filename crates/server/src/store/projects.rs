@@ -42,12 +42,22 @@ pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     resolve_preferring(conn, r, false).await
 }
 
-/// Resolves a project that a write goes into. A trashed one is not found,
-/// with `trashed: true`, as for issues (LLM-859).
-pub async fn resolve_live(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
-    let p = resolve(conn, r).await?;
-    refuse_trashed(&p)?;
-    Ok(p)
+/// The live project a ref names, or None: an ID match first, then a slug,
+/// then a name. A write that resolved a trashed project by its slug or name
+/// takes this one instead, so a new project named like a trashed one still
+/// works by its name (LLM-859).
+pub async fn live_match(conn: &mut Conn, r: &str) -> ApiResult<Option<ProjectRow>> {
+    let r = r.trim();
+    Ok(backend::query_as::<ProjectRow>(crate::sql!(
+        "SELECT {COLS} FROM projects WHERE deleted_at IS NULL AND (id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE) ORDER BY (id = ?) DESC, (slug = ? COLLATE NOCASE) DESC LIMIT 1"
+    ))
+    .bind(r)
+    .bind(r)
+    .bind(r)
+    .bind(r)
+    .bind(r)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// Refuses a write into a trashed project with not_found and `trashed:
@@ -98,13 +108,13 @@ pub async fn trashed_with_slug(conn: &mut Conn, slug: &str) -> ApiResult<Option<
 }
 
 /// The IDs of projects named by slug, ID or name, in the order of `refs`,
-/// in one statement. Picks as [`resolve`] does: a live project before a
-/// trashed one, and an ID match first. Fails on the first ref that names no
-/// project (LLM-651).
+/// in one statement. Picks as [`resolve`] does: an ID match first, then a
+/// slug, then a live project before a trashed one. Fails on the first ref
+/// that names no project (LLM-651).
 pub async fn resolve_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<String>> {
     let trimmed: Vec<&str> = refs.iter().map(|r| r.trim()).collect();
-    let found: Vec<(String, String, Option<String>)> = backend::query_as(
-        "SELECT r.value, p.id, p.deleted_at FROM json_each(?) r JOIN projects p
+    let found: Vec<(String, String, String, Option<String>)> = backend::query_as(
+        "SELECT r.value, p.id, p.slug, p.deleted_at FROM json_each(?) r JOIN projects p
          ON p.id = r.value OR p.slug = r.value COLLATE NOCASE OR p.name = r.value COLLATE NOCASE",
     )
     .bind(serde_json::to_string(&trimmed)?)
@@ -115,9 +125,11 @@ pub async fn resolve_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<Stri
         .map(|t| {
             found
                 .iter()
-                .filter(|(v, _, _)| v == t)
-                .min_by_key(|(v, id, deleted)| (deleted.is_some(), id != v))
-                .map(|(_, id, _)| id.clone())
+                .filter(|(v, _, _, _)| v == t)
+                .min_by_key(|(v, id, slug, deleted)| {
+                    (id != v, !slug.eq_ignore_ascii_case(v), deleted.is_some())
+                })
+                .map(|(_, id, _, _)| id.clone())
                 .ok_or_else(|| ApiError::not_found("project", t))
         })
         .collect()
@@ -385,8 +397,10 @@ pub async fn touch(c: &mut Conn, id: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// Takes a project out of the trash and puts it after the live projects,
+/// as a new one goes.
 pub async fn untrash(c: &mut Conn, id: &str) -> ApiResult<()> {
-    backend::query("UPDATE projects SET deleted_at = NULL, updated_at = ? WHERE id = ?")
+    backend::query("UPDATE projects SET deleted_at = NULL, updated_at = ?, position = (SELECT COALESCE(MAX(position), -1) + 1 FROM projects WHERE deleted_at IS NULL) WHERE id = ?")
         .bind(now())
         .bind(id)
         .execute(&mut *c)

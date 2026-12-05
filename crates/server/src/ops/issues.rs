@@ -846,16 +846,19 @@ async fn apply_project(
     keep_milestone: bool,
     creating: bool,
 ) -> ApiResult<bool> {
-    let new = match p {
+    let mut new = match p {
         Some(p) => Some(projects::resolve(w.c(), p).await?),
         None => None,
     };
     if new.as_ref().map(|p| &p.id) != row.project_id.as_ref() {
-        // A move into a trashed project is refused. Naming the project the
-        // issue already has is not a move (LLM-859).
-        if let Some(p) = &new {
-            super::projects::live(w, &p.id).await?;
+        // A move into a trashed project is refused, or goes to a live
+        // project the ref also names. Naming the project the issue already
+        // has is not a move (LLM-859).
+        if let Some(r) = p {
+            new = Some(super::projects::live(w, r).await?);
         }
+    }
+    if new.as_ref().map(|p| &p.id) != row.project_id.as_ref() {
         store::issues::set_project(
             w.c(),
             new.as_ref().map(|p| p.id.clone()),

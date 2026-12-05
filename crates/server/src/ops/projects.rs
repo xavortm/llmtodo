@@ -95,9 +95,17 @@ async fn set_color(w: &mut Write<'_>, id: &str, old: Option<&str>, color: &str) 
 /// meanwhile, as an offline edit to a trashed issue does (LLM-471).
 pub(crate) async fn live(w: &mut Write<'_>, r: &str) -> ApiResult<projects::ProjectRow> {
     let p = projects::resolve(w.c(), r).await?;
-    if !crate::offline::replaying() {
-        projects::refuse_trashed(&p)?;
+    if p.deleted_at.is_none() || crate::offline::replaying() {
+        return Ok(p);
     }
+    // A slug or name can also match a live project, such as one made after
+    // the trashed one with another slug.
+    if p.id != r.trim()
+        && let Some(live) = projects::live_match(w.c(), r).await?
+    {
+        return Ok(live);
+    }
+    projects::refuse_trashed(&p)?;
     Ok(p)
 }
 
@@ -195,7 +203,9 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult
         if slug.is_empty() {
             return Err(ApiError::validation("project slug is empty"));
         }
-        slug_not_in_trash(w, &slug).await?;
+        if !slug.eq_ignore_ascii_case(&p.slug) {
+            slug_not_in_trash(w, &slug).await?;
+        }
         store::projects::set_slug(w.c(), &slug, &p.id)
             .await
             .on_duplicate(&slug, || project_clash(&slug))?;
@@ -311,6 +321,10 @@ pub async fn set_order(w: &mut Write<'_>, req: ProjectOrder) -> ApiResult<()> {
 pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
     let p = projects::resolve(w.c(), r).await?;
     if p.deleted_at.is_some() {
+        // A change made offline that the trash already holds is done.
+        if crate::offline::replaying() {
+            return Ok(p.id);
+        }
         return Err(ApiError::validation(format!(
             "project {} is already in the trash",
             p.slug
@@ -333,6 +347,9 @@ pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
 pub async fn restore(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
     let p = projects::resolve_trashed(w.c(), r).await?;
     if p.deleted_at.is_none() {
+        if crate::offline::replaying() {
+            return Ok(p.id);
+        }
         return Err(ApiError::validation(format!(
             "project {} is not in the trash",
             p.slug

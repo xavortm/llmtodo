@@ -74,7 +74,9 @@ pub async fn save_poll(
 }
 
 pub async fn repo_count(c: &mut Conn) -> ApiResult<i64> {
-    Ok(backend::query_scalar("SELECT count(*) FROM project_repos")
+    Ok(backend::query_scalar(
+        "SELECT count(*) FROM project_repos r JOIN projects p ON p.id = r.project_id WHERE p.deleted_at IS NULL",
+    )
         .fetch_one(&mut *c)
         .await?)
 }
