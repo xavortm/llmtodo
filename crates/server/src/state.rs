@@ -215,6 +215,17 @@ where
                 "{CONTEXT_HEADER}: head must be a 7 to 64 character hex commit hash"
             )));
         }
+        // The branch and worktree go to the git panel on a claim, so they
+        // follow the same rules as `issue update --branch` (LLM-847).
+        if let Some(b) = &client.branch {
+            llmtodo_core::single_line("branch", b, llmtodo_core::MAX_BRANCH)?;
+        }
+        if let Some(wt) = &client.worktree {
+            llmtodo_core::absolute_path("worktree", wt)?;
+        }
+        if let Some(h) = &client.host {
+            llmtodo_core::single_line("host", h, llmtodo_core::MAX_NAME)?;
+        }
         state.note_request();
         let actor = state.resolve_actor(&client.actor).await?;
         Ok(Ctx { client, actor })

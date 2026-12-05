@@ -14,6 +14,9 @@ pub const MAX_NAME: usize = 100;
 pub const MAX_BRANCH: usize = 255;
 /// The longest worktree path, in characters.
 pub const MAX_PATH: usize = 1024;
+/// The longest actor harness, model or effort, in characters. Some model
+/// IDs, such as a Bedrock inference-profile ARN, pass 100.
+pub const MAX_ACTOR_PART: usize = 200;
 
 /// Why a value is not a valid single line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +29,8 @@ pub enum LineError {
         len: usize,
         max: usize,
     },
+    /// A path that must be absolute is relative.
+    RelativePath { field: String, value: String },
 }
 
 impl LineError {
@@ -34,12 +39,15 @@ impl LineError {
         match self {
             LineError::ControlCharacter { .. } => "single_line",
             LineError::TooLong { .. } => "max_length",
+            LineError::RelativePath { .. } => "absolute_path",
         }
     }
 
     pub fn field(&self) -> &str {
         match self {
-            LineError::ControlCharacter { field } | LineError::TooLong { field, .. } => field,
+            LineError::ControlCharacter { field }
+            | LineError::TooLong { field, .. }
+            | LineError::RelativePath { field, .. } => field,
         }
     }
 }
@@ -51,6 +59,9 @@ impl fmt::Display for LineError {
                 f,
                 "{field} must be one line, with no newlines, tabs or other control characters"
             ),
+            LineError::RelativePath { field, value } => {
+                write!(f, "{field} must be an absolute path, got {value:?}")
+            }
             LineError::TooLong { field, len, max } => {
                 write!(f, "{field} is {len} characters long; the limit is {max}")
             }
@@ -60,12 +71,21 @@ impl fmt::Display for LineError {
 
 impl std::error::Error for LineError {}
 
+/// True for a character that breaks a line or the direction of the text
+/// after it: control characters, the Unicode line and paragraph separators,
+/// and the bidi embeddings, overrides and isolates. The plain direction marks
+/// U+200E and U+200F stay allowed, since right-to-left text needs them.
+fn breaks_a_line(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 /// Trims `value` and checks that it is one line of at most `max` characters
 /// with no control characters. Returns the trimmed value. An empty value
 /// passes: each caller decides whether empty is allowed.
 pub fn single_line<'a>(field: &str, value: &'a str, max: usize) -> Result<&'a str, LineError> {
     let value = value.trim();
-    if value.chars().any(char::is_control) {
+    if value.chars().any(breaks_a_line) {
         return Err(LineError::ControlCharacter {
             field: field.to_string(),
         });
@@ -76,6 +96,19 @@ pub fn single_line<'a>(field: &str, value: &'a str, max: usize) -> Result<&'a st
             field: field.to_string(),
             len,
             max,
+        });
+    }
+    Ok(value)
+}
+
+/// [`single_line`] for a path that must also be absolute, such as a
+/// worktree. An empty value passes.
+pub fn absolute_path<'a>(field: &str, value: &'a str) -> Result<&'a str, LineError> {
+    let value = single_line(field, value, MAX_PATH)?;
+    if !value.is_empty() && !std::path::Path::new(value).is_absolute() {
+        return Err(LineError::RelativePath {
+            field: field.to_string(),
+            value: value.to_string(),
         });
     }
     Ok(value)
@@ -108,11 +141,28 @@ mod tests {
             "bell\x07",
             "del\x7f",
             "c1\u{85}x",
+            "ls\u{2028}x",
+            "ps\u{2029}x",
+            "rlo\u{202E}x",
+            "isolate\u{2066}x",
         ] {
             let e = single_line("title", bad, 100).unwrap_err();
             assert_eq!(e.rule(), "single_line", "{bad:?}");
             assert_eq!(e.field(), "title");
         }
+    }
+
+    #[test]
+    fn keeps_direction_marks() {
+        assert!(single_line("title", "שלום\u{200F} ok", 100).is_ok());
+    }
+
+    #[test]
+    fn paths_must_be_absolute() {
+        assert_eq!(absolute_path("worktree", " /tmp/wt "), Ok("/tmp/wt"));
+        assert_eq!(absolute_path("worktree", ""), Ok(""));
+        let e = absolute_path("worktree", "rel/path").unwrap_err();
+        assert_eq!(e.rule(), "absolute_path");
     }
 
     #[test]

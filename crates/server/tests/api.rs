@@ -567,6 +567,51 @@ async fn single_line_fields_refuse_newlines_control_characters_and_length() {
         assert_eq!(e["details"]["rule"], rule, "{body}: {v}");
     }
 
+    // Unicode line separators and bidi overrides break a line too.
+    for title in ["a\u{2028}b", "a\u{2029}b", "a\u{202E}b", "a\u{2066}b"] {
+        let (s, v) = t
+            .call(&o, "POST", "/v1/issues", json!({ "title": title }))
+            .await;
+        assert_eq!(s, 422, "{title:?}: {v}");
+    }
+    // A document needs a slug with letters or digits.
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            "/v1/documents",
+            json!({ "project": "proj", "title": "???", "body": "x" }),
+        )
+        .await;
+    assert_eq!(s, 422, "{v}");
+
+    // The branch and worktree a claim records follow the same rules.
+    let mut bad = agent("bad-git");
+    bad.0.branch = Some("a\nb".into());
+    let (s, v) = t
+        .call(&bad, "POST", &format!("/v1/issues/{k}/claim"), json!({}))
+        .await;
+    assert_eq!(
+        (s, &v["error"]["details"]["field"]),
+        (422, &json!("branch")),
+        "{v}"
+    );
+    let mut bad = agent("bad-git");
+    bad.0.worktree = Some("rel/path".into());
+    let (s, v) = t
+        .call(&bad, "POST", &format!("/v1/issues/{k}/claim"), json!({}))
+        .await;
+    assert_eq!(
+        (s, &v["error"]["details"]["rule"]),
+        (422, &json!("absolute_path")),
+        "{v}"
+    );
+
+    // A long model ID, such as a Bedrock ARN, fits.
+    let mut arn = agent("arn");
+    arn.0.actor.model = Some(format!("arn:aws:bedrock:{}", "x".repeat(130)));
+    t.ok(&arn, "GET", "/v1/actors/me", Value::Null).await;
+
     // An actor part with a newline is refused before anything is stored.
     let mut odd = agent("odd");
     odd.0.actor.harness = Some("x\ny".into());

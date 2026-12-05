@@ -69,9 +69,9 @@ pub async fn seed(pool: &Pool) -> anyhow::Result<()> {
 /// Finds or creates the actor a request names.
 pub async fn resolve_input(pool: &Pool, input: &ActorInput) -> ApiResult<Actor> {
     // Each part is one short line, as the app and tables show it (LLM-847).
-    let clean = |field: &str, s: &Option<String>| -> ApiResult<Option<String>> {
+    let clean = |field: &str, s: &Option<String>, max: usize| -> ApiResult<Option<String>> {
         Ok(s.as_deref()
-            .map(|s| llmtodo_core::single_line(field, s, llmtodo_core::MAX_NAME))
+            .map(|s| llmtodo_core::single_line(field, s, max))
             .transpose()?
             .filter(|s| !s.is_empty())
             .map(str::to_string))
@@ -79,9 +79,13 @@ pub async fn resolve_input(pool: &Pool, input: &ActorInput) -> ApiResult<Actor> 
     match input.kind {
         ActorKind::Agent => {
             let (h, m, e) = (
-                clean("actor harness", &input.harness)?,
-                clean("actor model", &input.model)?,
-                clean("actor effort", &input.effort)?,
+                clean(
+                    "actor harness",
+                    &input.harness,
+                    llmtodo_core::MAX_ACTOR_PART,
+                )?,
+                clean("actor model", &input.model, llmtodo_core::MAX_ACTOR_PART)?,
+                clean("actor effort", &input.effort, llmtodo_core::MAX_ACTOR_PART)?,
             );
             let found = backend::query_as::<Row>(crate::sql!(
                 "SELECT {COLS} FROM actors WHERE kind = 'agent' AND coalesce(harness, '') = coalesce(?, '') AND coalesce(model, '') = coalesce(?, '') AND coalesce(effort, '') = coalesce(?, '')"
@@ -106,7 +110,7 @@ pub async fn resolve_input(pool: &Pool, input: &ActorInput) -> ApiResult<Actor> 
                 .await?;
             Box::pin(resolve_input(pool, input)).await
         }
-        ActorKind::Human => match clean("actor name", &input.name)? {
+        ActorKind::Human => match clean("actor name", &input.name, llmtodo_core::MAX_NAME)? {
             None => owner(pool).await,
             Some(name) if name.eq_ignore_ascii_case(OWNER_NAME) => owner(pool).await,
             Some(name) => {

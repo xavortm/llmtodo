@@ -447,18 +447,10 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
     }
     if let Some(wt) = req.worktree.as_deref() {
         let new = wt
-            .map(|wt| llmtodo_core::single_line("worktree", wt, llmtodo_core::MAX_PATH))
+            .map(|wt| llmtodo_core::absolute_path("worktree", wt))
             .transpose()?
             .filter(|wt| !wt.is_empty())
             .map(str::to_string);
-        if let Some(wt) = &new
-            && !std::path::Path::new(wt).is_absolute()
-        {
-            return Err(ApiError::validation(format!(
-                "worktree must be an absolute path, got {wt:?}"
-            ))
-            .with_details(json!({ "field": "worktree", "rule": "absolute_path" })));
-        }
         let new_host = new.as_ref().and(w.ctx.client.host.clone());
         if new != worktree || new_host != host {
             store::issues::set_git_worktree(w.c(), new.as_deref(), new_host.as_deref(), id).await?;

@@ -26,4 +26,7 @@ pub use questions::{Question, QuestionOption, open_questions, questions};
 pub use review::{
     Review, is_default_review_status, render_review, review, review_missing, review_notes,
 };
-pub use text::{LineError, MAX_BRANCH, MAX_NAME, MAX_PATH, MAX_TITLE, single_line};
+pub use text::{
+    LineError, MAX_ACTOR_PART, MAX_BRANCH, MAX_NAME, MAX_PATH, MAX_TITLE, absolute_path,
+    single_line,
+};

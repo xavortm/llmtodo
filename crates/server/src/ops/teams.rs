@@ -15,7 +15,10 @@ pub async fn create(w: &mut Write<'_>, req: CreateTeam) -> ApiResult<String> {
     w.catalog_changed();
     let key = llmtodo_core::normalize_team_key(&req.key)
         .map_err(|e| ApiError::validation(e.to_string()))?;
-    let id = teams::create(w.c(), &key, &req.name, None)
+    // Checked here, not in the store: the Linear import shares the store's
+    // create and keeps Linear's names as they are.
+    let name = llmtodo_core::single_line("team name", &req.name, llmtodo_core::MAX_NAME)?;
+    let id = teams::create(w.c(), &key, name, None)
         .await
         .on_duplicate(&key, || format!("a team with key {key:?} already exists"))?;
     w.event(
