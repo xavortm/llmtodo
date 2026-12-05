@@ -1859,6 +1859,69 @@ async fn non_finite_estimates_and_prices_are_refused() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // A finite price over the cap would make costs overflow (LLM-875).
+    for price in [
+        "x=1,1e308",
+        "x=2000000,1",
+        "x=1,1,1,1,1e7",
+        "x=600000,1",
+        "x=-1,1",
+    ] {
+        let out = t
+            .bare_cmd(
+                "s1",
+                &[
+                    "--json",
+                    "settings",
+                    "set",
+                    &format!("--model-price={price}"),
+                ],
+            )
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{price}: {out:?}");
+        let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1000000"),
+            "{err}"
+        );
+    }
+    let out = t
+        .bare_cmd(
+            "s1",
+            &[
+                "--json",
+                "settings",
+                "set",
+                "--model-price=x=1000000,1000000,1000000,1000000,1",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the cap itself is allowed: {out:?}"
+    );
+    // The server refuses it too.
+    let out = t
+        .bare_cmd(
+            "s1",
+            &[
+                "--json",
+                "api",
+                "PATCH",
+                "/v1/settings",
+                "--body",
+                r#"{"model_prices":{"x":{"input":1,"output":1e308,"cache_write_5m":0,"cache_write_1h":0,"cache_read":0}}}"#,
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
     // `cmd` gives new issues an estimate of $1.50.
     let v = t.json("s1", &["issue", "view", "LLM-1"]);
     assert_eq!(v["estimate_cost_usd"], 1.5, "the estimate is unchanged");

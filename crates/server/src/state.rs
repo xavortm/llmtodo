@@ -98,12 +98,22 @@ impl Inner {
     }
 
     /// The actor a request names, from the cache when it was seen before.
-    async fn resolve_actor(&self, input: &llmtodo_api_types::ActorInput) -> ApiResult<Actor> {
+    /// A read (`store` false) does not store a new one (LLM-854). An actor
+    /// not stored yet is not cached: another server or a replay may store
+    /// it, and the next request must find that row.
+    async fn resolve_actor(
+        &self,
+        input: &llmtodo_api_types::ActorInput,
+        store: bool,
+    ) -> ApiResult<Actor> {
         let key = format!("{input:?}");
         if let Some(a) = self.actor_cache.lock().expect("actor cache lock").get(&key) {
             return Ok(a.clone());
         }
-        let actor = store::actors::resolve_input(&self.pool(), input).await?;
+        let actor = store::actors::resolve_input(&self.pool(), input, store).await?;
+        if actor.id.as_uuid().is_nil() {
+            return Ok(actor);
+        }
         self.actor_cache
             .lock()
             .expect("actor cache lock")
@@ -218,7 +228,12 @@ where
         let mut client = client;
         clean_context(&mut client);
         state.note_request();
-        let actor = state.resolve_actor(&client.actor).await?;
+        // A read route, such as a GET or `POST /v1/issues/query`, stores no
+        // new actor (LLM-854).
+        use llmtodo_api_types::routes as route_table;
+        let write = route_table::Method::parse(parts.method.as_str())
+            .is_some_and(|m| route_table::is_write(m, parts.uri.path()));
+        let actor = state.resolve_actor(&client.actor, write).await?;
         Ok(Ctx { client, actor })
     }
 }

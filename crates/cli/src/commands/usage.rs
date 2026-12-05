@@ -37,7 +37,11 @@ pub fn fmt_usage(u: &UsageSummary) -> String {
         .cost_usd
         .map(|c| format!("${c:.2}"))
         .unwrap_or_else(|| "no price".into());
-    let out: u64 = u.by_model.values().map(|m| m.output).sum();
+    let out = u
+        .by_model
+        .values()
+        .map(|m| m.output)
+        .fold(0, u64::saturating_add);
     format!(
         "{} tokens ({} out) · {} requests · {cost}",
         fmt_tokens(u.total_tokens),
@@ -92,4 +96,22 @@ pub async fn run(app: &App, a: UsageArgs) -> CliResult {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LLM-840: output counts of several models saturate.
+    #[test]
+    fn huge_output_counts_do_not_overflow() {
+        let big = TokenUsage {
+            requests: 1,
+            output: u64::MAX,
+            ..TokenUsage::default()
+        };
+        let by_model = [("a".to_string(), big), ("b".to_string(), big)].into();
+        let line = fmt_usage(&UsageSummary::build(by_model, &Default::default()));
+        assert!(line.contains("2 requests"), "{line}");
+    }
 }
