@@ -4819,7 +4819,7 @@ async fn search_finds_words_inside_unspaced_text() {
     let b = t
         .issue("Quiet issue", json!({ "description": "Ship it 🚀 today." }))
         .await;
-    let c = t.issue("Z̷̢a̶l̸g̵o", json!({})).await;
+    let c = t.issue("Z̷̢a̶l̸g̵o ⭐", json!({})).await;
     t.ok(
         &o,
         "POST",
@@ -4852,6 +4852,9 @@ async fn search_finds_words_inside_unspaced_text() {
     // LIKE wildcards in a word are plain characters.
     assert!(search_keys(&t, "text", "日_語").await.is_empty());
     assert_eq!(search_keys(&t, "text", "🚀").await, [b.as_str()]);
+    // An emoji stuck to a word searches both, each its own way.
+    assert_eq!(search_keys(&t, "text", "🚀Ship").await, [b.as_str()]);
+    assert_eq!(search_keys(&t, "text", "⭐").await, [c.as_str()]);
     assert_eq!(search_keys(&t, "text", "评论").await, [b.as_str()]);
     assert_eq!(search_keys(&t, "text", "Z̷̢a̶l̸g̵o").await, [c.as_str()]);
     if llmtodo_server::testing_postgres() {

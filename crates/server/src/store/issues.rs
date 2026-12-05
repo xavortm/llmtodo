@@ -487,18 +487,17 @@ fn is_combining_mark(c: char) -> bool {
 }
 
 /// Letters of scripts written without spaces between words, such as Chinese
-/// and Japanese, and emoji. The tokenizers of both backends take a whole run
-/// of them as one word, or skip emoji, so a word inside such a run is found
-/// as a substring instead (LLM-868). Korean is here too, since its particles
-/// join the word before them.
-fn is_unspaced(c: char) -> bool {
+/// and Japanese. The tokenizers of both backends take a whole run of them as
+/// one word, so a word inside such a run is found as a substring instead
+/// (LLM-868). Korean is here too, since its particles join the word before
+/// them.
+fn is_unspaced_letter(c: char) -> bool {
     matches!(
         c as u32,
         0x0E00..=0x0EFF // Thai, Lao
             | 0x1000..=0x109F // Myanmar
             | 0x1100..=0x11FF // Hangul Jamo
             | 0x1780..=0x17FF // Khmer
-            | 0x2600..=0x27BF // symbols and dingbats, with the older emoji
             | 0x2E80..=0x2FDF // CJK and Kangxi radicals
             | 0x3040..=0x30FF // Hiragana, Katakana
             | 0x3100..=0x31FF // Bopomofo, Hangul Jamo, Katakana extensions
@@ -508,24 +507,74 @@ fn is_unspaced(c: char) -> bool {
             | 0xAC00..=0xD7FF // Hangul syllables, Hangul Jamo extension B
             | 0xF900..=0xFAFF // Han compatibility
             | 0xFF66..=0xFF9F // halfwidth Katakana
-            | 0x1F000..=0x1FAFF // emoji
             | 0x20000..=0x323AF // Han extensions B to H
     )
 }
 
+/// Emoji and the symbols that can show as emoji. Neither tokenizer indexes
+/// them, so they too are found as substrings. A zero-width joiner and the
+/// emoji variation selector keep a sequence such as 👩‍💻 together.
+fn is_emoji(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00A9 | 0x00AE // ©, ®
+            | 0x200D // zero-width joiner
+            | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x24C2
+            | 0x2190..=0x21FF // arrows
+            | 0x2300..=0x23FF // technical symbols, such as ⌛ and ⏰
+            | 0x25A0..=0x27BF // shapes, symbols and dingbats
+            | 0x2900..=0x297F // supplemental arrows
+            | 0x2B00..=0x2BFF // symbols and arrows, such as ⭐
+            | 0x3030 | 0x303D | 0x3297 | 0x3299
+            | 0xFE0F // emoji variation selector
+            | 0x1F000..=0x1FAFF // emoji
+    )
+}
+
+/// Characters found as substrings, not through the full-text index.
+fn is_unspaced(c: char) -> bool {
+    is_unspaced_letter(c) || is_emoji(c)
+}
+
 /// The words of free text that a search uses: runs of letters, digits,
 /// combining marks, `_`, inner `-`, and the characters of [`is_unspaced`],
-/// with at least `min_len` characters that are not marks.
+/// with at least `min_len` characters that are not marks. An emoji next to
+/// a letter starts a new word, so `🐛Fix` searches `🐛` and `Fix`.
 pub fn search_words(text: &str, min_len: usize) -> Vec<String> {
     let word_char = |c: char| {
         c.is_alphanumeric() || c == '_' || c == '-' || is_combining_mark(c) || is_unspaced(c)
     };
-    text.split(|c: char| !word_char(c))
+    let mut words = Vec::new();
+    for run in text.split(|c: char| !word_char(c)) {
+        // Splits where emoji meet other characters. A mark stays with the
+        // character before it.
+        let mut start = 0;
+        let mut last: Option<bool> = None;
+        for (i, c) in run.char_indices() {
+            if is_combining_mark(c) {
+                continue;
+            }
+            let emoji = is_emoji(c);
+            if last.is_some_and(|l| l != emoji) {
+                words.push(&run[start..i]);
+                start = i;
+            }
+            last = Some(emoji);
+        }
+        words.push(&run[start..]);
+    }
+    words
+        .into_iter()
         .map(|w| {
-            w.trim_start_matches(|c: char| c == '-' || is_combining_mark(c))
-                .trim_end_matches('-')
+            w.trim_start_matches(|c: char| c == '-' || c == '\u{200D}' || is_combining_mark(c))
+                .trim_end_matches(['-', '\u{200D}'])
         })
-        .filter(|w| w.chars().filter(|c| !is_combining_mark(*c)).count() >= min_len)
+        .filter(|w| {
+            w.chars()
+                .filter(|c| !is_combining_mark(*c) && *c != '\u{200D}' && *c != '\u{FE0F}')
+                .count()
+                >= min_len
+        })
         .map(str::to_string)
         .collect()
 }
@@ -1840,6 +1889,17 @@ mod tests {
         );
         // Marks do not count toward the length.
         assert!(super::search_words("ab\u{301}", 3).is_empty());
+        // An emoji next to a letter is its own word; a joined sequence and
+        // the symbols that show as emoji stay whole.
+        assert_eq!(
+            super::search_words("🐛Fix login", 1),
+            ["🐛", "Fix", "login"]
+        );
+        assert_eq!(
+            super::search_words("👩\u{200D}💻 ⭐ ⏰", 1),
+            ["👩\u{200D}💻", "⭐", "⏰"]
+        );
+        assert_eq!(super::search_words("API日本語", 1), ["API日本語"]);
 
         let s = super::Search::text("Straße 日本語 🚀").unwrap();
         assert_eq!(s.fts.as_deref(), Some("\"Straße\""));
