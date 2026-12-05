@@ -2675,6 +2675,27 @@ async fn answer_q1(t: &T, k: &str) -> Value {
     .await
 }
 
+/// LLM-845: an answer needs text. Only undo-answer opens a question again.
+#[tokio::test]
+async fn an_empty_answer_is_refused() {
+    let t = T::new().await;
+    let k = asked(&t).await;
+    answer_q1(&t, &k).await;
+    for blank in ["", "  "] {
+        let (code, body) = t
+            .call(
+                &owner(),
+                "PATCH",
+                &format!("/v1/issues/{k}"),
+                json!({ "patches": [{ "op": "answer_question", "id": "Q1", "answer": blank }] }),
+            )
+            .await;
+        assert_eq!(code, 422, "{body}");
+        assert_eq!(body["error"]["code"], "validation");
+    }
+    t.stop().await;
+}
+
 /// Undo reopens the question and waits on the owner again, and the
 /// description is the same text as before the answer.
 #[tokio::test]
@@ -3761,7 +3782,13 @@ async fn backfill_rebuilds_the_table_and_keeps_answer_authors() {
     // Answered, taken back, then answered by someone else: the newest wins.
     let again = t.issue("Again", json!({ "description": ONE_OPEN })).await;
     answer_as(&t, &a1, &again, "Q1", "one").await;
-    answer_as(&t, &o, &again, "Q1", "").await;
+    t.ok(
+        &a1,
+        "POST",
+        &format!("/v1/issues/{again}/questions/Q1/undo-answer"),
+        json!({}),
+    )
+    .await;
     answer_as(&t, &o, &again, "Q1", "two").await;
 
     // The answer is in the first revision, so no revision shows its author.
