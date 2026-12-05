@@ -57,9 +57,10 @@ pub struct Metrics {
 impl Metrics {
     pub fn at(zoom: f32) -> Self {
         let r = |v: f32| (v * zoom).round();
-        let cell = r(9.);
         let gap = r(2.).max(1.);
         let mark = r(1.).max(1.);
+        // As many px on each side of the busy mark.
+        let cell = r(9.) + (r(9.) - mark).rem_euclid(2.);
         let (pad_top, pad_bottom, label_row) = (r(6.), r(4.), r(13.));
         let grid = cell * 7. + gap * 6.;
         Self {
@@ -211,10 +212,10 @@ pub struct DayChart {
     drawn: Option<(SharedString, usize)>,
     /// The day under the pointer, by index. The readout shows it.
     hovered: Option<usize>,
-    /// The top of the hovered day's cell while its list shows. The list
-    /// opens on the strip's top edge, so the pointer climbs over the days
-    /// above to reach it, and they wait (LLM-657).
-    aim: Option<gpui_kit::Pixels>,
+    /// The hovered day while its list shows. The list opens on the strip's
+    /// top edge, so the pointer climbs over the days above to reach it,
+    /// and they wait (LLM-657).
+    aim: Option<Aim>,
     /// The day, or no day, the pointer reached while climbing, with the
     /// pointer's x. It takes over once the pointer rests there for
     /// [`AIM_FOR`].
@@ -229,6 +230,26 @@ pub struct DayChart {
     /// How often the strip counted its days from the store, for tests.
     #[cfg(test)]
     pub builds: std::cell::Cell<usize>,
+}
+
+/// Where the pointer climbs to the open list from.
+#[derive(Debug, Clone, Copy)]
+struct Aim {
+    /// The top of the hovered day's cell.
+    top: gpui_kit::Pixels,
+    /// The pointer's x when the list opened, which the list centers on.
+    x: gpui_kit::Pixels,
+    /// How far either side of `x` a climb may stray: two days.
+    reach: gpui_kit::Pixels,
+    /// The highest the pointer has been on this climb.
+    y: gpui_kit::Pixels,
+}
+
+impl Aim {
+    /// The pointer is above the day, near the line up to the list.
+    fn climbing(&self, at: gpui_kit::Point<gpui_kit::Pixels>) -> bool {
+        at.y < self.top && (at.x - self.x).abs() < self.reach
+    }
 }
 
 struct DaysCache {
@@ -298,36 +319,68 @@ impl DayChart {
         days
     }
 
-    /// The pointer moved onto day `next`, or off every day, at `x`. While
-    /// a day's list shows and the pointer is above that day's cell, it is
-    /// climbing to the list: the move waits, and takes over only once the
-    /// pointer rests for [`AIM_FOR`]. Each further move up starts the wait
-    /// again.
+    /// The pointer moved onto day `next`, or off every day. While a day's
+    /// list shows and the pointer climbs above that day toward the list,
+    /// the move waits, and takes over only once the pointer stops rising
+    /// for [`AIM_FOR`]. Any other move takes over at once.
     fn point_at(
         &mut self,
         next: Option<usize>,
         pointer: gpui_kit::Point<gpui_kit::Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(top) = self.aim
-            && pointer.y < top
+        if let Some(aim) = self.aim.as_mut()
+            && aim.climbing(pointer)
         {
+            aim.y = aim.y.min(pointer.y);
             self.pending = Some((next, pointer.x));
-            self.settle = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(AIM_FOR).await;
-                this.update(cx, |this, cx| {
-                    if let Some((next, x)) = this.pending.take() {
-                        this.aim = None;
-                        this.show(next, x, cx);
-                    }
-                })
-                .ok();
-            }));
+            self.wait(cx);
             return;
         }
         self.pending = None;
         self.settle = None;
         self.show(next, pointer.x, cx);
+    }
+
+    /// The pointer moved within the strip. A climb that keeps rising keeps
+    /// waiting; a move down or aside ends it, and the day the pointer is
+    /// on takes over.
+    fn pointer_moved(
+        &mut self,
+        pointer: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_none() {
+            return;
+        }
+        let Some(aim) = self.aim.as_mut() else {
+            return;
+        };
+        if aim.climbing(pointer) && pointer.y <= aim.y {
+            if pointer.y < aim.y {
+                aim.y = pointer.y;
+                self.wait(cx);
+            }
+            return;
+        }
+        self.settle = None;
+        self.take_pending(cx);
+    }
+
+    /// Starts the wait for a climbing pointer again.
+    fn wait(&mut self, cx: &mut Context<Self>) {
+        self.settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AIM_FOR).await;
+            this.update(cx, |this, cx| this.take_pending(cx)).ok();
+        }));
+    }
+
+    /// The day the climbing pointer is on takes over.
+    fn take_pending(&mut self, cx: &mut Context<Self>) {
+        if let Some((next, x)) = self.pending.take() {
+            self.aim = None;
+            self.show(next, x, cx);
+        }
     }
 
     /// Makes day `next` the hovered one, and shows its list when it has
@@ -348,7 +401,13 @@ impl DayChart {
                 .first()
                 .map_or(0, |d| d.date.weekday().to_monday_zero_offset() as usize);
             let row = (lead + ix) % 7;
-            strip.top() + px(m.pad_top + row as f32 * (m.cell + m.gap))
+            let top = strip.top() + px(m.pad_top + row as f32 * (m.cell + m.gap));
+            Aim {
+                top,
+                x,
+                reach: px(2. * (m.cell + m.gap)),
+                y: top,
+            }
         });
         // The list opens above the pointer, on the strip's top edge.
         let at = point(x, strip.top() - px(1.));
@@ -576,6 +635,11 @@ impl Render for DayChart {
                             // The bounds sit inside the 1 px top border.
                             let top = this.bounds.get().top() - px(1.);
                             let at = point(event.position().x, top);
+                            // A pinned list ignores the pointer, so no
+                            // climb waits for it.
+                            this.aim = None;
+                            this.pending = None;
+                            this.settle = None;
                             cx.emit(DayChartEvent::Pick(date, at));
                         },
                     ))
@@ -655,6 +719,11 @@ impl Render for DayChart {
             .size_full()
             // Leaving the strip lets the day go, even one the pointer was
             // aiming past.
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    this.pointer_moved(event.position, cx);
+                }),
+            )
             .on_hover(cx.listener(|this, over: &bool, window, cx| {
                 if !*over {
                     this.aim = None;

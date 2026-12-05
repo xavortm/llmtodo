@@ -343,6 +343,7 @@ fn the_strip_sizes_follow_the_zoom_in_whole_px() {
         }
         assert!(m.gap >= 1. && m.mark >= 1., "a gap and a mark at {zoom}");
         assert!(m.mark_inset * 2. < m.cell, "the mark fits at {zoom}");
+        assert_eq!((m.cell - m.mark) % 2., 0., "the mark centers at {zoom}");
     }
     assert_eq!(Metrics::at(2.).height, 196.);
 }
@@ -529,9 +530,32 @@ fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), ["LLM-103"], "the climb keeps the list");
     cx.executor().advance_clock(AIM_FOR / 2);
     assert_eq!(shown(cx), ["LLM-103"]);
+    // A slow climb inside Nov 2 keeps waiting while it rises.
+    cx.update_window(handle, |_, window, cx| {
+        let mut at = window.find("day-2026-11-02").bounds().center();
+        at.y -= gpui_kit::px(2.);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.executor().advance_clock(AIM_FOR * 3 / 4);
+    assert_eq!(shown(cx), ["LLM-103"], "still rising");
     // The pointer rests on Nov 2, so it takes over.
     cx.executor().advance_clock(AIM_FOR);
     assert_eq!(shown(cx), ["LLM-109"]);
+
+    // A move up two weeks aside is no climb to the list: Fri Oct 23
+    // (LLM-119) takes over at once.
+    hover("day-2026-11-08", cx);
+    assert_eq!(shown(cx), ["LLM-103"]);
+    hover("day-2026-10-23", cx);
+    assert_eq!(shown(cx), ["LLM-119"]);
 }
 
 /// The hovered day's ring sits just outside its cell, empty days too.
