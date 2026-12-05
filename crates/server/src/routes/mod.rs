@@ -84,6 +84,7 @@ fn handlers() -> Vec<(Method, &'static str, MethodRouter<AppState>)> {
         on::<ep::Project, _>(projects::view_project),
         on::<ep::UpdateProject, _>(projects::update_project),
         on::<ep::DeleteProject, _>(projects::delete_project),
+        on::<ep::RestoreProject, _>(projects::restore_project),
         on::<ep::LinkRepo, _>(projects::link_repo),
         on::<ep::UnlinkRepo, _>(projects::unlink_repo),
         on::<ep::Milestones, _>(projects::list_milestones),

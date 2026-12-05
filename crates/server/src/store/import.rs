@@ -184,7 +184,8 @@ pub async fn insert_status(
     position: i64,
     lid: &str,
 ) -> ApiResult<()> {
-    let review = llmtodo_core::is_default_review_status(name);
+    // Only a started status can be a review status (LLM-861).
+    let review = llmtodo_core::is_default_review_status(name) && kind == "started";
     backend::query("INSERT INTO statuses (id, team_id, name, type, color, position, linear_id, review, review_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(id)
         .bind(team_id)
