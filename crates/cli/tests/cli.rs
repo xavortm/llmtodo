@@ -1762,6 +1762,12 @@ async fn unknown_fields_warn() {
         let (_, stderr) = run(&["issue", "query", "--fields", fields]);
         assert!(!stderr.contains("--fields"), "{fields}: {stderr}");
     }
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", ","]);
+    assert!(
+        stdout.contains("\"key\""),
+        "an empty --fields filters nothing: {stdout}"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
     let (_, stderr) = run(&["issue", "query", "--status", "Done", "--fields", "nope"]);
     assert!(
         !stderr.contains("--fields"),

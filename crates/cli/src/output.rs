@@ -199,12 +199,15 @@ impl Out {
         } else {
             !std::io::stdout().is_terminal()
         };
-        let fields = fields.map(|f| {
-            f.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
+        // `--fields ""` names nothing, so it filters nothing.
+        let fields = fields
+            .map(|f| -> Vec<String> {
+                f.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .filter(|f| !f.is_empty());
         Self { json, fields }
     }
 
