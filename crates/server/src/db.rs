@@ -216,7 +216,7 @@ pub async fn create_test_database_for(
                 dir.to_str().is_some(),
                 "the test folder's path is not UTF-8"
             );
-            TestOwner::Folder(dir)
+            TestOwner::Folder(dir, std::process::id())
         }
         None => TestOwner::Process(std::process::id()),
     };
@@ -234,7 +234,7 @@ pub async fn create_test_database_for(
         .rsplit_once('/')
         .context("the test URL needs a database name")?;
     let url = format!("{prefix}/{name}{query}");
-    if let TestOwner::Folder(dir) = &owner {
+    if let TestOwner::Folder(dir, _) = &owner {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join(TEST_DATABASE_MARKER), &url)?;
     }
@@ -243,7 +243,7 @@ pub async fn create_test_database_for(
         .await;
     if let Err(e) = created {
         // No marker may name a database that was never made.
-        if let TestOwner::Folder(dir) = &owner {
+        if let TestOwner::Folder(dir, _) = &owner {
             std::fs::remove_file(dir.join(TEST_DATABASE_MARKER)).ok();
         }
         return Err(e.into());
@@ -263,8 +263,9 @@ pub async fn create_test_database_for(
 enum TestOwner {
     /// A test process, by its id.
     Process(u32),
-    /// A test's data folder, which holds the marker while the test runs.
-    Folder(PathBuf),
+    /// A test's data folder, which holds the marker while the test runs,
+    /// and the process that made it, as a killed run leaves its folders.
+    Folder(PathBuf, u32),
 }
 
 impl TestOwner {
@@ -272,7 +273,9 @@ impl TestOwner {
     fn to_comment(&self, host: &str) -> String {
         match self {
             TestOwner::Process(pid) => format!("llmtodo-test host={host} pid={pid}"),
-            TestOwner::Folder(dir) => format!("llmtodo-test host={host} dir={}", dir.display()),
+            TestOwner::Folder(dir, pid) => {
+                format!("llmtodo-test host={host} pid={pid} dir={}", dir.display())
+            }
         }
     }
 
@@ -285,10 +288,12 @@ impl TestOwner {
             host = Some(h);
             rest = tail;
         }
-        let owner = if let Some(pid) = rest.strip_prefix("pid=") {
-            TestOwner::Process(pid.parse().ok()?)
-        } else {
-            TestOwner::Folder(PathBuf::from(rest.strip_prefix("dir=")?))
+        let rest = rest.strip_prefix("pid=")?;
+        let owner = match rest.split_once(' ') {
+            Some((pid, dir)) => {
+                TestOwner::Folder(PathBuf::from(dir.strip_prefix("dir=")?), pid.parse().ok()?)
+            }
+            None => TestOwner::Process(rest.parse().ok()?),
         };
         Some((host, owner))
     }
@@ -330,6 +335,13 @@ fn live_processes() -> Option<std::collections::HashSet<u32>> {
     (live.contains(&std::process::id()) && live.contains(&1)).then_some(live)
 }
 
+/// Whether a sweep here can tell which processes run, and which machine
+/// this is. Tests of the sweep skip without it.
+#[doc(hidden)]
+pub fn test_sweep_sees_processes() -> bool {
+    live_processes().is_some() && this_host() != "localhost"
+}
+
 /// No test runs this long, so a database this old goes whatever its owner
 /// says: a run killed before its folder was removed, or a process id the
 /// system gave again.
@@ -354,7 +366,21 @@ pub async fn sweep_test_databases(
     .fetch_all(&mut *c)
     .await?;
     let now = Timestamp::now();
-    let mut live: Option<Option<std::collections::HashSet<u32>>> = None;
+    // `ps` runs once a sweep, off the async thread, and only when a
+    // process owns a database.
+    let live = if found
+        .iter()
+        .any(|(_, c)| c.as_deref().is_some_and(|c| c.contains(" pid=")))
+    {
+        tokio::task::spawn_blocking(live_processes)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    // Whether the process has ended, or `None` when `ps` cannot tell.
+    let process_ended = |pid: u32| live.as_ref().map(|live| !live.contains(&pid));
     let mut dropped = Vec::new();
     for (db, comment) in found {
         let Some(made) = uuid::Uuid::try_parse(db.trim_start_matches("llmtodo_test_"))
@@ -376,28 +402,17 @@ pub async fn sweep_test_databases(
         let ended = match owner {
             Some(_) if age > TEST_DATABASE_MAX_AGE => true,
             Some(TestOwner::Process(pid)) => {
-                // `ps` runs once a sweep, off the async thread, and only
-                // when a process owns a database.
-                if live.is_none() {
-                    live = Some(
-                        tokio::task::spawn_blocking(live_processes)
-                            .await
-                            .ok()
-                            .flatten(),
-                    );
-                }
-                match live.as_ref().and_then(Option::as_ref) {
-                    Some(live) => !live.contains(&pid),
-                    None => age > jiff::SignedDuration::from_mins(30),
-                }
+                process_ended(pid).unwrap_or(age > jiff::SignedDuration::from_mins(30))
             }
-            // Ended when the marker is gone, or names another database.
-            Some(TestOwner::Folder(dir)) => {
-                age > grace
-                    && match std::fs::read_to_string(dir.join(TEST_DATABASE_MARKER)) {
-                        Ok(url) => !url.contains(&db),
-                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                    }
+            // Ended with its process, or when the marker is gone or names
+            // another database.
+            Some(TestOwner::Folder(dir, pid)) => {
+                process_ended(pid) == Some(true)
+                    || age > grace
+                        && match std::fs::read_to_string(dir.join(TEST_DATABASE_MARKER)) {
+                            Ok(url) => !url.contains(&db),
+                            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                        }
             }
             None => age > jiff::SignedDuration::from_mins(30),
         };

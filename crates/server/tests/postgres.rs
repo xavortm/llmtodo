@@ -598,13 +598,15 @@ async fn a_round_trip_through_postgres_keeps_every_row() {
     back.close().await;
 }
 
+/// Writes the owner of `name`. A sweep from another test may drop a
+/// database between its CREATE and this, but only one it would drop anyway.
 async fn comment_db(c: &mut sqlx::PgConnection, name: String, owner: String) {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "COMMENT ON DATABASE {name} IS 'llmtodo-test {owner}'"
     )))
     .execute(c)
     .await
-    .unwrap();
+    .ok();
 }
 
 async fn db_exists(c: &mut sqlx::PgConnection, name: String) -> bool {
@@ -624,11 +626,7 @@ async fn db_exists(c: &mut sqlx::PgConnection, name: String) -> bool {
 async fn the_sweep_drops_databases_of_ended_tests() {
     use sqlx::Connection as _;
     needs_postgres!(admin);
-    if !std::process::Command::new("ps")
-        .args(["-A", "-o", "pid="])
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    if !llmtodo_server::db::test_sweep_sees_processes() {
         eprintln!("skipped: the sweep needs ps to tell which processes run");
         return;
     }
@@ -667,6 +665,13 @@ async fn the_sweep_drops_databases_of_ended_tests() {
     )
     .unwrap();
     let removed = tempfile::tempdir().unwrap().path().to_path_buf();
+    let killed = tempfile::tempdir().unwrap();
+    let killed_db = old();
+    std::fs::write(
+        killed.path().join(marker),
+        format!("postgres://x/{killed_db}"),
+    )
+    .unwrap();
     // A folder whose marker now names another database.
     let moved_on = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -674,16 +679,27 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         "postgres://x/llmtodo_test_other",
     )
     .unwrap();
+    let me = std::process::id();
     let cases = [
-        (old(), format!("pid={}", std::process::id()), true),
+        (old(), format!("pid={me}"), true),
         (old(), format!("pid={ended_pid}"), false),
         (
             running_db,
-            format!("dir={}", running.path().display()),
+            format!("pid={me} dir={}", running.path().display()),
             true,
         ),
-        (old(), format!("dir={}", removed.display()), false),
-        (old(), format!("dir={}", moved_on.path().display()), false),
+        (old(), format!("pid={me} dir={}", removed.display()), false),
+        (
+            old(),
+            format!("pid={me} dir={}", moved_on.path().display()),
+            false,
+        ),
+        // A killed run leaves its folder and marker, but not its process.
+        (
+            killed_db,
+            format!("pid={ended_pid} dir={}", killed.path().display()),
+            false,
+        ),
         // Another machine's process: its ids mean nothing here, so only
         // age counts.
         (old(), format!("host=elsewhere pid={ended_pid}"), true),
@@ -729,7 +745,7 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         .await
         .unwrap();
     assert!(!db_exists(&mut c, cases[2].0.clone()).await);
-    for name in [&cases[0].0, &cases[5].0, &fresh] {
+    for name in [&cases[0].0, &cases[6].0, &fresh] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {name}"
         )))
