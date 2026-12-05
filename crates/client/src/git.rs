@@ -904,8 +904,12 @@ mod tests {
     #[test]
     fn a_rebased_worktree_lists_only_its_own_commits() {
         let r = Repo::new();
-        let since = now_secs();
         r.git(".", &["worktree", "add", "-q", "-b", "feat", "wt"]);
+        // The session starts in the worktree, after git made it, as an
+        // issue's session does. Taken before, `since` could fall a second
+        // short of the worktree's first log entry under load, and the logs
+        // would not cover the session (LLM-879).
+        let since = now_secs();
         let first = r.head("wt");
         r.commit("wt", "feat one");
         r.commit("wt", "feat two");
