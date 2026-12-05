@@ -1790,9 +1790,10 @@ pub async fn live_children(c: &mut Conn, parent_id: &str) -> ApiResult<Vec<Strin
     .await?)
 }
 
-/// Live, top-level issues whose parent was cleared from `parent_key` (a
+/// Live, top-level issues whose last parent change cleared `parent_key` (a
 /// JSON string, as the activity stores it) at or after `since`: the
-/// children a trash moved to the top level (LLM-866).
+/// children a trash moved to the top level and nobody moved since
+/// (LLM-866).
 pub async fn detached_by_trash(
     c: &mut Conn,
     parent_key: &str,
@@ -1802,7 +1803,9 @@ pub async fn detached_by_trash(
         "SELECT i.id FROM issues i
          WHERE i.parent_id IS NULL AND i.deleted_at IS NULL
            AND EXISTS (SELECT 1 FROM activity a
-                       WHERE a.issue_id = i.id AND a.entity_id = i.id AND a.field = 'parent'
+                       WHERE a.seq = (SELECT max(b.seq) FROM activity b
+                                      WHERE b.issue_id = i.id AND b.entity_id = i.id
+                                        AND b.field = 'parent')
                          AND a.old = ? AND a.new IS NULL AND a.created_at >= ?)
          ORDER BY i.number",
     )

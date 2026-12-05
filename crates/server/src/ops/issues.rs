@@ -352,7 +352,9 @@ pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
     super::order::leave(w, &row).await?;
     store::issues::trash(w.c(), &row.id).await?;
     // LLM-866: the live children move to the top level, each with an entry
-    // in its own activity. A restore attaches them again.
+    // in its own activity. A restore attaches them again. The trashed issue
+    // is touched first, so the work log counts the write for it.
+    w.touch(&row.id);
     for child_id in store::issues::live_children(w.c(), &row.id).await? {
         let child = issues::row(w.c(), &child_id).await?;
         super::order::leave(w, &child).await?;
@@ -366,6 +368,7 @@ pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
             None,
         )
         .await?;
+        touch_updated(w, &child_id).await?;
     }
     if let Some((claim_id, _, _)) = live_claim(w, &row.id).await? {
         end_claim(w, &row.id, &claim_id, "deleted").await?;
@@ -396,6 +399,7 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
                 )));
             }
             store::issues::untrash(w.c(), &id).await?;
+            w.touch(&id);
             // LLM-866: the children the trash moved to the top level come
             // back when they still have no parent and no cycle forms.
             if let Some(since) = &row.deleted_at {
@@ -414,12 +418,29 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
                         j(&row.key),
                     )
                     .await?;
+                    touch_updated(w, &child_id).await?;
                 }
             }
             // The task came back with no step, so the order stays as it
             // is. The rewrite keeps the parent's order edges exact anyway.
+            // A parent still in the trash lets it go to the top level, as
+            // trashing the parent did for its live children, so restoring
+            // that parent takes it back (LLM-866).
             if let Some(parent) = &row.parent_id {
-                super::order::rewrite_edges(w, parent).await?;
+                if issues::row(w.c(), parent).await?.deleted_at.is_some() {
+                    store::issues::set_parent(w.c(), None, &id).await?;
+                    w.event(
+                        EntityType::Issue,
+                        &id,
+                        Some(&id),
+                        ActivityField::Parent,
+                        j(&row.parent_key),
+                        None,
+                    )
+                    .await?;
+                } else {
+                    super::order::rewrite_edges(w, parent).await?;
+                }
             }
             w.event(
                 EntityType::Issue,

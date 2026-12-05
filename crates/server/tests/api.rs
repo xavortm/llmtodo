@@ -6172,5 +6172,38 @@ async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
         .call(&o, "GET", &format!("/v1/issues/{trashed}"), json!({}))
         .await;
     assert_eq!(v["parent"], json!(parent), "{v}");
+    // A child moved to another parent and back to the top level stays.
+    let wandered = t.issue("Wandered", json!({ "parent": parent })).await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    for p in [json!(other), json!("")] {
+        t.ok(
+            &o,
+            "PATCH",
+            &format!("/v1/issues/{wandered}"),
+            json!({ "parent": p }),
+        )
+        .await;
+    }
+    // A trashed child restored while its parent is in the trash goes to
+    // the top level, and comes back with the parent.
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{trashed}/restore"),
+        json!({}),
+    )
+    .await;
+    assert!(parent_of(&get(trashed.clone()).await).is_null());
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    assert!(parent_of(&get(wandered.clone()).await).is_null());
+    assert_eq!(parent_of(&get(trashed.clone()).await), json!(parent));
+    assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
     t.stop().await;
 }
