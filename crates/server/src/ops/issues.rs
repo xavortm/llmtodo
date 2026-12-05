@@ -47,6 +47,8 @@ pub async fn query(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Page
 /// The IDs of every issue a query matches, with no paging. The app keeps a
 /// saved view exact with it, and reads no full issues to do so.
 pub async fn query_ids(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Vec<IssueId>> {
+    // This answer has no pages, so a limit means nothing here.
+    let q = IssueQuery { limit: None, ..q };
     issues::check_request(c, &q).await?;
     let q = with_view(c, q).await?;
     let ids = issues::query_ids(c, actor, &q).await?;

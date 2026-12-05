@@ -5560,6 +5560,11 @@ async fn query_and_view_filters_are_checked() {
         (400, Some("bad_request")),
         "{v}"
     );
+    // The IDs query has no pages and ignores a limit, as before.
+    let (s, v) = t
+        .call(&o, "POST", "/v1/issues/query/ids", json!({ "limit": 0 }))
+        .await;
+    assert_eq!(s, 200, "{v}");
 
     // Views are checked when they are saved.
     let code = t
