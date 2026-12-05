@@ -567,6 +567,15 @@ async fn json_error_contract() {
             && message.contains("create"),
         "{body}"
     );
+    // A flag's value is no subcommand.
+    let (_, body) = err(&["--json", "--fields", "status", "issue"]);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("'llmtodo issue' requires"),
+        "{body}"
+    );
     // Stdout is not a terminal here, so JSON is the default.
     let (code, body) = err(&["issue", "nosuchcommand"]);
     assert_eq!(

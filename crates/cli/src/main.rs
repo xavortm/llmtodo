@@ -422,10 +422,30 @@ fn clap_error_body(e: &clap::Error) -> serde_json::Value {
 fn missing_subcommand_body(args: &[std::ffi::OsString]) -> serde_json::Value {
     use clap::CommandFactory;
     let mut cmd = Cli::command();
+    cmd.build();
     let mut path = vec![cmd.get_name().to_string()];
-    for a in args.iter().skip(1).filter_map(|a| a.to_str()) {
-        let Some(sub) = cmd.find_subcommand(a).cloned() else {
+    // Walk the subcommand words. A flag's value, such as the `status` of
+    // `--fields status`, is no subcommand, and the first other word ends
+    // the walk.
+    let mut words = args.iter().skip(1).filter_map(|a| a.to_str());
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if word.starts_with('-') {
+            let takes_value = !word.contains('=')
+                && cmd.get_arguments().any(|a| {
+                    a.get_action().takes_values()
+                        && (a.get_long().is_some_and(|l| word == format!("--{l}"))
+                            || a.get_short().is_some_and(|c| word == format!("-{c}")))
+                });
+            if takes_value {
+                words.next();
+            }
             continue;
+        }
+        let Some(sub) = cmd.find_subcommand(word).cloned() else {
+            break;
         };
         path.push(sub.get_name().to_string());
         cmd = sub;
@@ -435,25 +455,39 @@ fn missing_subcommand_body(args: &[std::ffi::OsString]) -> serde_json::Value {
         .filter(|s| !s.is_hide_set() && s.get_name() != "help")
         .map(clap::Command::get_name)
         .collect();
-    if subs.is_empty() {
-        return error_body(
-            ErrorCode::BadRequest,
-            &format!(
+    let (message, missing) = if subs.is_empty() {
+        let required: Vec<String> = cmd
+            .get_arguments()
+            .filter(|a| a.is_required_set())
+            .map(|a| {
+                a.get_long().map_or_else(
+                    || format!("<{}>", a.get_id().as_str().to_uppercase()),
+                    |l| format!("--{l}"),
+                )
+            })
+            .collect();
+        (
+            format!(
                 "'{}' needs arguments; run it with --help to see them",
                 path.join(" ")
             ),
-        );
+            required,
+        )
+    } else {
+        (
+            format!(
+                "'{}' requires a subcommand: {}",
+                path.join(" "),
+                subs.join(", ")
+            ),
+            vec!["<COMMAND>".to_string()],
+        )
+    };
+    let mut body = error_body(ErrorCode::BadRequest, &message);
+    if !missing.is_empty() {
+        body["error"]["details"] =
+            serde_json::json!({ "reason": "missing_arguments", "missing": missing });
     }
-    let mut body = error_body(
-        ErrorCode::BadRequest,
-        &format!(
-            "'{}' requires a subcommand: {}",
-            path.join(" "),
-            subs.join(", ")
-        ),
-    );
-    body["error"]["details"] =
-        serde_json::json!({ "reason": "missing_arguments", "missing": ["<COMMAND>"] });
     body
 }
 
