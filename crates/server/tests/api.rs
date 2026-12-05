@@ -1799,6 +1799,33 @@ async fn documents_and_views() {
             .await;
         assert!(g["body"].as_str().unwrap().contains("Two points."), "{g}");
     }
+    // The slug picks the project; a doc only the other one holds is not
+    // reached through its name.
+    t.ok(
+        &owner(),
+        "POST",
+        "/v1/documents",
+        json!({ "project": "nb2", "title": "Only B", "body": "b" }),
+    )
+    .await;
+    let code = t
+        .err(
+            &owner(),
+            "GET",
+            "/v1/documents/notebook%2Fonly-b",
+            json!(null),
+        )
+        .await;
+    assert_eq!(code, "not_found");
+    let b = t
+        .ok(&owner(), "GET", "/v1/documents/nb2%2Fonly-b", json!(null))
+        .await;
+    assert_eq!(b["body"], "b");
+    // An unknown project is a missing document.
+    let code = t
+        .err(&owner(), "GET", "/v1/documents/nope%2Fspec", json!(null))
+        .await;
+    assert_eq!(code, "not_found");
     t.ok(
         &owner(),
         "POST",

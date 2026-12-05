@@ -36,12 +36,15 @@ pub fn slugify(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// Resolves a slug, ID or name. Trashed projects resolve too.
+/// Resolves a slug, ID or name. Trashed projects resolve too. IDs and
+/// slugs are unique, so an exact one wins. Names are not: among them a live
+/// project wins, then the oldest ID, so the pick does not change.
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     let r = r.trim();
     backend::query_as::<ProjectRow>(crate::sql!(
-        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY deleted_at IS NOT NULL, (id = ?) DESC LIMIT 1"
+        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY (id = ?) DESC, (slug = ? COLLATE NOCASE) DESC, deleted_at IS NOT NULL, id LIMIT 1"
     ))
+    .bind(r)
     .bind(r)
     .bind(r)
     .bind(r)

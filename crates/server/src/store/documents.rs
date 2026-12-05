@@ -6,6 +6,7 @@ use llmtodo_api_types::Document;
 use crate::db::{now, parse_ts, parse_ts_opt, parse_uuid};
 use crate::error::{ApiError, ApiResult};
 use crate::store::backend;
+use llmtodo_api_types::ErrorCode;
 
 #[derive(sqlx::FromRow)]
 pub struct DocRow {
@@ -94,18 +95,21 @@ pub async fn search_documents(
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<DocRow> {
     let r = r.trim();
     // A document slug never holds a `/`, so the last one splits, and a
-    // project name may hold one. Names are not unique: an ID, then a slug
-    // wins over a name, as in `projects::resolve`.
+    // project name may hold one. The project resolves first, as for
+    // `doc create`, so its slug, ID or name all work (LLM-864).
     let row = if let Some((project, slug)) = r.rsplit_once('/') {
+        let p = match crate::store::projects::resolve(conn, project).await {
+            Ok(p) => p,
+            Err(e) if e.code == ErrorCode::NotFound => {
+                return Err(ApiError::not_found("document", r));
+            }
+            Err(e) => return Err(e),
+        };
         backend::query_as::<DocRow>(crate::sql!(
-            "{D_SELECT} WHERE (p.slug = ? COLLATE NOCASE OR p.id = ? OR p.name = ? COLLATE NOCASE) AND d.slug = ? COLLATE NOCASE ORDER BY p.deleted_at IS NOT NULL, (p.id = ?) DESC, (p.slug = ? COLLATE NOCASE) DESC LIMIT 1"
+            "{D_SELECT} WHERE d.project_id = ? AND d.slug = ? COLLATE NOCASE"
         ))
-        .bind(project)
-        .bind(project)
-        .bind(project)
+        .bind(&p.id)
         .bind(slug)
-        .bind(project)
-        .bind(project)
         .fetch_optional(&mut *conn)
         .await?
     } else {
