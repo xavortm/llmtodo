@@ -147,6 +147,9 @@ pub struct AnswerInputs {
     /// it open. A newer text without the question open means someone else
     /// answered it meanwhile.
     refused_at: HashMap<IssueId, i64>,
+    /// The question a refused answer was for, so its text and reason never
+    /// move to another question that takes its number later.
+    asked: HashMap<(IssueId, u32), String>,
     store: Entity<IssueStore>,
     /// Drops fields the app no longer shows whenever the store changes.
     _store: Subscription,
@@ -162,6 +165,10 @@ struct SentAnswer {
     /// The typed text. `None` for a picked option, which has no text to
     /// put back.
     typed: Option<String>,
+    /// The issue's text version the answer was made on.
+    version: i64,
+    /// The question's text, when the app knew it.
+    asked: Option<String>,
 }
 
 impl AnswerInputs {
@@ -183,6 +190,7 @@ impl AnswerInputs {
             restore: HashMap::new(),
             errors: HashMap::new(),
             refused_at: HashMap::new(),
+            asked: HashMap::new(),
             store: store.clone(),
             _store: observe,
         }
@@ -220,11 +228,14 @@ impl AnswerInputs {
                 .is_some_and(|i| !i.deleted && (i.version == *at || !i.description_loaded))
         });
         let refused_at = &self.refused_at;
-        let kept = |&(issue, number): &(IssueId, u32)| {
-            refused_at.contains_key(&issue) || is_open(store, issue, number)
+        let asked = &self.asked;
+        let kept = |k: &(IssueId, u32)| {
+            refused_at.contains_key(&k.0) || is_asked(store, k.0, k.1, asked.get(k))
         };
         self.restore.retain(|k, _| kept(k));
         self.errors.retain(|k, _| kept(k));
+        let errors = &self.errors;
+        self.asked.retain(|k, _| errors.contains_key(k));
     }
 
     /// How many answer fields and feedback fields it holds, for tests.
@@ -296,7 +307,8 @@ impl AnswerInputs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !is_open(self.store.read(cx), issue, number) {
+        let at = (issue, number);
+        if !is_asked(self.store.read(cx), issue, number, self.asked.get(&at)) {
             return;
         }
         let Some(text) = self.restore.remove(&(issue, number)) else {
@@ -307,7 +319,8 @@ impl AnswerInputs {
         }
     }
 
-    /// Notes an answer on its way to the server under `key`. `typed` is the
+    /// Notes an answer on its way to the server under `key`, made on text
+    /// `version` of the issue, to the question `asked`. `typed` is the
     /// text the owner typed, or `None` for a picked option.
     pub fn sending(
         &mut self,
@@ -315,14 +328,19 @@ impl AnswerInputs {
         issue: IssueId,
         number: u32,
         typed: Option<String>,
+        version: i64,
+        asked: Option<String>,
     ) {
         self.errors.remove(&(issue, number));
         self.restore.remove(&(issue, number));
+        self.asked.remove(&(issue, number));
         self.sent.push_back(SentAnswer {
             key,
             issue,
             number,
             typed,
+            version,
+            asked,
         });
     }
 
@@ -342,9 +360,12 @@ impl AnswerInputs {
             self.restore.insert(at, text);
         }
         self.errors.insert(at, error);
-        if let Some(version) = self.store.read(cx).get(sent.issue).map(|i| i.version) {
-            self.refused_at.insert(sent.issue, version);
+        if let Some(asked) = sent.asked {
+            self.asked.insert(at, asked);
         }
+        // The version the answer was made on: a newer copy held back while
+        // the write was out may already be in the store.
+        self.refused_at.insert(sent.issue, sent.version);
         cx.notify();
     }
 
@@ -437,12 +458,13 @@ impl AnswerInputs {
     }
 }
 
-/// Whether question `number` of `issue` is open in the store.
-fn is_open(store: &IssueStore, issue: IssueId, number: u32) -> bool {
+/// Whether question `number` of `issue` is open in the store, and is still
+/// the question `asked` when that is known.
+fn is_asked(store: &IssueStore, issue: IssueId, number: u32, asked: Option<&String>) -> bool {
     store
         .open_questions_of(issue)
         .iter()
-        .any(|q| q.number == number)
+        .any(|q| q.number == number && asked.is_none_or(|t| *t == q.text))
 }
 
 /// The border of a question card. It alone marks the selected card, so the

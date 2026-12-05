@@ -3920,6 +3920,14 @@ impl Workspace {
             });
             return;
         }
+        // The question as asked, before the answer takes it off the list.
+        let asked = self
+            .store
+            .read(cx)
+            .open_questions_of(issue)
+            .iter()
+            .find(|q| q.number == number)
+            .map(|q| q.text.clone());
         // Typed text, not a picked option, comes back to the field if the
         // server refuses it (LLM-881).
         let typed = self
@@ -3987,11 +3995,16 @@ impl Workspace {
                 self.message = message.clone().into();
                 self.offer_answer_undo(issue, number, message, cx);
                 if self.backend.is_some()
-                    && let Some(key) = self.store.read(cx).get(issue).map(|i| i.key.clone())
+                    && let Some((key, version)) = self
+                        .store
+                        .read(cx)
+                        .get(issue)
+                        .map(|i| (i.key.clone(), i.version))
                 {
                     let typed = typed.then(|| answer.clone());
-                    self.answers
-                        .update(cx, |a, _| a.sending(key, issue, number, typed));
+                    self.answers.update(cx, |a, _| {
+                        a.sending(key, issue, number, typed, version, asked)
+                    });
                 }
                 let update = llmtodo_client::types::UpdateIssue {
                     description: llmtodo_client::types::BodyChange {
