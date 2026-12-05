@@ -5642,5 +5642,19 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
         .await;
     let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
     assert!(urls.contains(&made.to_string()), "{urls:?}");
+    // Attaching a URL --pr already attached succeeds, and makes it theirs.
+    let pr13 = "https://github.com/o/r/pull/13";
+    t.ok(&o, "PATCH", &path, json!({ "pr": pr13 })).await;
+    t.ok(&o, "POST", &attach, json!({ "url": pr13 })).await;
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": "https://github.com/o/r/pull/14" }),
+        )
+        .await;
+    let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
+    assert!(urls.contains(&pr13.to_string()), "{urls:?}");
     t.stop().await;
 }

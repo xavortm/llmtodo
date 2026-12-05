@@ -49,12 +49,12 @@ pub async fn add(w: &mut Write<'_>, r: &str, req: CreateAttachment) -> ApiResult
     let row = issues::resolve_live(w.c(), r).await?;
     let url = req.url.trim().to_string();
     check_url(&url)?;
-    // A URL is attached once per issue. A replayed offline add of one that
-    // is already there is done.
+    // A URL is attached once per issue by hand. Attaching one that `--pr`
+    // or the GitHub sync attached makes it the person's; the same URL with
+    // a title renames it; a replayed offline add is done.
     if let Some(id) = store::attachments::id_by_url(w.c(), &row.id, &url).await? {
-        // The same URL with a title renames it, and a replayed offline add
-        // is done. Either way it counts as attached by hand from now on.
-        if req.title.is_some() || crate::offline::replaying() {
+        let (_, existing) = attachments::attachment_by_id(w.c(), &id).await?;
+        if existing.source != "manual" || req.title.is_some() || crate::offline::replaying() {
             return attach(
                 w,
                 &row.id,
@@ -102,9 +102,10 @@ pub async fn attach(
     let existing: Option<String> = store::attachments::id_by_url(w.c(), issue_id, url).await?;
     if let Some(id) = existing {
         store::attachments::update_title_metadata(w.c(), title, metadata.to_string(), &id).await?;
-        // A PR `--pr` attached that a person or the sync attaches again is
-        // theirs too, so a later `--pr` keeps it.
-        if source != "pr" {
+        // A PR `--pr` attached that a person attaches again is theirs, so a
+        // later `--pr` keeps it. A sync refresh does not take it over, so
+        // `--pr` still replaces its own.
+        if source == "manual" {
             store::attachments::claim_from_pr(w.c(), source, &id).await?;
         }
         return Ok(id);

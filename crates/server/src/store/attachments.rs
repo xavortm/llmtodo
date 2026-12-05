@@ -108,7 +108,7 @@ pub async fn pr_attachment(c: &mut Conn, issue_id: &str, url: &str) -> ApiResult
     .await?)
 }
 
-/// Gives an attachment `--pr` made to another source.
+/// Gives an attachment `--pr` made to a person.
 pub async fn claim_from_pr(c: &mut Conn, source: &str, id: &str) -> ApiResult<()> {
     backend::query("UPDATE attachments SET source = ? WHERE id = ? AND source = 'pr'")
         .bind(source)
