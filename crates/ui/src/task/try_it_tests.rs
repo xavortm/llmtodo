@@ -9,7 +9,7 @@ use llmtodo_api_types::PreviewBuild;
 
 use crate::model::backend::Backend;
 use crate::model::data::{IssueId, Status, StatusType, WaitingOn};
-use crate::model::try_it::RunState;
+use crate::model::try_it::{RunState, wait_for_gate};
 use crate::shell::workspace::Workspace;
 
 const SECTION: &str =
@@ -169,10 +169,9 @@ fn try_it_starts_the_preview_once_and_it_ends_when_the_app_quits(cx: &mut TestAp
     // Stands in for scripts/preview: it counts its runs, says the app is
     // open, and waits until the test quits the app.
     let script = format!(
-        "#!/bin/sh\necho run >> '{}'\necho PREVIEW_DATA=$TMPDIR/x\n\
-         while [ ! -f '{}' ]; do sleep 0.05; done\n",
+        "#!/bin/sh\necho run >> '{}'\necho PREVIEW_DATA=$TMPDIR/x\n{}",
         count.display(),
-        gate.display()
+        wait_for_gate(&gate)
     );
     let app = checkout(tmp.path(), &script);
     record(&view, id, &app, false, cx);
