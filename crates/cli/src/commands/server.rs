@@ -41,6 +41,21 @@ fn uid() -> String {
         .unwrap_or_default()
 }
 
+/// An error that stops `server run`, with the server's pid in
+/// `details.pid`. Every server for a data folder logs to the same
+/// `server-stderr.log`, so the client that started this one finds its
+/// error by the pid (LLM-842).
+fn start_error(e: llmtodo_client::ClientError) -> CliError {
+    let llmtodo_client::ClientError::Api { status, mut detail } = e else {
+        return e.into();
+    };
+    if !detail.details.is_object() {
+        detail.details = serde_json::json!({});
+    }
+    detail.details["pid"] = std::process::id().into();
+    CliError::Client(llmtodo_client::ClientError::Api { status, detail })
+}
+
 pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
     match cmd {
         ServerCmd::Run { port, no_github } => {
@@ -50,7 +65,7 @@ pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
             // Exit code 7, like a client that cannot reach the server: the
             // owner can fix it, and the command can then run again.
             let database = match llmtodo_client::database::choose(&app.data_dir).map_err(|e| {
-                CliError::Client(llmtodo_client::ClientError::database_unreachable(None, &e))
+                start_error(llmtodo_client::ClientError::database_unreachable(None, &e))
             })? {
                 llmtodo_client::database::Choice::Sqlite => llmtodo_server::Database::Sqlite,
                 llmtodo_client::database::Choice::Postgres { url } => {
@@ -68,25 +83,26 @@ pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
             .await
             .map_err(|e| {
                 if let Some(u) = e.downcast_ref::<llmtodo_server::db::Unreachable>() {
-                    return CliError::Client(llmtodo_client::ClientError::database_unreachable(
+                    return start_error(llmtodo_client::ClientError::database_unreachable(
                         Some(&u.host),
                         &u.reason,
                     ));
                 }
                 // A client that started this server reads the code from the
                 // log and waits for the other server (LLM-842).
-                if e.is::<llmtodo_server::AlreadyRunning>() {
-                    let code = llmtodo_api_types::ErrorCode::Conflict;
-                    return CliError::Client(llmtodo_client::ClientError::Api {
-                        status: code.http_status(),
-                        detail: llmtodo_api_types::ErrorDetail {
-                            code,
-                            message: e.to_string(),
-                            details: serde_json::Value::Null,
-                        },
-                    });
-                }
-                e.into()
+                let code = if e.is::<llmtodo_server::AlreadyRunning>() {
+                    llmtodo_api_types::ErrorCode::Conflict
+                } else {
+                    llmtodo_api_types::ErrorCode::Internal
+                };
+                start_error(llmtodo_client::ClientError::Api {
+                    status: code.http_status(),
+                    detail: llmtodo_api_types::ErrorDetail {
+                        code,
+                        message: format!("{e:#}"),
+                        details: serde_json::Value::Null,
+                    },
+                })
             })?;
         }
         ServerCmd::Stop => {

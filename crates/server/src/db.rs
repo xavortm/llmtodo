@@ -287,10 +287,11 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<Pool> {
         .map_err(|e| explain_damaged(e, data_dir))
 }
 
-/// SQLite's result codes for a file that is not a database (26) or whose
-/// pages are damaged (11).
-const SQLITE_NOTADB: &str = "26";
-const SQLITE_CORRUPT: &str = "11";
+/// SQLite's primary result codes for a file that is not a database (26)
+/// or whose pages are damaged (11). sqlx reports extended codes, such as
+/// 779 for a damaged index, whose low byte is the primary code.
+const SQLITE_NOTADB: i64 = 26;
+const SQLITE_CORRUPT: i64 = 11;
 
 /// Adds what to do to an error about a damaged database file: name the
 /// newest backup, or say that there is none.
@@ -300,7 +301,7 @@ fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
             .downcast_ref::<sqlx::Error>()
             .and_then(sqlx::Error::as_database_error)
             .and_then(|d| d.code())
-            .is_some_and(|c| c == SQLITE_NOTADB || c == SQLITE_CORRUPT)
+            .is_some_and(|c| damaged_code(&c))
     });
     if !damaged {
         return e;
@@ -308,7 +309,7 @@ fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
     let path = db_path(data_dir);
     let advice = match newest_backup(data_dir) {
         Some(b) => format!(
-            "move it aside and copy the newest backup, {}, in its place",
+            "stop every llmtodo server, move it aside with its -wal and -shm files, and copy the newest backup, {}, in its place",
             b.display()
         ),
         None => format!("no backup exists in {}", data_dir.join("backups").display()),
@@ -317,6 +318,13 @@ fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
         "{} is damaged or not a SQLite database; {advice}",
         path.display()
     ))
+}
+
+/// Whether a SQLite result code, primary or extended, says the file is
+/// damaged or not a database.
+fn damaged_code(code: &str) -> bool {
+    code.parse::<i64>()
+        .is_ok_and(|c| matches!(c & 0xff, SQLITE_NOTADB | SQLITE_CORRUPT))
 }
 
 async fn open_sqlite(data_dir: &Path) -> anyhow::Result<Pool> {
@@ -707,3 +715,46 @@ pub async fn listen_loop(state: crate::state::AppState) {
 /// How long the listener stays after the last live client leaves, so an
 /// app that reconnects finds it still there.
 const LISTEN_GRACE: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LLM-842: extended codes, such as 779 for a damaged index, count.
+    #[test]
+    fn damaged_codes_include_extended_ones() {
+        for code in ["26", "11", "779", "267", "523"] {
+            assert!(damaged_code(code), "{code}");
+        }
+        for code in ["8", "5", "2067", "x"] {
+            assert!(!damaged_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_newest_backup_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(newest_backup(dir.path()), None);
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let old = backups.join("llmtodo-daily-20261201T000000.000Z.db");
+        let new = backups.join("llmtodo-pre-migrate-20261202T000000.000Z.db");
+        std::fs::write(&old, b"").unwrap();
+        std::fs::write(backups.join("llmtodo-daily-x.db.partial"), b"").unwrap();
+        std::fs::write(&new, b"").unwrap();
+        let t = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(t - Duration::from_secs(3600))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&new)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        assert_eq!(newest_backup(dir.path()), Some(new));
+    }
+}

@@ -913,10 +913,12 @@ impl Connect {
         };
         let log = self.data_dir.join("server-stderr.log");
         let log_start = std::fs::metadata(&log).map_or(0, |m| m.len());
-        let spawned = spawn_server(bin, &self.data_dir)?;
-        // Set when the started server stopped because another one holds the
-        // data folder: that one should answer soon.
+        let mut spawned = spawn_server(bin, &self.data_dir)?;
+        // Set when the started server stopped because another process holds
+        // the data folder: another server, which should answer soon, or a
+        // `db migrate` or a server that is stopping.
         let mut lost_lock: Option<ErrorDetail> = None;
+        let mut respawns = 0;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Some((c, _)) = find_server(&self.data_dir, &self.context).await {
@@ -924,20 +926,32 @@ impl Connect {
             }
             // A server that cannot reach its shared database exits at
             // once, and says why on its last line (LLM-470).
-            if let Some(e) = database_failure(&log, log_start) {
+            if let Some(e) = database_failure(&log, log_start, spawned.pid) {
                 return Err(e);
             }
             if lost_lock.is_some() {
+                // The server that holds the lock may fail to start too.
+                // Its error is the one to show (LLM-842).
+                let other = logged_error(&log, log_start, |d| d.code != ErrorCode::Conflict);
+                if let Some(detail) = other {
+                    return Err(start_failure(detail));
+                }
+                // The holder went away without a server: start one again.
+                if respawns < 3 && lock_is_free(&self.data_dir) {
+                    respawns += 1;
+                    lost_lock = None;
+                    spawned = spawn_server(bin, &self.data_dir)?;
+                }
                 continue;
             }
             // A server that cannot start exits at once, and prints its error
-            // as the last line of its log (LLM-842).
-            // No status means it still runs, or the reaper could not wait
-            // on it: either way, keep waiting for an answer.
+            // as the last line of its log (LLM-842). No status means it
+            // still runs, or the reaper could not wait on it: either way,
+            // keep waiting for an answer.
             let Ok(status) = spawned.exited.try_recv() else {
                 continue;
             };
-            match stopped_at_start(&log, log_start, status) {
+            match stopped_at_start(&log, log_start, spawned.pid, status) {
                 Stopped::OtherServer(detail) => lost_lock = Some(detail),
                 Stopped::Failed(e) => return Err(e),
             }
@@ -957,26 +971,17 @@ impl Connect {
 enum Stopped {
     /// It could not start: the caller fails with this error.
     Failed(ClientError),
-    /// Another server holds the data folder. That one may still answer, so
-    /// the caller keeps waiting.
+    /// Another process holds the data folder. A server there may still
+    /// answer, so the caller keeps waiting.
     OtherServer(ErrorDetail),
 }
 
-/// Reads why a started server exited before it answered, from the last
-/// error it logged after byte `from` (LLM-842).
-fn stopped_at_start(log: &Path, from: u64, status: std::process::ExitStatus) -> Stopped {
-    match logged_error(log, from) {
+/// Reads why the started server `pid` exited before it answered, from the
+/// last error it logged after byte `from` (LLM-842).
+fn stopped_at_start(log: &Path, from: u64, pid: u32, status: std::process::ExitStatus) -> Stopped {
+    match logged_error(log, from, |d| logged_by(d, pid)) {
         Some(detail) if detail.code == ErrorCode::Conflict => Stopped::OtherServer(detail),
-        Some(detail) if detail.code == ErrorCode::DatabaseUnreachable => {
-            Stopped::Failed(ClientError::Api {
-                status: ErrorCode::DatabaseUnreachable.http_status(),
-                detail,
-            })
-        }
-        Some(detail) => Stopped::Failed(ClientError::Unreachable(format!(
-            "the server stopped at start: {}",
-            detail.message
-        ))),
+        Some(detail) => Stopped::Failed(start_failure(detail)),
         None => Stopped::Failed(ClientError::Unreachable(format!(
             "the server stopped at start with {status}; see {}",
             log.display()
@@ -984,10 +989,33 @@ fn stopped_at_start(log: &Path, from: u64, status: std::process::ExitStatus) -> 
     }
 }
 
-/// The last error that a server started by this client printed to its log
-/// after byte `from`, if any. The server prints errors as JSON bodies,
-/// because its stdout is not a terminal.
-fn logged_error(log: &Path, from: u64) -> Option<ErrorDetail> {
+/// The error for a server that logged `detail` and stopped. A lost
+/// database keeps its code and host.
+fn start_failure(detail: ErrorDetail) -> ClientError {
+    if detail.code == ErrorCode::DatabaseUnreachable {
+        return ClientError::Api {
+            status: ErrorCode::DatabaseUnreachable.http_status(),
+            detail,
+        };
+    }
+    ClientError::Unreachable(format!("the server stopped at start: {}", detail.message))
+}
+
+/// Whether the server `pid` logged this error. `server run` puts its pid
+/// in `details.pid`, because every server for a data folder logs to the
+/// same file.
+fn logged_by(detail: &ErrorDetail, pid: u32) -> bool {
+    detail.details["pid"].as_u64() == Some(u64::from(pid))
+}
+
+/// The last error printed to the log after byte `from` that `accept`
+/// takes, if any. Servers print errors as JSON bodies, because their
+/// stdout is not a terminal.
+fn logged_error(
+    log: &Path,
+    from: u64,
+    accept: impl Fn(&ErrorDetail) -> bool,
+) -> Option<ErrorDetail> {
     use std::io::{Read as _, Seek as _};
     let mut file = std::fs::File::open(log).ok()?;
     file.seek(std::io::SeekFrom::Start(from)).ok()?;
@@ -997,18 +1025,30 @@ fn logged_error(log: &Path, from: u64) -> Option<ErrorDetail> {
         serde_json::from_str::<ErrorBody>(line.trim())
             .ok()
             .map(|b| b.error)
+            .filter(&accept)
     })
 }
 
-/// The lost-database error that a server started by this client printed
-/// to its log after byte `from`, if any.
-fn database_failure(log: &Path, from: u64) -> Option<ClientError> {
-    logged_error(log, from)
-        .filter(|d| d.code == ErrorCode::DatabaseUnreachable)
-        .map(|detail| ClientError::Api {
-            status: ErrorCode::DatabaseUnreachable.http_status(),
-            detail,
-        })
+/// The lost-database error that the server `pid` printed to its log after
+/// byte `from`, if any.
+fn database_failure(log: &Path, from: u64, pid: u32) -> Option<ClientError> {
+    logged_error(log, from, |d| {
+        d.code == ErrorCode::DatabaseUnreachable && logged_by(d, pid)
+    })
+    .map(start_failure)
+}
+
+/// True when no process holds the data folder's `server.lock`. The check
+/// takes the lock and lets it go at once.
+fn lock_is_free(data_dir: &Path) -> bool {
+    match std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(data_dir.join("server.lock"))
+    {
+        Ok(f) => f.try_lock().is_ok(),
+        Err(_) => true,
+    }
 }
 
 /// Returns a client for the server named in `server.json`, and its health,
@@ -1051,7 +1091,6 @@ fn is_default_data_dir(dir: &Path) -> bool {
 
 /// A server process that this client started.
 struct Spawned {
-    #[cfg_attr(not(test), allow(dead_code))]
     pid: u32,
     /// Gets the exit status once the process ends.
     exited: std::sync::mpsc::Receiver<std::process::ExitStatus>,
@@ -1252,38 +1291,39 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::Unreachable, "{err}");
     }
 
-    /// LLM-842: the last JSON error line after the start offset counts.
+    /// An error line as `server run` logs it: a JSON body with the pid.
+    fn line(code: &str, message: &str, pid: u32) -> String {
+        serde_json::json!({ "error": { "code": code, "message": message, "details": { "pid": pid } } })
+            .to_string()
+    }
+
+    /// LLM-842: the last JSON error line after the start offset counts, and
+    /// only the lines that `accept` takes.
     #[test]
     fn the_last_error_in_the_log_counts() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("server-stderr.log");
-        std::fs::write(
-            &log,
-            "{\"error\":{\"code\":\"internal\",\"message\":\"old\"}}\n",
-        )
-        .unwrap();
+        std::fs::write(&log, line("internal", "old", 7) + "\n").unwrap();
         let start = std::fs::metadata(&log).unwrap().len();
-        assert!(logged_error(&log, start).is_none());
+        assert!(logged_error(&log, start, |_| true).is_none());
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         use std::io::Write as _;
-        writeln!(
-            f,
-            "{{\"error\":{{\"code\":\"conflict\",\"message\":\"first\"}}}}"
-        )
-        .unwrap();
-        writeln!(
-            f,
-            "{{\"error\":{{\"code\":\"internal\",\"message\":\"last\"}}}}"
-        )
-        .unwrap();
+        writeln!(f, "{}", line("internal", "mine", 7)).unwrap();
+        writeln!(f, "{}", line("conflict", "theirs", 8)).unwrap();
         writeln!(f, "2026-12-05 INFO not JSON").unwrap();
-        let e = logged_error(&log, start).unwrap();
-        assert_eq!((e.code, e.message.as_str()), (ErrorCode::Internal, "last"));
-        assert!(database_failure(&log, start).is_none());
+        let last = logged_error(&log, start, |_| true).unwrap();
+        assert_eq!(last.message, "theirs");
+        let mine = logged_error(&log, start, |d| logged_by(d, 7)).unwrap();
+        assert_eq!(
+            (mine.code, mine.message.as_str()),
+            (ErrorCode::Internal, "mine")
+        );
+        assert!(database_failure(&log, start, 7).is_none());
     }
 
     /// LLM-842: what a started server that exited at once logged decides
-    /// the error, or whether to keep waiting.
+    /// the error, or whether to keep waiting. Lines of other servers on the
+    /// same log do not count.
     #[cfg(unix)]
     #[test]
     fn a_server_that_stopped_at_start_gives_its_own_error() {
@@ -1291,15 +1331,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("server-stderr.log");
         let status = std::process::ExitStatus::from_raw(1 << 8);
-        let with = |line: &str| {
-            std::fs::write(&log, format!("{line}\n")).unwrap();
-            match stopped_at_start(&log, 0, status) {
+        let with = |lines: &[String]| {
+            std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+            match stopped_at_start(&log, 0, 7, status) {
                 Stopped::Failed(e) => Ok(e),
                 Stopped::OtherServer(d) => Err(d),
             }
         };
-        let e =
-            with(r#"{"error":{"code":"internal","message":"file is not a database"}}"#).unwrap();
+        let e = with(&[
+            line("internal", "file is not a database", 7),
+            line("conflict", "another llmtodo server already runs", 8),
+        ])
+        .unwrap();
         assert_eq!(e.code(), ErrorCode::Unreachable);
         assert!(
             e.to_string()
@@ -1308,17 +1351,24 @@ mod tests {
         );
         // A lost database keeps its code and host.
         let lost = ClientError::database_unreachable(Some("db.example.com/llmtodo"), "refused");
-        let e = with(&serde_json::to_string(&lost.to_body()).unwrap()).unwrap();
+        let mut body = serde_json::to_value(lost.to_body()).unwrap();
+        body["error"]["details"]["pid"] = 7.into();
+        let e = with(&[body.to_string()]).unwrap();
         assert_eq!(
             e.lost_database(),
             Some(Some("db.example.com/llmtodo".into()))
         );
-        // Another server holds the folder: keep waiting.
-        let other = with(
-            r#"{"error":{"code":"conflict","message":"another llmtodo server already runs"}}"#,
-        );
+        // Another process holds the folder: keep waiting.
+        let other = with(&[
+            line("internal", "theirs", 8),
+            line("conflict", "another llmtodo server already runs", 7),
+        ]);
         assert!(other.is_err());
-        let e = with("2026-12-05 INFO no JSON").unwrap();
+        let e = with(&[
+            "2026-12-05 INFO no JSON".into(),
+            line("internal", "theirs", 8),
+        ])
+        .unwrap();
         assert!(
             e.to_string()
                 .contains("stopped at start with exit status: 1"),
@@ -1330,22 +1380,23 @@ mod tests {
     fn a_server_that_lost_its_database_says_so_in_its_log() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("server-stderr.log");
-        std::fs::write(
-            &log,
-            "{\"error\":{\"code\":\"database_unreachable\",\"message\":\"old\"}}\n",
-        )
-        .unwrap();
+        std::fs::write(&log, line("database_unreachable", "old", 7) + "\n").unwrap();
         let start = std::fs::metadata(&log).unwrap().len();
         assert!(
-            database_failure(&log, start).is_none(),
+            database_failure(&log, start, 7).is_none(),
             "an old line does not count"
         );
         let body = ClientError::database_unreachable(Some("db.example.com/llmtodo"), "refused");
+        let mut body = serde_json::to_value(body.to_body()).unwrap();
+        body["error"]["details"]["pid"] = 7.into();
         let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
         use std::io::Write as _;
         writeln!(f, "2026-11-23 INFO starting").unwrap();
-        writeln!(f, "{}", serde_json::to_string(&body.to_body()).unwrap()).unwrap();
-        let e = database_failure(&log, start).expect("the new line counts");
+        writeln!(f, "{body}").unwrap();
+        // A later line of another server does not hide it.
+        writeln!(f, "{}", line("conflict", "another server", 8)).unwrap();
+        assert!(database_failure(&log, start, 8).is_none(), "not its line");
+        let e = database_failure(&log, start, 7).expect("the new line counts");
         assert_eq!(e.exit_code(), 7);
         assert_eq!(
             e.lost_database(),

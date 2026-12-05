@@ -95,3 +95,25 @@ fn autostart_works_while_default_port_is_taken() {
     );
     assert!(stopped.status.success());
 }
+
+/// LLM-842: when the process that held the lock lets it go without a
+/// server, such as a server that was stopping, the CLI starts one again.
+#[test]
+fn a_freed_lock_starts_the_server_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = std::fs::File::create(dir.path().join("server.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(lock);
+    });
+    let out = run(dir.path(), &["team", "list"]);
+    release.join().unwrap();
+    let stopped = run(dir.path(), &["server", "stop"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stopped.status.success());
+}
