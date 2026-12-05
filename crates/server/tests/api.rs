@@ -741,6 +741,17 @@ async fn a_status_change_keeps_another_sessions_claim() {
             "{status}"
         );
     }
+    // A new assignee in the same update does not get around it.
+    assert_eq!(
+        t.err(
+            &agent("s2"),
+            "PATCH",
+            &path,
+            json!({ "status": "Done", "assignee": "owner" }),
+        )
+        .await,
+        "claim_held"
+    );
     // Other edits, and a move that keeps the claim, still work.
     let v = t
         .ok(
@@ -808,6 +819,26 @@ async fn a_status_change_keeps_another_sessions_claim() {
         )
         .await;
     assert_eq!(v["status"]["name"], "Done", "{v}");
+    // A sessionless call by the same actor cannot end a real session's
+    // claim.
+    let k = t.issue("Real session", json!({})).await;
+    t.ok(
+        &agent("s1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        t.err(
+            &sessionless("gen-3"),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "status": "Done" }),
+        )
+        .await,
+        "claim_held"
+    );
 
     // The session that holds the claim, and the owner, move it freely.
     for who in [agent("s1"), owner()] {

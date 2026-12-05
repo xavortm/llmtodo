@@ -607,6 +607,17 @@ pub async fn apply_fields(
     let mut row = row.clone();
     let mut changed = false;
     let waiting_on_kept = req.waiting_on.is_keep();
+    // Before any field changes: a new assignee in the same update would end
+    // the claim first and hide it from the guard (LLM-857). With a team
+    // move, the status block below checks it in the new team.
+    if let Some(s) = &req.status
+        && !creating
+        && !req.description.force
+        && req.team.is_none()
+    {
+        let status = w.status_by_name(&row.team_id, s).await?;
+        guard_claim_end(w, &row, &status, "pass --force to move it anyway").await?;
+    }
 
     if let Some(team) = &req.team {
         changed |= apply_team(w, &mut row, team).await?;
@@ -657,7 +668,9 @@ pub async fn apply_fields(
     }
     if let Some(s) = &req.status {
         let status = w.status_by_name(&row.team_id, s).await?;
-        if !creating && !req.description.force {
+        // With a team move, the status is the new team's, so the guard
+        // runs here, after the move. A team move ends no claim.
+        if !creating && !req.description.force && req.team.is_some() {
             guard_claim_end(w, &row, &status, "pass --force to move it anyway").await?;
         }
         // No step above changes the status, and a team move reads the row
@@ -682,7 +695,8 @@ pub async fn apply_fields(
 /// review status ends the claim. A human, such as the owner in the app, is
 /// not blocked, nor is the session that holds the claim, nor an offline
 /// write that replays. An agent with no session of its own (a new `gen-`
-/// session each call) still moves a ticket its own actor claimed. `how`
+/// session each call) still moves a ticket its own actor claimed from a
+/// generated session too. `how`
 /// tells the caller how to go ahead anyway.
 pub(crate) async fn guard_claim_end(
     w: &mut Write<'_>,
@@ -703,7 +717,7 @@ pub(crate) async fn guard_claim_end(
     };
     let generated = w.ctx.client.session_generated;
     if w.ctx.session() == Some(holder_session.as_str())
-        || (generated && holder_actor == w.ctx.actor_id())
+        || (generated && holder_session.starts_with("gen-") && holder_actor == w.ctx.actor_id())
     {
         return Ok(());
     }
