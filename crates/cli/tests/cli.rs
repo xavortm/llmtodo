@@ -453,6 +453,36 @@ async fn upsert_section_cannot_break_out() {
     t.stop().await;
 }
 
+/// LLM-862: a new issue in the Duplicate status needs `--duplicate-of`.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_as_duplicate_needs_the_original() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Original"]);
+    assert_eq!(
+        t.code(
+            "s1",
+            &["issue", "create", "-t", "Again", "--status", "Duplicate"]
+        ),
+        6
+    );
+    let v = t.json(
+        "s1",
+        &[
+            "issue",
+            "create",
+            "-t",
+            "Again",
+            "--status",
+            "Duplicate",
+            "--duplicate-of",
+            "ABC-1",
+        ],
+    );
+    assert_eq!(v["status"]["name"], "Duplicate");
+    t.stop().await;
+}
+
 /// LLM-846: `review set` refuses blank or multi-line steps and checks at
 /// once, not at the later move to a review status.
 #[tokio::test(flavor = "multi_thread")]

@@ -1404,6 +1404,55 @@ async fn relations_cycles_and_duplicates() {
     assert_eq!(v["status"]["name"], "Duplicate");
     assert_eq!(v["relations"][0]["direction"], "duplicate");
 
+    // LLM-862: create follows the same rule, and takes the original.
+    let (code, body) = t
+        .call(
+            &owner(),
+            "POST",
+            "/v1/issues",
+            json!({ "title": "A once more", "status": "Duplicate" }),
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--duplicate-of <KEY>"),
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"]["reason"],
+        "duplicate_original_missing"
+    );
+    // A blank original is no original.
+    let (code, body) = t
+        .call(
+            &owner(),
+            "POST",
+            "/v1/issues",
+            json!({ "title": "A once more", "status": "Duplicate", "relations": { "duplicate": [" "] } }),
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(
+        body["error"]["details"]["reason"],
+        "duplicate_original_missing"
+    );
+    // A finished issue waits on no one, also when it is created finished.
+    let e = t
+        .issue(
+            "A once more",
+            json!({ "status": "Duplicate", "relations": { "duplicate": [a] }, "waiting_on": "owner" }),
+        )
+        .await;
+    let v = t
+        .ok(&owner(), "GET", &format!("/v1/issues/{e}"), json!(null))
+        .await;
+    assert_eq!(v["status"]["name"], "Duplicate");
+    assert_eq!(v["relations"][0]["direction"], "duplicate");
+    assert_eq!(v["waiting_on"], serde_json::Value::Null);
+
     let v = t
         .ok(
             &owner(),
