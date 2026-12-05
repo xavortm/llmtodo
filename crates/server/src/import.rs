@@ -1500,6 +1500,7 @@ async fn import_attachment(
         return Ok(());
     }
     let kind = match a["sourceType"].as_str() {
+        // Linear says it is GitHub's, which may be GitHub Enterprise.
         Some("github") if url.contains("/pull/") => "pull_request",
         Some("github") if url.contains("/commit/") => "commit",
         _ => crate::store::attachments::guess_kind(&url).as_str(),
