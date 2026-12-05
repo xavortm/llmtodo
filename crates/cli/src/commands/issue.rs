@@ -279,7 +279,7 @@ impl QueryArgs {
 
     /// Leaves out the default project when `--team` names a team it is not
     /// in (LLM-870).
-    async fn check_default_project(&mut self, app: &App, c: &llmtodo_client::Client) {
+    pub async fn check_default_project(&mut self, app: &App, c: &llmtodo_client::Client) {
         if self.uses_default_project() && !app.default_project_fits(c, &self.team).await {
             self.all_projects = true;
         }

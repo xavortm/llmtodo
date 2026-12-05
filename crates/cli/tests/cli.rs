@@ -1983,7 +1983,17 @@ async fn repo_config_problems_warn() {
     // init refuses it as bad input, not an internal error.
     let (code, _, stderr) = run(&["--json", "init", "--team", "ABC"]);
     assert_eq!(code, 2, "{stderr}");
-    assert!(stderr.contains("is not valid UTF-8 text"), "{stderr}");
+    let body = stderr.lines().last().unwrap_or_default();
+    assert!(
+        body.contains(r#""code":"bad_request""#) && body.contains("not valid UTF-8 text"),
+        "{stderr}"
+    );
+
+    // A wrong type ignores the file; an unknown key is still named.
+    std::fs::write(&cfg, "team = 5\nprojekt = \"alpha\"\n").unwrap();
+    let (_, _, stderr) = run(&["--json", "issue", "query"]);
+    assert!(stderr.contains("ignoring the file"), "{stderr}");
+    assert!(stderr.contains("unknown key projekt"), "{stderr}");
 
     std::fs::write(&cfg, "team = \"ABC\"\nprojekt = \"alpha\"\n").unwrap();
     let (code, stdout, stderr) = run(&["--json", "issue", "create", "-t", "x", "--fields", "key"]);
@@ -2023,6 +2033,22 @@ async fn repo_config_problems_warn() {
         assert_eq!(code, 0, "{stderr}");
         assert!(!stderr.contains("note:"), "{args:?}: {stderr}");
     }
+    // A saved view follows the same rule.
+    let (code, stdout, stderr) = run(&["--json", "view", "create", "xyz", "--team", "XYZ"]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        v["query"]["projects"]
+            .as_array()
+            .is_none_or(|p| p.is_empty()),
+        "{v}"
+    );
+    // A default project that cannot be read is kept, so its error shows.
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"alpa\"\n").unwrap();
+    let (code, _, stderr) = run(&["--json", "issue", "create", "-t", "w", "--team", "XYZ"]);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(!stderr.contains("not using project"), "{stderr}");
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"alpha\"\n").unwrap();
     // The repo's own team keeps the default project.
     let (_, stdout, stderr) = run(&["--json", "issue", "create", "-t", "z", "--team", "abc"]);
     let v: Value = serde_json::from_str(&stdout).unwrap();

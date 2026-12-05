@@ -349,23 +349,22 @@ impl App {
         {
             return true;
         }
-        let in_project = match c.project(project).await {
-            Ok(p) => {
-                let mut found = false;
-                for t in teams {
-                    let key = match c.team(t).await {
-                        Ok(team) => team.key,
-                        Err(_) => t.clone(),
-                    };
-                    if p.teams.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
-                        found = true;
-                        break;
-                    }
-                }
-                found
-            }
-            Err(_) => false,
+        // A project that cannot be read is kept, so the command reports
+        // its own error, such as a typo in the project name.
+        let Ok(p) = c.project(project).await else {
+            return true;
         };
+        let has = |key: &str| p.teams.iter().any(|k| k.eq_ignore_ascii_case(key));
+        let mut in_project = teams.iter().any(|t| has(t));
+        // A team given by name or ID is looked up only when no key matched.
+        for t in teams {
+            if in_project {
+                break;
+            }
+            if let Ok(team) = c.team(t).await {
+                in_project = has(&team.key);
+            }
+        }
         if !in_project {
             ehprintln!(
                 "note: not using project {project}, the default from .llmtodo.toml: it is not in team {}; pass --project to choose one",

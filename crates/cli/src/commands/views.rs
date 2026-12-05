@@ -39,7 +39,8 @@ pub async fn run(app: &App, cmd: ViewCmd) -> CliResult {
             |v| [v.name.clone(), filters(&v.query)],
             "No saved views.",
         ),
-        ViewCmd::Create { name, query } => {
+        ViewCmd::Create { name, mut query } => {
+            query.check_default_project(app, c).await;
             let mut q = query.into_query(app);
             q.limit = None;
             app.out
@@ -49,9 +50,14 @@ pub async fn run(app: &App, cmd: ViewCmd) -> CliResult {
             target,
             name,
             replace_query,
-            query,
+            mut query,
         } => {
-            let q = replace_query.then(|| query.into_query(app));
+            let q = if replace_query {
+                query.check_default_project(app, c).await;
+                Some(query.into_query(app))
+            } else {
+                None
+            };
             app.out.ser(
                 &c.update_view(&target, &UpdateView { name, query: q })
                     .await?,

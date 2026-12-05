@@ -76,7 +76,7 @@ fn parse_repo_config(read: std::io::Result<Vec<u8>>) -> (RepoConfig, Vec<String>
         Ok(t) => t,
         Err(e) => return ignored(at(&e)),
     };
-    let warnings = table
+    let warnings: Vec<String> = table
         .keys()
         .filter(|k| !KNOWN_KEYS.contains(&k.as_str()))
         .map(|k| {
@@ -88,7 +88,11 @@ fn parse_repo_config(read: std::io::Result<Vec<u8>>) -> (RepoConfig, Vec<String>
         .collect();
     match toml::from_str(&text) {
         Ok(cfg) => (cfg, warnings),
-        Err(e) => ignored(at(&e)),
+        Err(e) => {
+            let (cfg, mut ignore) = ignored(at(&e));
+            ignore.extend(warnings);
+            (cfg, ignore)
+        }
     }
 }
 
