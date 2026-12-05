@@ -394,8 +394,6 @@ pub struct CreateArgs {
     pub estimate_cost: Option<f64>,
 }
 
-/// A finite dollar amount. JSON has no NaN or infinity, so serde would send
-/// them as null, and the estimate would be dropped with no error (LLM-850).
 /// A timestamp, or a plain date as the start of that day in UTC (LLM-871).
 pub fn time_or_date(s: &str) -> Result<jiff::Timestamp, String> {
     let s = s.trim();
@@ -411,6 +409,8 @@ pub fn time_or_date(s: &str) -> Result<jiff::Timestamp, String> {
         })
 }
 
+/// A finite dollar amount. JSON has no NaN or infinity, so serde would send
+/// them as null, and the estimate would be dropped with no error (LLM-850).
 pub fn usd(s: &str) -> Result<f64, String> {
     match s.trim().parse::<f64>() {
         Ok(n) if n.is_finite() => Ok(n),

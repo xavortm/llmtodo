@@ -849,7 +849,7 @@ Copy issues, comments, relations, attachments, labels, projects, documents and m
 
 ### `llmtodo file get`
 
-Save a stored file. Writes to stdout without --output
+Save a stored file. Without --output it writes the raw bytes to stdout, which must then be a pipe or a file, not a terminal
 
 - `<hash>`
 - `-o, --output <output>`
