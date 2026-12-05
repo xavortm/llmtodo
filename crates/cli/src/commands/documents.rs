@@ -20,7 +20,8 @@ pub enum DocCmd {
         #[arg(long)]
         search: Option<String>,
     },
-    /// Read a document by ID or `project/slug`.
+    /// Read a document by ID, `project/slug`, or a bare slug in the default
+    /// project from `.llmtodo.toml`.
     View {
         doc: String,
     },

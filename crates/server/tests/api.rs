@@ -1739,6 +1739,40 @@ async fn documents_and_views() {
     let d = t.ok(&owner(), "PATCH", "/v1/documents/notebook%2Fgame-rules", json!({ "patches": [{ "op": "replace_section", "section": "Scoring", "body": "\nTwo points.\n" }] })).await;
     assert_eq!(d["version"], 2);
     assert!(d["body"].as_str().unwrap().contains("Two points."));
+    // LLM-864: the project part of a ref may be the project's name.
+    t.ok(
+        &owner(),
+        "POST",
+        "/v1/projects",
+        json!({ "name": "Field Notes", "teams": ["ABC"] }),
+    )
+    .await;
+    let n = t
+        .ok(
+            &owner(),
+            "POST",
+            "/v1/documents",
+            json!({ "project": "Field Notes", "title": "Log", "body": "x" }),
+        )
+        .await;
+    let by_name = t
+        .ok(
+            &owner(),
+            "GET",
+            "/v1/documents/Field%20Notes%2Flog",
+            json!(null),
+        )
+        .await;
+    assert_eq!(by_name["id"], n["id"]);
+    let by_slug = t
+        .ok(
+            &owner(),
+            "GET",
+            "/v1/documents/field-notes%2Flog",
+            json!(null),
+        )
+        .await;
+    assert_eq!(by_slug["id"], n["id"]);
     // LLM-53: text search finds a term that only a document holds.
     t.ok(&owner(), "POST", "/v1/documents", json!({ "project": "notebook", "title": "Architecture", "body": "The server owns the websocket fanout.\n" })).await;
     let found = t

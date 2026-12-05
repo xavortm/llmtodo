@@ -89,13 +89,15 @@ pub async fn search_documents(
     Ok(b.build_query_as::<DocRow>().fetch_all(&mut *conn).await?)
 }
 
-/// Resolves a document by ID, or by `project/slug`.
+/// Resolves a document by ID, or by `project/slug`. The project part may be
+/// the project's slug, ID or name, as everywhere else (LLM-864).
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<DocRow> {
     let r = r.trim();
     let row = if let Some((project, slug)) = r.split_once('/') {
         backend::query_as::<DocRow>(crate::sql!(
-            "{D_SELECT} WHERE (p.slug = ? COLLATE NOCASE OR p.id = ?) AND d.slug = ? COLLATE NOCASE"
+            "{D_SELECT} WHERE (p.slug = ? COLLATE NOCASE OR p.id = ? OR p.name = ? COLLATE NOCASE) AND d.slug = ? COLLATE NOCASE ORDER BY p.deleted_at IS NOT NULL LIMIT 1"
         ))
+        .bind(project)
         .bind(project)
         .bind(project)
         .bind(slug)

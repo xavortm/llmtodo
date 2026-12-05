@@ -1831,7 +1831,13 @@ async fn doc_slug_uses_the_default_project() {
     t.json(
         "s1",
         &[
-            "project", "create", "Alpha", "--slug", "alpha", "--team", "ABC",
+            "project",
+            "create",
+            "Alpha Docs",
+            "--slug",
+            "alpha",
+            "--team",
+            "ABC",
         ],
     );
     let run = |args: &[&str]| {
@@ -1871,7 +1877,11 @@ async fn doc_slug_uses_the_default_project() {
     assert!(!stderr.contains("note:"), "{stderr}");
 
     // The default project may be named by its name, as `doc create` allows.
-    std::fs::write(t.dir.path().join(".llmtodo.toml"), "project = \"Alpha\"\n").unwrap();
+    std::fs::write(
+        t.dir.path().join(".llmtodo.toml"),
+        "project = \"Alpha Docs\"\n",
+    )
+    .unwrap();
     let (code, _, stderr) = run(&["--json", "doc", "view", "spec"]);
     assert_eq!(code, 0, "{stderr}");
 

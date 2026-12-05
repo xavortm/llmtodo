@@ -546,7 +546,7 @@ List documents, or search their titles and bodies
 
 ### `llmtodo doc view`
 
-Read a document by ID or `project/slug`
+Read a document by ID, `project/slug`, or a bare slug in the default project from `.llmtodo.toml`
 
 - `<doc>`
 
