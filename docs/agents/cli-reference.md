@@ -173,7 +173,7 @@ Change an issue. Only the flags you pass change
 - `-d, --description <description>`: Replace the whole description. Needs --base-version or --force
 - `--description-file <description_file>`
 - `--base-version <base_version>`: The description version your text is based on
-- `--force` (one of: true, false): Replace the description even if it changed since you read it
+- `--force` (one of: true, false): Replace the description even if it changed since you read it. With --status, an agent may also end another session's claim: a move to a closed or review status is refused otherwise (exit 4)
 - `--section <section>`: Replace the body of one section, chosen by heading or `+++` title
 - `--upsert-section <upsert_section>`: Like --section for a `+++` section, but add it at the end when it is missing
 - `--body <body>`
@@ -553,7 +553,7 @@ List documents, or search their titles and bodies
 
 ### `llmtodo doc view`
 
-Read a document by ID or `project/slug`
+Read a document by ID, `project/slug`, or a bare slug in the default project from `.llmtodo.toml`
 
 - `<doc>`
 
@@ -567,7 +567,7 @@ Read a document by ID or `project/slug`
 
 ### `llmtodo doc update`
 
-Change a title, replace the body, or patch one section
+Change a title, replace the body, or patch one section. The document is named as for `view`
 
 - `<doc>`
 - `--title <title>`
@@ -583,14 +583,20 @@ Change a title, replace the body, or patch one section
 
 ### `llmtodo doc delete`
 
+Move a document to the trash. Named as for `view`
+
 - `<doc>`
 
 ### `llmtodo doc history`
+
+A document's revisions. Named as for `view`
 
 - `<doc>`
 - `--bodies` (one of: true, false): Include the full text of every revision
 
 ### `llmtodo doc restore`
+
+Restore a trashed document, or an older revision. Named as for `view`
 
 - `<doc>`
 - `--revision <revision>`
@@ -698,7 +704,7 @@ Save the filters of `issue query` under a name
 - `--default-team <default_team>`: Team key, or `none`
 - `--github-poll-seconds <github_poll_seconds>`
 - `--sync-folder <sync_folder>`: Folder for `sync push` and `sync pull`, such as a Dropbox folder
-- `--model-price <model_price>` (repeatable): USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`. Cache prices default to 1.25x, 2x and 0.1x input. Repeat for several
+- `--model-price <model_price>` (repeatable): USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`. Cache prices default to 1.25x, 2x and 0.1x input. Each price is from 0 to 1000000, so without cache prices the input is at most 500000. Repeat for several
 
 ### `llmtodo actor list`
 

@@ -66,8 +66,10 @@ pub async fn seed(pool: &Pool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Finds or creates the actor a request names.
-pub async fn resolve_input(pool: &Pool, input: &ActorInput) -> ApiResult<Actor> {
+/// Finds or creates the actor a request names. With `store` false, as for
+/// a read, a new actor is not stored: it comes back with a nil ID until its
+/// first write (LLM-854).
+pub async fn resolve_input(pool: &Pool, input: &ActorInput, store: bool) -> ApiResult<Actor> {
     // Each part is one short line, as the app and tables show it (LLM-847).
     // The client detects most parts on its own, so a bad one is cleaned, not
     // refused: refusing would lock the caller out of every command.
@@ -95,6 +97,9 @@ pub async fn resolve_input(pool: &Pool, input: &ActorInput) -> ApiResult<Actor> 
                 return Ok(to_actor(r));
             }
             let name = agent_name(h.as_deref(), m.as_deref(), e.as_deref());
+            if !store {
+                return Ok(unstored(ActorKind::Agent, name, h, m, e));
+            }
             backend::query("INSERT INTO actors (id, kind, name, harness, model, effort, created_at) VALUES (?, 'agent', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
                 .bind(new_id())
                 .bind(&name)
@@ -104,7 +109,7 @@ pub async fn resolve_input(pool: &Pool, input: &ActorInput) -> ApiResult<Actor> 
                 .bind(now())
                 .execute(pool)
                 .await?;
-            Box::pin(resolve_input(pool, input)).await
+            Box::pin(resolve_input(pool, input, store)).await
         }
         ActorKind::Human => match clean(&input.name, llmtodo_core::MAX_NAME) {
             None => owner(pool).await,
@@ -119,16 +124,39 @@ pub async fn resolve_input(pool: &Pool, input: &ActorInput) -> ApiResult<Actor> 
                 {
                     return Ok(to_actor(r));
                 }
+                if !store {
+                    return Ok(unstored(ActorKind::Human, name, None, None, None));
+                }
                 backend::query("INSERT INTO actors (id, kind, name, created_at) VALUES (?, 'human', ?, ?) ON CONFLICT DO NOTHING")
                     .bind(new_id())
                     .bind(&name)
                     .bind(now())
                     .execute(pool)
                     .await?;
-                Box::pin(resolve_input(pool, input)).await
+                Box::pin(resolve_input(pool, input, store)).await
             }
         },
         ActorKind::System => Err(ApiError::forbidden("clients cannot act as a system actor")),
+    }
+}
+
+/// An actor a read named that is not stored yet: its ID is nil, so it owns
+/// no claims or work.
+fn unstored(
+    kind: ActorKind,
+    name: String,
+    harness: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Actor {
+    Actor {
+        id: llmtodo_api_types::ActorId::nil(),
+        kind,
+        name,
+        harness,
+        model,
+        effort,
+        is_owner: false,
     }
 }
 

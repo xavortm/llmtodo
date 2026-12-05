@@ -259,7 +259,11 @@ A human actor in `.llmtodo.toml` applies only when no agent is detected. Every c
 
 The model comes from the session transcript, and `LLMTODO_MODEL` overrides it. Effort comes from `CLAUDE_EFFORT`.
 
-The server creates an agent actor the first time it sees a new mix of harness, model and effort. `me` in the CLI means the current actor. `owner` always means the human owner.
+`LLMTODO_ACTOR` and the `actor` line of `.llmtodo.toml` take `owner` or `human` (both the human owner), `human:<name>`, or `agent:<harness>/<model>/<effort>`, where any part may be empty. A model ID may hold slashes, such as a Bedrock ARN: the first part is the harness and the last the effort. Anything else is refused (LLM-854).
+
+The server creates an agent actor the first time it sees a new mix of harness, model and effort in a write. A read does not store one: it answers with the actor and a nil ID until the first write. `me` in the CLI means the current actor. `owner` always means the human owner.
+
+A wanted executor (`--for`) is a list of `key=value` filters on `kind`, `harness`, `model` and `effort`. In `--for` each key comes once. Each value is one short line, stored trimmed, and `kind` is `agent` or `human`. A change queued offline before this rule replays as sent.
 
 ### Assignee and wanted executor
 
@@ -387,7 +391,7 @@ A dependency is the `blocks` relation. There is no new relation type. "A depends
 - **Measured on 50,000 issues** with the perf test: a page of 1,000 takes about 50 ms over one open chain of 49,000 tasks, and about 45 ms over one closed chain. A status change that builds the graph again takes about 75 ms. The perf test fails above 200 ms for each of these.
 - **The live refresh filters walk the graph in memory (LLM-217).** `--depends-on` and `--closed-blockers-of` follow the in-memory graph from one task. A trashed task sits outside the graph, so its direct edges come from one plain query. On a chain of 49,000 tasks, a refresh that reaches every task fell from about 10 s to 3.5 to 5 s, and the rest is paging.
 - **The other single-issue walks are recursive queries.** `issue deps` and the cycle check walk from one task. They use CROSS JOIN, which keeps SQLite's join order, and the index `relations_blocked_by` serves the walk up the chain. Without them, a page of 1,000 issues took 25 seconds on 50,000 issues.
-- **Cycles are refused** when a relation is added, with exit code 6. The error names the cycle in its message and in `details.cycle`. The check follows closed and trashed tasks too, so reopening one cannot complete a cycle.
+- **Cycles are refused** when a relation is added, with exit code 6. The error names the cycle in its message and in `details.cycle`. A cycle of more than ten keys shows nine, `… N more` and the closing key in the message, and `details.cycle` keeps them all (LLM-869). The check follows closed and trashed tasks too, so reopening one cannot complete a cycle.
 - **Live updates.** Closing a blocker changes the depth of tasks that get no event of their own. When the app hears a status, title, trash or relation event, it asks for the dependents with `issue query --depends-on` and applies only their depth and open blockers. Rows in the task view read status and title from the app's live copy.
 - **Closed tasks in open chains (LLM-214).** `Issue.has_open_dependents` is true on a closed, live task that an open, live task still waits for, directly or through other closed tasks. It is false on open and trashed tasks. The in-memory graph computes it with one walk from the open tasks through closed blockers. `issue query --closed-blockers-of <KEY>` lists the closed tasks that KEY waits for through closed tasks. The app asks for them in the same live refresh as `--depends-on`, so the flag follows when a task closes, reopens, goes to the Trash or gets a new relation.
 - **`issue deps`** expands each task once per direction and stops at 40 levels. A node that stops early has `truncated: true`. This keeps the output small and within the JSON nesting limit of the client.

@@ -161,9 +161,14 @@ pub fn detect(
             .map(|a| a.split('_').next().unwrap_or(a).to_string())
     });
 
-    let repo_actor = repo_actor.map(parse_actor).transpose()?;
-    let mut actor = if let Some(a) = env("LLMTODO_ACTOR") {
-        parse_actor(&a)?
+    // `LLMTODO_ACTOR` wins, so a bad repo line matters only without it.
+    let env_actor = env("LLMTODO_ACTOR");
+    let repo_actor = repo_actor
+        .filter(|_| env_actor.is_none())
+        .map(|a| parse_actor(a).map_err(|e| format!("the actor line of .llmtodo.toml: {e}")))
+        .transpose()?;
+    let mut actor = if let Some(a) = env_actor {
+        parse_actor(&a).map_err(|e| format!("LLMTODO_ACTOR: {e}"))?
     } else if let Some(a) = repo_actor.filter(|a| !detected_agent || a.kind == ActorKind::Agent) {
         a
     } else if detected_agent {
@@ -251,32 +256,44 @@ pub fn detect(
     })
 }
 
-/// Parses `human`, `owner`, `human:Name`, or
-/// `agent:harness/model/effort` (any part may be empty).
+/// Parses `owner`, `human`, `human:Name`, or
+/// `agent:harness/model/effort` (any part may be empty). With more than
+/// three parts, the first is the harness, the last the effort, and the ones
+/// between are a model ID with slashes, such as a Bedrock ARN, so no part is
+/// dropped. `owner` and `human` both mean the human owner.
 pub fn parse_actor(s: &str) -> Result<ActorInput, String> {
     let s = s.trim();
+    let bad = || {
+        format!(
+            "actor must be `owner`, `human`, `human:<name>` or `agent:<harness>/<model>/<effort>`, got {s:?}"
+        )
+    };
     let (kind, rest) = s.split_once(':').unwrap_or((s, ""));
     match kind.to_ascii_lowercase().as_str() {
+        "owner" if !rest.is_empty() => Err(bad()),
         "human" | "owner" => Ok(ActorInput {
             kind: ActorKind::Human,
             name: (!rest.is_empty()).then(|| rest.to_string()),
             ..ActorInput::default()
         }),
         "agent" => {
-            let mut parts = rest
-                .split('/')
-                .map(|p| (!p.trim().is_empty()).then(|| p.trim().to_string()));
+            let part = |p: &str| (!p.trim().is_empty()).then(|| p.trim().to_string());
+            let parts: Vec<&str> = rest.split('/').collect();
+            let (harness, model, effort) = match parts.as_slice() {
+                [h] => (part(h), None, None),
+                [h, m] => (part(h), part(m), None),
+                [h, middle @ .., e] => (part(h), part(&middle.join("/")), part(e)),
+                [] => (None, None, None),
+            };
             Ok(ActorInput {
                 kind: ActorKind::Agent,
                 name: None,
-                harness: parts.next().flatten(),
-                model: parts.next().flatten(),
-                effort: parts.next().flatten(),
+                harness,
+                model,
+                effort,
             })
         }
-        _ => Err(format!(
-            "actor must be `human`, `human:<name>` or `agent:<harness>/<model>/<effort>`, got {s:?}"
-        )),
+        _ => Err(bad()),
     }
 }
 
@@ -297,6 +314,24 @@ mod tests {
             Some("Sam")
         );
         assert!(parse_actor("robot").is_err());
+        // LLM-854: at most three agent parts; `owner` stands alone.
+        let a = parse_actor("agent:cc/arn:aws:bedrock:x:inference-profile/us.m/high").unwrap();
+        assert_eq!(
+            (
+                a.harness.as_deref(),
+                a.model.as_deref(),
+                a.effort.as_deref()
+            ),
+            (
+                Some("cc"),
+                Some("arn:aws:bedrock:x:inference-profile/us.m"),
+                Some("high")
+            )
+        );
+        let a = parse_actor("agent:a/b/c").unwrap();
+        assert_eq!(a.effort.as_deref(), Some("c"));
+        assert_eq!(parse_actor("owner").unwrap().kind, ActorKind::Human);
+        assert!(parse_actor("owner:Sam").is_err());
     }
 
     #[test]
