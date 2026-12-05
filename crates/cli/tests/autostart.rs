@@ -104,7 +104,7 @@ fn a_freed_lock_starts_the_server_again() {
     let lock = std::fs::File::create(dir.path().join("server.lock")).unwrap();
     lock.try_lock().unwrap();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(800));
         drop(lock);
     });
     let out = run(dir.path(), &["team", "list"]);

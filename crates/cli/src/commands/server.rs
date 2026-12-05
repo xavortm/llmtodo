@@ -42,8 +42,8 @@ fn uid() -> String {
 }
 
 /// An error that stops `server run`, with the server's pid in
-/// `details.pid`, and `details.start` set when it came before the server
-/// answered. Every server for a data folder logs to the same
+/// `details.pid`, and `details.start` set when it held the data folder's
+/// lock and failed before it answered. Every server for a data folder logs to the same
 /// `server-stderr.log`, so the client that started this one finds its
 /// error by the pid (LLM-842).
 fn start_error(e: llmtodo_client::ClientError, at_start: bool) -> CliError {
@@ -71,7 +71,7 @@ pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
             let database = match llmtodo_client::database::choose(&app.data_dir).map_err(|e| {
                 start_error(
                     llmtodo_client::ClientError::database_unreachable(None, &e),
-                    true,
+                    false,
                 )
             })? {
                 llmtodo_client::database::Choice::Sqlite => llmtodo_server::Database::Sqlite,
@@ -89,7 +89,11 @@ pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
             })
             .await
             .map_err(|e| {
-                let at_start = e.is::<llmtodo_server::StartFailed>();
+                // Only a server that took the data folder's lock and then
+                // failed marks its error as a start failure: a client that
+                // waits on the lock holder reads it (LLM-842).
+                let at_start = e.is::<llmtodo_server::StartFailed>()
+                    && !e.is::<llmtodo_server::AlreadyRunning>();
                 if let Some(u) = e.downcast_ref::<llmtodo_server::db::Unreachable>() {
                     return start_error(
                         llmtodo_client::ClientError::database_unreachable(Some(&u.host), &u.reason),

@@ -278,24 +278,17 @@ fn options(path: &Path) -> SqliteConnectOptions {
         .pragma("mmap_size", "268435456")
 }
 
-/// Opens the pool and runs pending migrations. A backup is written before any
-/// migration of an existing database. A file that is not a SQLite database
-/// fails with the newest backup named in the error (LLM-842).
-pub async fn open(data_dir: &Path) -> anyhow::Result<Pool> {
-    open_sqlite(data_dir)
-        .await
-        .map_err(|e| explain_damaged(e, data_dir))
-}
-
 /// SQLite's primary result codes for a file that is not a database (26)
 /// or whose pages are damaged (11). sqlx reports extended codes, such as
 /// 779 for a damaged index, whose low byte is the primary code.
 const SQLITE_NOTADB: i64 = 26;
 const SQLITE_CORRUPT: i64 = 11;
 
-/// Adds what to do to an error about a damaged database file: name the
-/// newest backup, or say that there is none.
-fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
+/// Adds what to do to an error about a damaged database file in the data
+/// folder: name the newest backup, or say that there is none (LLM-842).
+/// Only the server's start uses it: other callers of [`open`], such as a
+/// sync staging copy, open files that are no live database.
+pub fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
     // Some steps keep only the error's text, so the text counts too.
     let damaged = e.chain().any(|cause| {
         cause
@@ -331,7 +324,9 @@ fn damaged_code(code: &str) -> bool {
         .is_ok_and(|c| matches!(c & 0xff, SQLITE_NOTADB | SQLITE_CORRUPT))
 }
 
-async fn open_sqlite(data_dir: &Path) -> anyhow::Result<Pool> {
+/// Opens the pool and runs pending migrations. A backup is written before any
+/// migration of an existing database.
+pub async fn open(data_dir: &Path) -> anyhow::Result<Pool> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("create data folder {}", data_dir.display()))?;
     let path = db_path(data_dir);

@@ -205,7 +205,12 @@ pub async fn start(config: Config) -> anyhow::Result<Running> {
     take_lock(&lock, &lock_path, &data_dir)?;
 
     let (pool, shared) = match &config.database {
-        Database::Sqlite => (db::open(&data_dir).await?, None),
+        Database::Sqlite => (
+            db::open(&data_dir)
+                .await
+                .map_err(|e| db::explain_damaged(e, &data_dir))?,
+            None,
+        ),
         Database::Postgres { url } if config.offline_copy => {
             let s = offline::start(url, &data_dir).await?;
             (s.pool, Some(Arc::new(s.shared)))
