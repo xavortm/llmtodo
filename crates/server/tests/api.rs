@@ -3541,8 +3541,9 @@ async fn git_panel_outlives_the_claim() {
     assert_eq!(v["git"]["branch"], Value::Null);
     assert_eq!(v["git"]["worktree"], Value::Null);
     assert_eq!(v["git"]["host"], Value::Null);
-    // The newest PR attachment shows again.
-    assert_eq!(v["git"]["pr"]["url"], pr);
+    // Clearing the PR removes its attachment (LLM-856), so the PR attached
+    // before it shows again.
+    assert_eq!(v["git"]["pr"]["url"], "https://github.com/o/r/pull/1");
 
     assert_eq!(
         t.err(&who, "PATCH", &url, json!({ "pr": "not a url" }))
@@ -5788,6 +5789,184 @@ async fn search_finds_words_inside_unspaced_text() {
     assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
 }
 
+/// LLM-856: an attachment is an http(s) link, a file URL or an absolute
+/// path, once per issue. A new PR replaces the old one, and only a GitHub
+/// PR URL is a pull request.
+#[tokio::test]
+async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
+    let t = T::new().await;
+    let o = owner();
+    let k = t.issue("Links", json!({})).await;
+    let attach = format!("/v1/issues/{k}/attachments");
+    for bad in [
+        "javascript:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "x",
+        "rel/path",
+        "ftp://example.com/f",
+        "https://a.example/\nx",
+        "http:foo",
+        "https:",
+        "https://",
+        "file:/tmp/f.txt",
+        "//evil.example/x",
+    ] {
+        let (s, v) = t.call(&o, "POST", &attach, json!({ "url": bad })).await;
+        assert_eq!(s, 422, "{bad}: {v}");
+    }
+    for good in [
+        "https://example.com/a",
+        "HTTP://example.com/b",
+        "file:///tmp/f.txt",
+        "/tmp/notes.md",
+        "~/notes.md",
+    ] {
+        t.ok(&o, "POST", &attach, json!({ "url": good })).await;
+    }
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            &attach,
+            json!({ "url": "https://example.com/a" }),
+        )
+        .await;
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["error"]["details"]["reason"], "duplicate", "{v}");
+    // The same URL with a title renames it.
+    let v = t
+        .ok(
+            &o,
+            "POST",
+            &attach,
+            json!({ "url": "https://example.com/a", "title": "Spec" }),
+        )
+        .await;
+    assert_eq!(v["title"], "Spec", "{v}");
+
+    let kinds = |v: &Value| -> Vec<(String, String)> {
+        v["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| {
+                a["url"].as_str().unwrap().contains("/pull/")
+                    || a["url"].as_str().unwrap().contains("/issues/")
+            })
+            .map(|a| {
+                (
+                    a["kind"].as_str().unwrap().to_string(),
+                    a["url"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let path = format!("/v1/issues/{k}");
+    for pr in [
+        "https://github.com/o/r/pull/1",
+        "https://evil.example/pull/2",
+        "https://github.com/o/r/issues/3",
+        "https://github.com/o/r/pull/4",
+    ] {
+        t.ok(&o, "PATCH", &path, json!({ "pr": pr })).await;
+        let v = t.ok(&o, "GET", &path, Value::Null).await;
+        let want = if pr.contains("github.com/o/r/pull/") {
+            "pull_request"
+        } else {
+            "link"
+        };
+        assert_eq!(kinds(&v), [(want.to_string(), pr.to_string())], "{pr}");
+    }
+    // A blank --pr clears the PR and its attachment.
+    t.ok(&o, "PATCH", &path, json!({ "pr": "" })).await;
+    let v = t.ok(&o, "GET", &path, Value::Null).await;
+    assert!(kinds(&v).is_empty(), "{v}");
+    assert_eq!(v["git"]["pr"], Value::Null);
+
+    // A PR a person attached stays when --pr moves on.
+    let hand = "https://github.com/o/r/pull/9";
+    t.ok(&o, "POST", &attach, json!({ "url": hand })).await;
+    t.ok(&o, "PATCH", &path, json!({ "pr": hand })).await;
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": "HTTPS://GitHub.com/o/r/pull/10" }),
+        )
+        .await;
+    assert_eq!(
+        kinds(&v),
+        [
+            ("pull_request".to_string(), hand.to_string()),
+            (
+                "pull_request".to_string(),
+                "https://github.com/o/r/pull/10".to_string()
+            )
+        ],
+        "{v}"
+    );
+    // A PR --pr made that a person then attaches with a title is theirs,
+    // so the next --pr keeps it.
+    let made = "https://github.com/o/r/pull/11";
+    t.ok(&o, "PATCH", &path, json!({ "pr": made })).await;
+    t.ok(&o, "POST", &attach, json!({ "url": made, "title": "Mine" }))
+        .await;
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": "https://github.com/o/r/pull/12" }),
+        )
+        .await;
+    let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
+    assert!(urls.contains(&made.to_string()), "{urls:?}");
+    // Attaching a URL --pr already attached succeeds, and makes it theirs.
+    let pr13 = "https://github.com/o/r/pull/13";
+    t.ok(&o, "PATCH", &path, json!({ "pr": pr13 })).await;
+    t.ok(&o, "POST", &attach, json!({ "url": pr13 })).await;
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": "https://github.com/o/r/pull/14" }),
+        )
+        .await;
+    let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
+    assert!(urls.contains(&pr13.to_string()), "{urls:?}");
+    // --pr stores the scheme and host the way the GitHub sync does.
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": " HTTPS://WWW.GitHub.com/o/r/pull/20 " }),
+        )
+        .await;
+    let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
+    assert!(
+        urls.contains(&"https://github.com/o/r/pull/20".to_string()),
+        "{urls:?}"
+    );
+    // Attaching the --pr URL in another case finds the same attachment.
+    t.ok(
+        &o,
+        "POST",
+        &attach,
+        json!({ "url": "HTTPS://www.github.com/o/r/pull/20" }),
+    )
+    .await;
+    let v = t.ok(&o, "GET", &path, json!({})).await;
+    let n = kinds(&v)
+        .into_iter()
+        .filter(|(_, u)| u.ends_with("/pull/20"))
+        .count();
+    assert_eq!(n, 1, "{v}");
+    t.stop().await;
+}
+
 /// LLM-858: a reply's parent is a live comment on the same issue, and
 /// deleting a comment moves its replies to the top level.
 #[tokio::test]
@@ -6205,5 +6384,28 @@ async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
     assert!(parent_of(&get(wandered.clone()).await).is_null());
     assert_eq!(parent_of(&get(trashed.clone()).await), json!(parent));
     assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
+    t.stop().await;
+}
+
+/// LLM-865: a create that names the key the new issue would take, as its
+/// parent or a related issue, finds no such issue.
+#[tokio::test]
+async fn a_create_cannot_name_its_own_next_key() {
+    let t = T::new().await;
+    let o = owner();
+    t.issue("One", json!({})).await;
+    for extra in [
+        json!({ "parent": "ABC-2" }),
+        json!({ "relations": { "blocked-by": ["ABC-2"] } }),
+    ] {
+        let mut body = json!({ "title": "Child" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap());
+        assert_eq!(t.err(&o, "POST", "/v1/issues", body).await, "not_found");
+    }
+    // A real parent still works, and the next key is still free.
+    let child = t.issue("Child", json!({ "parent": "ABC-1" })).await;
+    assert_eq!(child, "ABC-2");
     t.stop().await;
 }
