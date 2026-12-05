@@ -397,6 +397,19 @@ pub fn bring_forward(app: &Path) -> bool {
     !pids_running(app).is_empty()
 }
 
+/// A shell loop that waits until `gate` exists. It also ends when the
+/// test's temporary folder is gone, as after a failed test, or after 30
+/// seconds, as after a killed one, so a stand-in script never loops on.
+#[cfg(test)]
+pub(crate) fn wait_for_gate(gate: &Path) -> String {
+    let dir = gate.parent().unwrap();
+    format!(
+        "i=0\nwhile [ ! -f '{}' ] && [ -d '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
+        gate.display(),
+        dir.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,18 +494,6 @@ mod tests {
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(args[3], "/repo/scripts/preview");
         assert_eq!(args[4], "/tmp/run");
-    }
-
-    /// A shell loop that waits until `gate` exists. It also ends when the
-    /// test's temporary folder is gone, as after a failed test, or after 30
-    /// seconds, as after a killed one, so a stand-in script never loops on.
-    fn wait_for_gate(gate: &Path) -> String {
-        let dir = gate.parent().unwrap();
-        format!(
-            "i=0\nwhile [ ! -f '{}' ] && [ -d '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
-            gate.display(),
-            dir.display()
-        )
     }
 
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
