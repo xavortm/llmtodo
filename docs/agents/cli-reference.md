@@ -434,8 +434,8 @@ List statuses of one team, or of every team
 - `--type <kind>` (required)
 - `--color <color>`
 - `--position <position>`
-- `--review` (one of: true, false): Mark it a review status: tickets here wait for a review, and a move here ends the agent's claim
-- `--review-role <review_role>`: Who reviews here: `agent` for a reviewer agent that passes tickets on to the owner, or `owner`. Implies `--review`. The owner when left out
+- `--review <review>` (one of: true, false): Mark it a review status: tickets here wait for a review, and a move here ends the agent's claim. Only a `started` status can be one. `--review` alone means `--review true`, as in `status update`
+- `--review-role <review_role>`: Who reviews here: `agent` for a reviewer agent that passes tickets on to the owner, or `owner`. Implies `--review`. The owner when left out. A team has one status with the `agent` role
 
 ### `llmtodo status update`
 
@@ -443,12 +443,12 @@ List statuses of one team, or of every team
 - `--name <name>`
 - `--color <color>`
 - `--position <position>`
-- `--review <review>` (one of: true, false): Set or clear the review flag. `true` also ends the claims on issues in this status
-- `--review-role <review_role>`: Who reviews here: `agent` or `owner`. Also sets the review flag
+- `--review <review>` (one of: true, false): Set or clear the review flag: `--review` or `--review true` sets it, `--review false` clears it. Setting it also ends the claims on issues in this status. Only a `started` status can be a review status
+- `--review-role <review_role>`: Who reviews here: `agent` or `owner`. Also sets the review flag. A team has one status with the `agent` role
 
 ### `llmtodo status delete`
 
-Delete a status no issue uses
+Delete a status no issue uses and that is not the team's PR-open or PR-merged status
 
 - `<id>`
 
