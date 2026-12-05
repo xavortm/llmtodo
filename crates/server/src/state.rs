@@ -721,11 +721,19 @@ impl<'a> Write<'a> {
         // thing it changed, an issue or anything else (LLM-855).
         if let Some(harness) = self.ctx.client.actor_override.clone() {
             let mut marks = std::mem::take(&mut self.overridden);
-            // A write that changed rows but recorded no event, such as a
-            // prune of old revisions, still leaves one mark.
+            // A write that changed rows but recorded no event still leaves
+            // a mark: on each issue it touched, such as an analyze refresh,
+            // else on the settings, such as a prune of old revisions.
             if marks.is_empty() && self.ctx.actor.kind == ActorKind::Human && self.tx.changes() > 0
             {
-                marks.push((EntityType::Settings, "actor_override".to_string(), None));
+                marks = self
+                    .touched
+                    .iter()
+                    .map(|id| (EntityType::Issue, id.clone(), Some(id.clone())))
+                    .collect();
+                if marks.is_empty() {
+                    marks.push((EntityType::Settings, "actor_override".to_string(), None));
+                }
             }
             for (kind, id, issue) in marks {
                 self.event(
