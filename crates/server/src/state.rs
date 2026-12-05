@@ -215,9 +215,52 @@ where
                 "{CONTEXT_HEADER}: head must be a 7 to 64 character hex commit hash"
             )));
         }
+        let mut client = client;
+        clean_context(&mut client);
         state.note_request();
         let actor = state.resolve_actor(&client.actor).await?;
         Ok(Ctx { client, actor })
+    }
+}
+
+/// Drops a branch or worktree in the client context that breaks the
+/// single-line rules, cleans a bad host, and trims the rest (LLM-847). A claim copies them to
+/// the git panel. The client fills them in from git and the environment, so
+/// a bad one is dropped rather than refused: refusing would lock the caller
+/// out of every command, reads too.
+pub fn clean_context(client: &mut ClientContext) {
+    use llmtodo_core::{MAX_BRANCH, MAX_NAME, absolute_path, single_line};
+    let keep = |v: &mut Option<String>, check: &dyn Fn(&str) -> bool| {
+        if let Some(s) = v.as_deref()
+            && !check(s)
+        {
+            *v = None;
+        }
+    };
+    keep(&mut client.branch, &|s| {
+        single_line("branch", s, MAX_BRANCH).is_ok()
+    });
+    keep(&mut client.worktree, &|s| {
+        absolute_path("worktree", s).is_ok()
+    });
+    // The host is cleaned, never dropped: a worktree or preview build with
+    // no host would look like a local folder to the app.
+    if let Some(h) = &client.host
+        && single_line("host", h, MAX_NAME).is_err()
+    {
+        let clean = llmtodo_core::clean_line(h, MAX_NAME);
+        client.host = Some(if clean.is_empty() {
+            "unknown-host".into()
+        } else {
+            clean
+        });
+    }
+    for v in [&mut client.branch, &mut client.worktree, &mut client.host] {
+        *v = v
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
 }
 
