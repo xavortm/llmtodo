@@ -203,14 +203,21 @@ pub async fn release(w: &mut Write<'_>, parent: &IssueRow) -> ApiResult<bool> {
     apply(w, parent, &children, Vec::new()).await
 }
 
-/// Puts back the order [`release`] ended, for the sub-issues that came back
-/// with the parent. Does nothing when the parent's last order change was
-/// not a release.
-pub async fn restore_released(w: &mut Write<'_>, parent: &IssueRow) -> ApiResult<bool> {
-    let Some((Some(old), Some(new))) = issues::last_order_change(w.c(), &parent.id).await? else {
+/// Puts back the order [`release`] ended, for the live sub-issues that came
+/// back with the parent. Does nothing when the parent's last order change
+/// is not a release after its `deleted` entry (`deleted`), or when the
+/// order would now close a cycle with other `blocks` relations: the
+/// restore goes on without it.
+pub async fn restore_released(
+    w: &mut Write<'_>,
+    parent: &IssueRow,
+    deleted: i64,
+) -> ApiResult<bool> {
+    let Some((Some(old), Some(new), seq)) = issues::last_order_change(w.c(), &parent.id).await?
+    else {
         return Ok(false);
     };
-    if new != "[]" {
+    if new != "[]" || seq <= deleted {
         return Ok(false);
     }
     let Ok(old) = serde_json::from_str::<Vec<Vec<String>>>(&old) else {
@@ -233,6 +240,15 @@ pub async fn restore_released(w: &mut Write<'_>, parent: &IssueRow) -> ApiResult
         .collect();
     if steps.is_empty() {
         return Ok(false);
+    }
+    for pair in steps.windows(2) {
+        for from in &pair[0] {
+            for to in &pair[1] {
+                if deps::blocks_path(w.c(), to, from).await?.is_some() {
+                    return Ok(false);
+                }
+            }
+        }
     }
     apply(w, parent, &children, steps).await
 }

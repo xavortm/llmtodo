@@ -1823,7 +1823,7 @@ pub async fn live_children(c: &mut Conn, parent_id: &str) -> ApiResult<Vec<Strin
     .await?)
 }
 
-/// Live, top-level issues whose last parent change cleared `parent_key` (a
+/// Top-level issues, trashed or not, whose last parent change cleared `parent_key` (a
 /// JSON string, as the activity stores it) after the activity entry `after`:
 /// the children a trash moved to the top level and nobody moved since
 /// (LLM-866). Entries are compared by `seq`, not by clock, so servers with
@@ -1833,18 +1833,19 @@ pub async fn detached_by_trash(
     parent_key: &str,
     after: i64,
 ) -> ApiResult<Vec<String>> {
+    // It starts from the activity after the trash, a range of the primary
+    // key, so it reads only what happened since.
     Ok(backend::query_scalar(
-        "SELECT i.id FROM issues i
-         WHERE i.parent_id IS NULL AND i.deleted_at IS NULL
-           AND EXISTS (SELECT 1 FROM activity a
-                       WHERE a.seq = (SELECT max(b.seq) FROM activity b
-                                      WHERE b.issue_id = i.id AND b.entity_id = i.id
-                                        AND b.field = 'parent')
-                         AND a.old = ? AND a.new IS NULL AND a.seq > ?)
+        "SELECT i.id FROM activity a JOIN issues i ON i.id = a.issue_id
+         WHERE a.seq > ? AND a.field = 'parent' AND a.entity_id = a.issue_id
+           AND a.old = ? AND a.new IS NULL AND i.parent_id IS NULL
+           AND a.seq = (SELECT max(b.seq) FROM activity b
+                        WHERE b.issue_id = a.issue_id AND b.entity_id = a.issue_id
+                          AND b.field = 'parent')
          ORDER BY i.number",
     )
-    .bind(parent_key)
     .bind(after)
+    .bind(parent_key)
     .fetch_all(&mut *c)
     .await?)
 }
@@ -1879,13 +1880,14 @@ pub async fn last_parent_change(
     .await?)
 }
 
-/// An issue's last order change: the old and new value, as JSON text.
+/// An issue's last order change: the old and new value, as JSON text, and
+/// its `seq`.
 pub async fn last_order_change(
     c: &mut Conn,
     id: &str,
-) -> ApiResult<Option<(Option<String>, Option<String>)>> {
+) -> ApiResult<Option<(Option<String>, Option<String>, i64)>> {
     Ok(backend::query_as(
-        "SELECT old, new FROM activity
+        "SELECT old, new, seq FROM activity
          WHERE issue_id = ? AND entity_id = ? AND field = 'order'
          ORDER BY seq DESC LIMIT 1",
     )

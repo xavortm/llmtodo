@@ -6433,6 +6433,45 @@ async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
     t.ok(&o, "POST", &format!("/v1/issues/{kept}/restore"), json!({}))
         .await;
     assert!(parent_of(&get(kept.clone()).await).is_null());
+    // An order cleared before the trash stays cleared, and an order that
+    // would now close a cycle does not block the restore.
+    let q = t.issue("Q", json!({})).await;
+    let x = t.issue("X", json!({ "parent": q })).await;
+    let y = t.issue("Y", json!({ "parent": q })).await;
+    let order = format!("/v1/issues/{q}/order");
+    t.ok(
+        &o,
+        "PUT",
+        &order,
+        json!({ "steps": [[x.clone()], [y.clone()]] }),
+    )
+    .await;
+    t.ok(&o, "PUT", &order, json!({ "steps": [] })).await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{q}"), json!({}))
+        .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{q}/restore"), json!({}))
+        .await;
+    assert!(get(x.clone()).await["order_step"].is_null());
+    t.ok(
+        &o,
+        "PUT",
+        &order,
+        json!({ "steps": [[x.clone()], [y.clone()]] }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{q}"), json!({}))
+        .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{y}/relations"),
+        json!({ "type": "blocks", "issue": x }),
+    )
+    .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{q}/restore"), json!({}))
+        .await;
+    assert_eq!(parent_of(&get(x.clone()).await), json!(q));
+    assert!(get(x.clone()).await["order_step"].is_null());
     t.stop().await;
 }
 

@@ -387,7 +387,8 @@ pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
     .await?;
     // LLM-866: the live children move to the top level, each with an entry
     // in its own activity, after the `deleted` entry, so a restore can tell
-    // them from earlier changes. One `order` entry on the trashed issue
+    // them from earlier changes. Its `new` is SQL NULL, where a parent
+    // cleared by hand stores the JSON text `null`. One `order` entry on the trashed issue
     // records the order they leave, and a restore puts it back.
     super::order::release(w, &row).await?;
     for child_id in store::issues::live_children(w.c(), &row.id).await? {
@@ -441,12 +442,12 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
                 } else {
                     super::order::rewrite_edges(w, parent).await?;
                 }
-            } else {
-                rejoin_parent(w, &row).await?;
             }
             // LLM-866: the children the trash moved to the top level come
             // back when nobody moved them since and no cycle forms, and so
-            // does their order.
+            // does their order. One trashed meanwhile comes back too, as a
+            // trashed child keeps its parent; its own restore then finds
+            // the parent live.
             if let Some(deleted) = store::issues::last_event_seq(w.c(), &id, "deleted").await? {
                 let key = serde_json::Value::String(row.key.clone()).to_string();
                 for child_id in store::issues::detached_by_trash(w.c(), &key, deleted).await? {
@@ -466,7 +467,7 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
                     touch_updated(w, &child_id).await?;
                 }
                 let fresh = issues::row(w.c(), &id).await?;
-                super::order::restore_released(w, &fresh).await?;
+                super::order::restore_released(w, &fresh, deleted).await?;
             }
             w.event(
                 EntityType::Issue,
@@ -498,41 +499,6 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
     }
 
     Ok(id)
-}
-
-/// LLM-866: an issue the trash of its parent moved to the top level, and
-/// that was trashed itself before the parent came back, returns to that
-/// parent when it is restored. Its last parent change must have happened
-/// while the parent was in the trash.
-async fn rejoin_parent(w: &mut Write<'_>, row: &IssueRow) -> ApiResult<()> {
-    let Some((Some(old), None, seq)) = store::issues::last_parent_change(w.c(), &row.id).await?
-    else {
-        return Ok(());
-    };
-    let Ok(key) = serde_json::from_str::<String>(&old) else {
-        return Ok(());
-    };
-    let Ok(parent) = issues::resolve_live(w.c(), &key).await else {
-        return Ok(());
-    };
-    let deleted = store::issues::last_event_seq(w.c(), &parent.id, "deleted").await?;
-    let restored = store::issues::last_event_seq(w.c(), &parent.id, "restored").await?;
-    if !(deleted.is_some_and(|d| d < seq) && restored.is_some_and(|r| r > seq))
-        || issues::is_ancestor(w.c(), &row.id, &parent.id).await?
-    {
-        return Ok(());
-    }
-    store::issues::set_parent(w.c(), Some(parent.id.clone()), &row.id).await?;
-    w.event(
-        EntityType::Issue,
-        &row.id,
-        Some(&row.id),
-        ActivityField::Parent,
-        None,
-        j(&parent.key),
-    )
-    .await?;
-    Ok(())
 }
 
 /// Filters set in `extra` narrow the saved `base` query.
