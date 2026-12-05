@@ -1,6 +1,9 @@
-//! LLM-560: a short strip under a project's list. Each day is a 10 px
-//! slot, oldest on the left: the tasks created that day rise above the
-//! middle line, and the tasks completed that day hang below it. A click on
+//! LLM-560: a short strip under a project's list. LLM-657 draws it as a
+//! contribution grid, as GitHub draws commits: one column per week, Monday
+//! on top, oldest on the left. Each day is a cell, and its shape, not a
+//! shade, says how busy it was: an outline for a day with nothing, a filled
+//! square for a day with tasks created or completed, and a filled square
+//! with a thin upright bar through it for a busy day. A hover or a click on
 //! a day opens the day's tasks over the window. Enter or a click opens one,
 //! and Esc closes the list.
 //!
@@ -25,29 +28,28 @@ actions!(day_tasks, [DayDown, DayUp, DayOpen, DayClose]);
 
 pub const CONTEXT: &str = "DayTasks";
 
-/// Created bars are fainter than completed ones, so finished work reads
-/// first.
-const CREATED_ALPHA: f32 = 0.55;
-
 /// The strip's sizes at one zoom level. They grow with the app's zoom, as
-/// rems do, but each one rounds to whole px, so bars stay sharp.
+/// rems do, but each one rounds to whole px, so cells stay sharp.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
     pub zoom: f32,
-    /// One day's slot: 10 px at 100%.
-    pub slot: f32,
-    /// The bar inside it: 7 px at 100%, which leaves 5 px inside the
-    /// outline for two dots with even gaps at 1x, 1.5x and 2x.
-    pub bar: f32,
-    /// The bar's offset in its slot.
-    pub inset: f32,
+    /// One day's square: 9 px at 100%.
+    pub cell: f32,
+    /// The space between two cells, across and down.
+    pub gap: f32,
+    /// The busy mark: an upright bar this wide through the cell's middle.
+    pub mark: f32,
+    /// The busy mark's offset from the cell's left edge.
+    pub mark_left: f32,
+    /// The busy mark's space above and below, inside the cell.
+    pub mark_inset: f32,
     pub pad_top: f32,
     pub pad_bottom: f32,
-    /// The row under the bars that holds each week's date.
+    /// The row under the grid that holds month names.
     pub label_row: f32,
     pub label_font: f32,
-    /// The room above the line, and the same below it.
-    pub half: f32,
+    /// The seven rows of cells.
+    pub grid: f32,
     /// The whole strip.
     pub height: f32,
 }
@@ -55,20 +57,25 @@ pub struct Metrics {
 impl Metrics {
     pub fn at(zoom: f32) -> Self {
         let r = |v: f32| (v * zoom).round();
-        let slot = r(10.);
-        let bar = r(7.).min(slot - 2.);
-        let (pad_top, pad_bottom, label_row, half) = (r(8.), r(5.), r(14.), r(30.));
+        let gap = r(2.).max(1.);
+        let mark = r(1.).max(1.);
+        // As many px on each side of the busy mark.
+        let cell = r(9.) + (r(9.) - mark).rem_euclid(2.);
+        let (pad_top, pad_bottom, label_row) = (r(6.), r(4.), r(13.));
+        let grid = cell * 7. + gap * 6.;
         Self {
             zoom,
-            slot,
-            bar,
-            inset: ((slot - bar) / 2.).floor(),
+            cell,
+            gap,
+            mark,
+            mark_left: ((cell - mark) / 2.).floor(),
+            mark_inset: r(2.),
             pad_top,
             pad_bottom,
             label_row,
             label_font: 10. * zoom,
-            half,
-            height: pad_top + half * 2. + 1. + label_row + pad_bottom,
+            grid,
+            height: pad_top + grid + label_row + pad_bottom,
         }
     }
 
@@ -77,8 +84,13 @@ impl Metrics {
         Self::at(crate::shell::theme::zoom(cx))
     }
 }
+
 /// The strip shows at most this many days, the newest kept.
 const MAX_DAYS: usize = 730;
+
+/// How long the pointer may climb over the days above a hovered day, on
+/// its way to that day's list, before those days take over (LLM-657).
+pub const AIM_FOR: std::time::Duration = std::time::Duration::from_millis(300);
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some(CONTEXT);
@@ -200,6 +212,15 @@ pub struct DayChart {
     drawn: Option<(SharedString, usize)>,
     /// The day under the pointer, by index. The readout shows it.
     hovered: Option<usize>,
+    /// The hovered day while its list shows. The list opens on the strip's
+    /// top edge, so the pointer climbs over the days above to reach it,
+    /// and they wait (LLM-657).
+    aim: Option<Aim>,
+    /// The day, or no day, the pointer reached while climbing, with the
+    /// pointer's x. It takes over once the pointer rests there for
+    /// [`AIM_FOR`].
+    pending: Option<(Option<usize>, gpui_kit::Pixels)>,
+    settle: Option<gpui_kit::Task<()>>,
     /// The strip's bounds at the last paint. The day list opens on its top
     /// edge.
     bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
@@ -209,6 +230,26 @@ pub struct DayChart {
     /// How often the strip counted its days from the store, for tests.
     #[cfg(test)]
     pub builds: std::cell::Cell<usize>,
+}
+
+/// Where the pointer climbs to the open list from.
+#[derive(Debug, Clone, Copy)]
+struct Aim {
+    /// The top of the hovered day's cell.
+    top: gpui_kit::Pixels,
+    /// The pointer's x when the list opened, which the list centers on.
+    x: gpui_kit::Pixels,
+    /// How far either side of `x` a climb may stray: two days.
+    reach: gpui_kit::Pixels,
+    /// The highest the pointer has been on this climb.
+    y: gpui_kit::Pixels,
+}
+
+impl Aim {
+    /// The pointer is above the day, near the line up to the list.
+    fn climbing(&self, at: gpui_kit::Point<gpui_kit::Pixels>) -> bool {
+        at.y < self.top && (at.x - self.x).abs() < self.reach
+    }
 }
 
 struct DaysCache {
@@ -236,6 +277,9 @@ impl DayChart {
             scroll: ScrollHandle::new(),
             drawn: None,
             hovered: None,
+            aim: None,
+            pending: None,
+            settle: None,
             bounds: Default::default(),
             cache: Default::default(),
             #[cfg(test)]
@@ -274,91 +318,197 @@ impl DayChart {
         });
         days
     }
+
+    /// The pointer moved onto day `next`, or off every day. While a day's
+    /// list shows and the pointer climbs above that day toward the list,
+    /// the move waits, and takes over only once the pointer stops rising
+    /// for [`AIM_FOR`]. Any other move takes over at once.
+    fn point_at(
+        &mut self,
+        next: Option<usize>,
+        pointer: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(aim) = self.aim.as_mut()
+            && aim.climbing(pointer)
+        {
+            // Only a rise starts the wait again.
+            let rose = pointer.y < aim.y;
+            aim.y = aim.y.min(pointer.y);
+            self.pending = Some((next, pointer.x));
+            if rose || self.settle.is_none() {
+                self.wait(cx);
+            }
+            return;
+        }
+        self.pending = None;
+        self.settle = None;
+        self.show(next, pointer.x, cx);
+    }
+
+    /// The pointer moved within the strip. A climb that keeps rising keeps
+    /// waiting; a move down or aside ends it, and the day the pointer is
+    /// on takes over.
+    fn pointer_moved(
+        &mut self,
+        pointer: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending.is_none() {
+            return;
+        }
+        let Some(aim) = self.aim.as_mut() else {
+            return;
+        };
+        if let Some((_, x)) = self.pending.as_mut() {
+            // The day's list opens where the pointer is now.
+            *x = pointer.x;
+        }
+        // A dip of a px or two is the hand's jitter, not a move down.
+        let slack = px((2. * crate::shell::theme::zoom(cx)).round());
+        if aim.climbing(pointer) && pointer.y <= aim.y + slack {
+            if pointer.y < aim.y {
+                aim.y = pointer.y;
+                self.wait(cx);
+            }
+            return;
+        }
+        self.settle = None;
+        self.take_pending(cx);
+    }
+
+    /// Starts the wait for a climbing pointer again.
+    fn wait(&mut self, cx: &mut Context<Self>) {
+        self.settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AIM_FOR).await;
+            this.update(cx, |this, cx| this.take_pending(cx)).ok();
+        }));
+    }
+
+    /// The day the climbing pointer is on takes over.
+    fn take_pending(&mut self, cx: &mut Context<Self>) {
+        self.settle = None;
+        if let Some((next, x)) = self.pending.take() {
+            self.aim = None;
+            self.show(next, x, cx);
+        }
+    }
+
+    /// Makes day `next` the hovered one, and shows its list when it has
+    /// tasks.
+    fn show(&mut self, next: Option<usize>, x: gpui_kit::Pixels, cx: &mut Context<Self>) {
+        if next == self.hovered {
+            return;
+        }
+        self.hovered = next;
+        cx.notify();
+        let days = self.days(cx);
+        let day = next.and_then(|ix| days.get(ix));
+        let shown = day.filter(|d| !d.created.is_empty() || !d.completed.is_empty());
+        let strip = self.bounds.get();
+        self.aim = shown.and(next).map(|ix| {
+            let m = Metrics::now(cx);
+            let lead = days
+                .first()
+                .map_or(0, |d| d.date.weekday().to_monday_zero_offset() as usize);
+            let row = (lead + ix) % 7;
+            let top = strip.top() + px(m.pad_top + row as f32 * (m.cell + m.gap));
+            Aim {
+                top,
+                x,
+                reach: px(2. * (m.cell + m.gap)),
+                y: top,
+            }
+        });
+        // The list opens above the pointer, on the strip's top edge.
+        let at = point(x, strip.top() - px(1.));
+        cx.emit(DayChartEvent::Hover(shown.map(|d| (d.date, at))));
+    }
 }
 
-/// How tall a bar of `n` tasks is against `max`, in `half` px of room,
-/// in whole px so its ends sit on the pixel grid.
-fn bar_height(n: usize, max: usize, m: Metrics) -> f32 {
+/// How busy a day was, as its cell's shape shows it (LLM-657).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// Nothing created or completed: an outline.
+    Empty,
+    /// Some tasks: a filled square.
+    Some,
+    /// Many tasks: a filled square with a thin upright bar through it.
+    Busy,
+}
+
+/// A day is busy with at least 3 tasks and at least half as many as the
+/// project's busiest day, so the mark stays for the busier days of each
+/// project. One very large day raises the bar for every other day.
+pub fn level(day: &Day, busiest: usize) -> Level {
+    let n = day.created.len() + day.completed.len();
     if n == 0 {
-        0.
+        Level::Empty
+    } else if n >= 3.max(busiest.div_ceil(2)) {
+        Level::Busy
     } else {
-        (n as f32 / max.max(1) as f32 * m.half)
-            .round()
-            .max((3. * m.zoom).round())
+        Level::Some
     }
 }
 
-/// Where the dots go along one side of a dotted bar, in device pixels:
-/// the offset of the first dot and the dot count. `room` is the space
-/// inside the outline, `dot` one dot's size, and the dots sit `2 * dot`
-/// apart. They keep at least one dot of gap from the outline, and the
-/// leftover space splits as evenly as the pixel grid allows.
-pub fn dot_run(room: i32, dot: i32) -> (i32, i32) {
-    let pitch = dot * 2;
-    if room < dot * 3 {
-        return (0, 0);
+/// The task count of the project's busiest day.
+pub fn busiest(days: &[Day]) -> usize {
+    days.iter()
+        .map(|d| d.created.len() + d.completed.len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// One cell, drawn for `level`. `fill` is the filled color, `line` the
+/// outline of an empty day, and `cut` the busy mark's color. The outline
+/// is a border, so an empty cell stays see-through over a backdrop image.
+fn cell(level: Level, m: Metrics, fill: Hsla, line: Hsla, cut: Hsla) -> gpui_kit::Div {
+    let base = div().relative().flex_none().size(px(m.cell));
+    match level {
+        // As thick as the mark, so it grows with the zoom.
+        Level::Empty => if m.mark >= 2. {
+            base.border_2()
+        } else {
+            base.border_1()
+        }
+        .border_color(line),
+        Level::Some => base.bg(fill),
+        Level::Busy => base.bg(fill).child(
+            div()
+                .absolute()
+                .left(px(m.mark_left))
+                .top(px(m.mark_inset))
+                .w(px(m.mark))
+                .h(px(m.cell - 2. * m.mark_inset))
+                .bg(cut),
+        ),
     }
-    let count = (room - dot * 3) / pitch + 1;
-    let span = (count - 1) * pitch + dot;
-    ((room - span) / 2, count)
 }
 
-/// Created tasks: a 1 px outline with a grid of dots inside. It paints in
-/// device pixels, so the outline and every dot land on whole pixels at any
-/// scale. The rows count up from the bottom, so the dots of bars side by
-/// side line up.
-fn dotted_bar(height: f32, color: Hsla, m: Metrics) -> impl IntoElement {
-    let zoom = m.zoom;
-    gpui_kit::canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let scale = window.scale_factor();
-            let to_dev = |v: gpui_kit::Pixels| (f32::from(v) * scale).round() as i32;
-            let to_px = |v: i32| px(v as f32 / scale);
-            let (left, top) = (to_dev(bounds.left()), to_dev(bounds.top()));
-            let (w, h) = (to_dev(bounds.size.width), to_dev(bounds.size.height));
-            // 1 px at 100%, thicker as the app zooms in.
-            let line = (scale * zoom).round().max(1.) as i32;
-            let rect = |x: i32, y: i32, w: i32, h: i32| {
-                gpui_kit::Bounds::new(
-                    point(to_px(left + x), to_px(top + y)),
-                    gpui_kit::size(to_px(w), to_px(h)),
-                )
-            };
-            for edge in [
-                rect(0, 0, w, line),
-                rect(0, h - line, w, line),
-                rect(0, line, line, h - 2 * line),
-                rect(w - line, line, line, h - 2 * line),
-            ] {
-                window.paint_quad(gpui_kit::fill(edge, color));
-            }
-            let dot = line;
-            let (x0, cols) = dot_run(w - 2 * line, dot);
-            let (x_gap, rows) = dot_run(h - 2 * line, dot);
-            // The bottom row keeps the same gap as the sides.
-            let bottom_gap = x0.min(x_gap);
-            let dots = color.opacity(0.75);
-            for row in 0..rows {
-                let y = h - line - bottom_gap - dot - row * dot * 2;
-                if y < line + dot {
-                    break;
-                }
-                for col in 0..cols {
-                    let x = line + x0 + col * dot * 2;
-                    window.paint_quad(gpui_kit::fill(rect(x, y, dot, dot), dots));
-                }
-            }
-        },
-    )
-    .flex_none()
-    .w(px(m.bar))
-    .h(px(height))
-}
-
-/// Completed tasks: a solid bar.
-fn solid_bar(height: f32, color: Hsla, m: Metrics) -> impl IntoElement {
-    div().flex_none().w(px(m.bar)).h(px(height)).bg(color)
+/// The month each week's column names under it, by column: a week whose
+/// Monday falls in a month's first seven days. The first column names its
+/// month too, unless the next name is under three columns away, where the
+/// two would overlap. The last column names none, as today's date beside
+/// it names the month. `lead` is the blank days before the first day in
+/// its week.
+pub fn month_labels(days: &[Day], lead: usize) -> Vec<Option<civil::Date>> {
+    let weeks = (lead + days.len()).div_ceil(7);
+    let mut out: Vec<Option<civil::Date>> = (0..weeks)
+        .map(|n| {
+            let monday = (n * 7).checked_sub(lead).and_then(|ix| days.get(ix))?;
+            (monday.date.day() <= 7).then_some(monday.date)
+        })
+        .collect();
+    if let Some(last) = out.last_mut() {
+        *last = None;
+    }
+    if out.len() > 1 && out[0].is_none() {
+        let next = out.iter().skip(1).position(Option::is_some).map(|p| p + 1);
+        if next.is_none_or(|n| n >= 3) {
+            out[0] = days.first().map(|d| d.date);
+        }
+    }
+    out
 }
 
 /// The icon for created or completed tasks, in the readout and the day
@@ -371,16 +521,6 @@ fn kind_icon(created: bool) -> gpui_kit::component::Icon {
         gpui_kit::assets::IconName::CircleCheck
     })
     .xsmall()
-}
-
-/// The legend's sample of a bar, beside a count.
-fn swatch(dotted: bool, color: Hsla, m: Metrics) -> gpui_kit::AnyElement {
-    let h = (11. * m.zoom).round();
-    if dotted {
-        dotted_bar(h, color.opacity(CREATED_ALPHA), m).into_any_element()
-    } else {
-        solid_bar(h, color, m).into_any_element()
-    }
 }
 
 /// What the readout shows: the hovered day, or the last seven days when
@@ -409,59 +549,95 @@ impl Render for DayChart {
         if self.drawn.as_ref() != Some(&(slug.clone(), days.len())) {
             self.drawn = Some((slug, days.len()));
             self.hovered = None;
-            // The offset clamps at layout, so this lands on the newest day.
+            self.aim = None;
+            self.pending = None;
+            self.settle = None;
+            // The offset clamps at layout, so this lands on the newest week.
             self.scroll.set_offset(point(px(-1e6), px(0.)));
         }
         let theme = cx.theme();
-        let color = theme.primary;
-        // Created bars step back, so completed work reads first.
-        let created_color = color.opacity(CREATED_ALPHA);
-        let hover_bg = theme.foreground.opacity(0.14);
-        let axis = theme.foreground.opacity(0.28);
+        let fill = theme.primary;
+        // Opaque, so the busy mark shows over any backdrop.
+        let cut = theme.primary_foreground;
+        let line = theme.foreground.opacity(0.28);
+        let ring = theme.foreground;
         let muted = theme.muted_foreground;
+        let background = crate::shell::backdrop::surface(
+            theme.background,
+            &[
+                crate::shell::backdrop::Slot::Window,
+                crate::shell::backdrop::Slot::List,
+            ],
+            cx,
+        );
         let hovered = self.hovered;
-        let max = days
-            .iter()
-            .map(|d| d.created.len().max(d.completed.len()))
-            .max()
-            .unwrap_or(0);
+        let most = busiest(&days);
         let m = Metrics::now(cx);
-        let half = m.half;
         let (label, made, done) = readout(&days, hovered);
-        let slots = days.iter().enumerate().map(|(ix, day)| {
+        // One column per week, Monday on top. The first week starts on the
+        // Monday before the first day, so its earlier rows stay blank.
+        let lead = days
+            .first()
+            .map_or(0, |d| d.date.weekday().to_monday_zero_offset() as usize);
+        let mut weeks: Vec<Vec<Option<usize>>> = Vec::new();
+        for slot in 0..lead + days.len() {
+            if slot % 7 == 0 {
+                weeks.push(Vec::with_capacity(7));
+            }
+            let ix = slot.checked_sub(lead);
+            weeks.last_mut().expect("a week").push(ix);
+        }
+        // Each day's slot takes its cell and the gap after it, so the
+        // pointer never falls between two days.
+        let slot = m.cell + m.gap;
+        let day_cell = |ix: usize, cx: &Context<Self>| {
+            let day = &days[ix];
             let date = day.date;
             let empty = day.created.is_empty() && day.completed.is_empty();
             let is_hovered = hovered == Some(ix);
-            // While one day is hovered, the others step back.
-            let dim = hovered.is_some() && !is_hovered;
-            // Each week starts on a Monday, with its date under it.
-            let week_start = date.weekday() == jiff::civil::Weekday::Monday;
-            v_flex()
+            let this_level = level(day, most);
+            let visual = cell(this_level, m, fill, line, cut);
+            div()
                 .id(SharedString::from(format!("day-{date}")))
                 .test_support()
                 .relative()
                 .flex_none()
-                .w(px(m.slot))
-                .h_full()
-                .when(dim, |this| this.opacity(0.4))
+                .size(px(slot))
+                // The hovered day gets a ring just outside its cell, a
+                // border, so an empty cell stays an outline inside it.
+                .when(is_hovered, |this| {
+                    this.child(
+                        div()
+                            .id("day-ring")
+                            .test_support()
+                            .absolute()
+                            .top(px(-1.))
+                            .left(px(-1.))
+                            .size(px(m.cell + 2.))
+                            .border_1()
+                            .border_color(ring),
+                    )
+                })
+                .child(if this_level == Level::Busy {
+                    visual
+                        .id(SharedString::from(format!("day-busy-{date}")))
+                        .test_support()
+                        .into_any_element()
+                } else {
+                    visual.into_any_element()
+                })
                 .on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                    // Climbing over days, the target is the last one
+                    // entered, not the one being left.
+                    let current = this.pending.map_or(this.hovered, |(p, _)| p);
                     let next = if *over {
                         Some(ix)
-                    } else if this.hovered == Some(ix) {
+                    } else if current == Some(ix) {
                         None
                     } else {
-                        this.hovered
+                        return;
                     };
-                    if next != this.hovered {
-                        this.hovered = next;
-                        cx.notify();
-                        // A day with tasks shows its list above the
-                        // pointer; anywhere else lets it go.
-                        let at = point(window.mouse_position().x, this.bounds.get().top() - px(1.));
-                        cx.emit(DayChartEvent::Hover(
-                            (next == Some(ix) && !empty).then_some((date, at)),
-                        ));
-                    }
+                    this.point_at(next, window.mouse_position(), cx);
                 }))
                 .when(!empty, |this| {
                     this.cursor_pointer().on_click(cx.listener(
@@ -470,75 +646,84 @@ impl Render for DayChart {
                             // The bounds sit inside the 1 px top border.
                             let top = this.bounds.get().top() - px(1.);
                             let at = point(event.position().x, top);
+                            // The clicked day is the hovered one, even mid
+                            // climb, and a pinned list ignores the pointer,
+                            // so no climb waits for it.
+                            this.pending = None;
+                            this.settle = None;
+                            this.aim = None;
+                            this.hovered = Some(ix);
+                            cx.notify();
                             cx.emit(DayChartEvent::Pick(date, at));
                         },
                     ))
                 })
-                .child(
-                    v_flex()
-                        .w_full()
-                        .pt(px(m.pad_top))
-                        .when(is_hovered, |this| this.bg(hover_bg))
-                        .child(v_flex().h(px(half)).pl(px(m.inset)).justify_end().when(
-                            !day.created.is_empty(),
-                            |this| {
-                                this.child(dotted_bar(
-                                    bar_height(day.created.len(), max, m),
-                                    created_color,
-                                    m,
-                                ))
-                            },
-                        ))
-                        .child(div().w_full().h(px(1.)).bg(axis))
-                        .child(v_flex().h(px(half)).pl(px(m.inset)).when(
-                            !day.completed.is_empty(),
-                            |this| {
-                                this.child(solid_bar(
-                                    bar_height(day.completed.len(), max, m),
-                                    color,
-                                    m,
-                                ))
-                            },
-                        )),
-                )
-                .when(week_start, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .bottom(px(m.pad_bottom))
-                            .h(px(m.label_row))
-                            .flex()
-                            .items_end()
-                            .gap_1()
-                            .child(div().w(px(1.)).h_full().bg(axis))
-                            .child(
-                                div()
-                                    .text_size(px(m.label_font))
-                                    .line_height(px(m.label_font))
-                                    .whitespace_nowrap()
-                                    .text_color(muted)
-                                    .child(date.strftime("%b %-d").to_string()),
-                            ),
-                    )
-                })
-        });
+                .into_any_element()
+        };
+        let months = month_labels(&days, lead);
+        let mut columns: Vec<gpui_kit::AnyElement> = Vec::with_capacity(weeks.len());
+        for (n, week) in weeks.iter().enumerate() {
+            let month = months.get(n).copied().flatten();
+            let mut column = v_flex()
+                .relative()
+                .flex_none()
+                .w(px(slot))
+                .h_full()
+                .pt(px(m.pad_top));
+            for day in week {
+                column = column.child(match day {
+                    Some(ix) => day_cell(*ix, cx),
+                    None => div().flex_none().size(px(slot)).into_any_element(),
+                });
+            }
+            if let Some(d) = month {
+                column = column.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom(px(m.pad_bottom))
+                        .h(px(m.label_row))
+                        .flex()
+                        .items_end()
+                        .text_size(px(m.label_font))
+                        .line_height(px(m.label_font))
+                        .whitespace_nowrap()
+                        .text_color(muted)
+                        .child(d.strftime("%b").to_string()),
+                );
+            }
+            columns.push(column.into_any_element());
+        }
         let count = |n: usize, word: &'static str, created: bool| {
             h_flex()
                 .id(word)
                 .test_support()
                 .gap_1p5()
                 .items_center()
-                .child(swatch(created, color, m))
+                .child(kind_icon(created).text_color(muted))
                 .child(
                     div()
                         .font_family(theme.mono_font_family.clone())
                         .text_color(theme.foreground)
                         .child(n.to_string()),
                 )
-                .child(kind_icon(created).text_color(muted))
                 .child(div().text_color(muted).child(word))
         };
+        // The three shapes, so the grid reads without a hover.
+        let key = |level_: Level, word: &'static str| {
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(cell(level_, m, fill, line, cut))
+                .child(div().text_color(muted).child(word))
+        };
+        let legend = h_flex()
+            .id("day-chart-legend")
+            .test_support()
+            .gap_2()
+            .child(key(Level::Empty, "none"))
+            .child(key(Level::Some, "some"))
+            .child(key(Level::Busy, "busy"));
         let today = days.last().map(|d| d.date.strftime("%b %-d").to_string());
         let bounds = self.bounds.clone();
         h_flex()
@@ -546,16 +731,24 @@ impl Render for DayChart {
             .test_support()
             .relative()
             .size_full()
+            // Leaving the strip lets the day go, even one the pointer was
+            // aiming past.
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    this.pointer_moved(event.position, cx);
+                }),
+            )
+            .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                if !*over {
+                    this.aim = None;
+                    this.pending = None;
+                    this.settle = None;
+                    this.show(None, window.mouse_position().x, cx);
+                }
+            }))
             .border_t_1()
             .border_color(theme.border)
-            .bg(crate::shell::backdrop::surface(
-                theme.background,
-                &[
-                    crate::shell::backdrop::Slot::Window,
-                    crate::shell::backdrop::Slot::List,
-                ],
-                cx,
-            ))
+            .bg(background)
             .child(
                 gpui_kit::canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
                     .absolute()
@@ -568,11 +761,11 @@ impl Render for DayChart {
                     .flex_none()
                     // A fixed width, so a hover never moves the strip
                     // beside it.
-                    .w(gpui_kit::rems(10.5))
+                    .w(gpui_kit::rems(11.))
                     .h_full()
                     .px_4()
                     .justify_center()
-                    .gap_1p5()
+                    .gap_1()
                     .text_xs()
                     .whitespace_nowrap()
                     .overflow_hidden()
@@ -585,7 +778,8 @@ impl Render for DayChart {
                             .child(label),
                     )
                     .child(count(made, "created", true))
-                    .child(count(done, "completed", false)),
+                    .child(count(done, "completed", false))
+                    .child(legend),
             )
             .child(
                 h_flex()
@@ -593,11 +787,12 @@ impl Render for DayChart {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .px_2()
+                    .px_3()
                     .overflow_x_scroll()
                     .track_scroll(&self.scroll)
-                    .children(slots)
-                    // Today's date caps the line on the right.
+                    .children(columns)
+                    // Today's date ends the grid on the right, in the
+                    // month row.
                     .children(today.map(|today| {
                         div()
                             .id("day-chart-today")
@@ -605,13 +800,22 @@ impl Render for DayChart {
                             .flex_none()
                             .h_full()
                             .pl_1p5()
-                            .pt(px(m.pad_top + half - m.label_font / 2.))
-                            .text_size(px(m.label_font))
-                            .line_height(px(m.label_font))
-                            .whitespace_nowrap()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(today)
+                            .pb(px(m.pad_bottom))
+                            .flex()
+                            .flex_col()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .h(px(m.label_row))
+                                    .flex()
+                                    .items_end()
+                                    .text_size(px(m.label_font))
+                                    .line_height(px(m.label_font))
+                                    .whitespace_nowrap()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(today),
+                            )
                     })),
             )
             .into_any_element()
@@ -834,14 +1038,12 @@ impl Render for DayTasks {
         };
         let rows = self.rows(cx);
         self.selected = self.selected.min(rows.len().saturating_sub(1));
-        let m = Metrics::now(cx);
         let theme = cx.theme();
         let hover = theme.list_hover;
         let pressed = theme.foreground.opacity(0.12);
         let active_bg = theme.list_active;
         let muted = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
-        let color = theme.primary;
         let made = rows.iter().filter(|r| !r.completed).count();
         let title = format!(
             "{} · {made} created · {} completed",
@@ -892,7 +1094,6 @@ impl Render for DayTasks {
                         .when(selected, |this| this.bg(active_bg))
                         .when(!selected, |this| this.hover(move |s| s.bg(hover)))
                         .active(move |s| s.bg(pressed))
-                        .child(swatch(!row.completed, color, m))
                         .child(
                             div()
                                 .flex_none()

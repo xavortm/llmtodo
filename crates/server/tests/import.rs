@@ -85,6 +85,7 @@ impl Fetch for Recorded {
                     { "id": "st-todo", "name": "Todo", "type": "unstarted", "color": "#e2e2e2", "position": 1.0 },
                     { "id": "st-progress", "name": "In Progress", "type": "started", "color": "#f2c94c", "position": 2.0 },
                     { "id": "st-done", "name": "Done", "type": "completed", "color": "#5e6ad2", "position": 3.0 },
+                    { "id": "st-ur", "name": "User review", "type": "completed", "color": "#5e6ad2", "position": 4.0 },
                 ])) }] }
             }),
             "Labels" => json!({ "issueLabels": page(json!([
@@ -220,6 +221,16 @@ async fn import_keeps_keys_and_is_idempotent() {
             .unwrap()
             .iter()
             .any(|s| s["name"] == "Triage" && s["type"] == "backlog")
+    );
+    // A review name on a status that is not started gets no review flag
+    // (LLM-861).
+    assert!(
+        team["statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "User review" && s["review"] == false),
+        "{team}"
     );
 
     let doc = get(&base, "/v1/documents/notebook%2Fgame-rules").await;
