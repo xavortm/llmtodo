@@ -87,6 +87,10 @@ impl Metrics {
 /// The strip shows at most this many days, the newest kept.
 const MAX_DAYS: usize = 730;
 
+/// How long the pointer may climb over the days above a hovered day, on
+/// its way to that day's list, before those days take over (LLM-657).
+pub const AIM_FOR: std::time::Duration = std::time::Duration::from_millis(300);
+
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some(CONTEXT);
     cx.bind_keys([
@@ -207,6 +211,10 @@ pub struct DayChart {
     drawn: Option<(SharedString, usize)>,
     /// The day under the pointer, by index. The readout shows it.
     hovered: Option<usize>,
+    /// The top of the hovered day's cell, and when its list opened. For a
+    /// moment the pointer may climb over the days above it to reach the
+    /// list, which opens on the strip's top edge.
+    aim: Option<(gpui_kit::Pixels, std::time::Instant)>,
     /// The strip's bounds at the last paint. The day list opens on its top
     /// edge.
     bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
@@ -243,6 +251,7 @@ impl DayChart {
             scroll: ScrollHandle::new(),
             drawn: None,
             hovered: None,
+            aim: None,
             bounds: Default::default(),
             cache: Default::default(),
             #[cfg(test)]
@@ -295,7 +304,8 @@ pub enum Level {
 }
 
 /// A day is busy with at least 3 tasks and at least half as many as the
-/// project's busiest day, so each project keeps a few busy days.
+/// project's busiest day, so the mark stays for the busier days of each
+/// project. One very large day raises the bar for every other day.
 pub fn level(day: &Day, busiest: usize) -> Level {
     let n = day.created.len() + day.completed.len();
     if n == 0 {
@@ -344,7 +354,8 @@ fn cell(level: Level, m: Metrics, fill: Hsla, line: Hsla, cut: Hsla) -> gpui_kit
 /// The month each week's column names under it, by column: a week whose
 /// Monday falls in a month's first seven days. The first column names its
 /// month too, unless the next name is under three columns away, where the
-/// two would overlap. `lead` is the blank days before the first day in
+/// two would overlap. The last column names none, as today's date beside
+/// it names the month. `lead` is the blank days before the first day in
 /// its week.
 pub fn month_labels(days: &[Day], lead: usize) -> Vec<Option<civil::Date>> {
     let weeks = (lead + days.len()).div_ceil(7);
@@ -361,6 +372,9 @@ pub fn month_labels(days: &[Day], lead: usize) -> Vec<Option<civil::Date>> {
         if next.is_none_or(|n| n >= 3) {
             out[0] = days.first().map(|d| d.date);
         }
+    }
+    if let Some(last) = out.last_mut() {
+        *last = None;
     }
     out
 }
@@ -403,6 +417,7 @@ impl Render for DayChart {
         if self.drawn.as_ref() != Some(&(slug.clone(), days.len())) {
             self.drawn = Some((slug, days.len()));
             self.hovered = None;
+            self.aim = None;
             // The offset clamps at layout, so this lands on the newest week.
             self.scroll.set_offset(point(px(-1e6), px(0.)));
         }
@@ -438,30 +453,35 @@ impl Render for DayChart {
             let ix = slot.checked_sub(lead);
             weeks.last_mut().expect("a week").push(ix);
         }
+        // Each day's slot takes its cell and the gap after it, so the
+        // pointer never falls between two days.
+        let slot = m.cell + m.gap;
         let day_cell = |ix: usize, cx: &Context<Self>| {
             let day = &days[ix];
             let date = day.date;
             let empty = day.created.is_empty() && day.completed.is_empty();
             let is_hovered = hovered == Some(ix);
             let this_level = level(day, most);
-            div()
-                .id(SharedString::from(format!("day-{date}")))
-                .test_support()
-                .flex_none()
-                .size(px(m.cell))
+            let row = (lead + ix) % 7;
+            let visual = cell(this_level, m, fill, line, cut)
                 // The hovered day gets a ring just outside its cell.
                 .when(is_hovered, |this| {
                     this.rounded(px(1.)).shadow(vec![
                         gpui_kit::BoxShadow::new(px(0.), px(0.), ring).spread_radius(px(1.)),
                     ])
-                })
+                });
+            div()
+                .id(SharedString::from(format!("day-{date}")))
+                .test_support()
+                .flex_none()
+                .size(px(slot))
                 .child(if this_level == Level::Busy {
-                    cell(this_level, m, fill, line, cut)
+                    visual
                         .id(SharedString::from(format!("day-busy-{date}")))
                         .test_support()
                         .into_any_element()
                 } else {
-                    cell(this_level, m, fill, line, cut).into_any_element()
+                    visual.into_any_element()
                 })
                 .on_hover(cx.listener(move |this, over: &bool, window, cx| {
                     let next = if *over {
@@ -471,16 +491,31 @@ impl Render for DayChart {
                     } else {
                         this.hovered
                     };
-                    if next != this.hovered {
-                        this.hovered = next;
-                        cx.notify();
-                        // A day with tasks shows its list above the
-                        // pointer; anywhere else lets it go.
-                        let at = point(window.mouse_position().x, this.bounds.get().top() - px(1.));
-                        cx.emit(DayChartEvent::Hover(
-                            (next == Some(ix) && !empty).then_some((date, at)),
-                        ));
+                    if next == this.hovered {
+                        return;
                     }
+                    // On its way up to the open list, the pointer passes
+                    // the days above the hovered one. They wait a moment.
+                    let y = window.mouse_position().y;
+                    let now = cx.background_executor().now();
+                    if let Some((top, at)) = this.aim
+                        && y < top
+                        && now < at + AIM_FOR
+                    {
+                        return;
+                    }
+                    this.hovered = next;
+                    cx.notify();
+                    // A day with tasks shows its list above the pointer;
+                    // anywhere else lets it go.
+                    let shown = next == Some(ix) && !empty;
+                    let strip = this.bounds.get();
+                    this.aim = shown.then(|| {
+                        let m = Metrics::now(cx);
+                        (strip.top() + px(m.pad_top + row as f32 * slot), now)
+                    });
+                    let at = point(window.mouse_position().x, strip.top() - px(1.));
+                    cx.emit(DayChartEvent::Hover(shown.then_some((date, at))));
                 }))
                 .when(!empty, |this| {
                     this.cursor_pointer().on_click(cx.listener(
@@ -502,14 +537,13 @@ impl Render for DayChart {
             let mut column = v_flex()
                 .relative()
                 .flex_none()
-                .w(px(m.cell))
+                .w(px(slot))
                 .h_full()
-                .pt(px(m.pad_top))
-                .gap(px(m.gap));
-            for slot in week {
-                column = column.child(match slot {
+                .pt(px(m.pad_top));
+            for day in week {
+                column = column.child(match day {
                     Some(ix) => day_cell(*ix, cx),
-                    None => div().flex_none().size(px(m.cell)).into_any_element(),
+                    None => div().flex_none().size(px(slot)).into_any_element(),
                 });
             }
             if let Some(d) = month {
@@ -567,6 +601,16 @@ impl Render for DayChart {
             .test_support()
             .relative()
             .size_full()
+            // Leaving the strip lets the day go, even one the pointer was
+            // aiming past.
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if !*over && this.hovered.is_some() {
+                    this.hovered = None;
+                    this.aim = None;
+                    cx.notify();
+                    cx.emit(DayChartEvent::Hover(None));
+                }
+            }))
             .border_t_1()
             .border_color(theme.border)
             .bg(background)
@@ -609,7 +653,6 @@ impl Render for DayChart {
                     .min_w_0()
                     .h_full()
                     .px_3()
-                    .gap(px(m.gap))
                     .overflow_x_scroll()
                     .track_scroll(&self.scroll)
                     .children(columns)

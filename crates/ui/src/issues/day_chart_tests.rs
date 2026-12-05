@@ -201,8 +201,14 @@ fn the_grid_names_each_month_once() {
         (None, None, Some("Nov 2"), None)
     );
     assert_eq!(at(7), None, "Nov 30 is past the first seven days");
+    // Up to Mon Dec 7: its week is the last column, which today's date
+    // names, so it names no month.
+    let days = span(date(2026, 10, 14), 55);
+    assert_eq!(month_labels(&days, 2)[8], None);
+    // A project younger than a week has one column and no month name.
+    assert_eq!(month_labels(&span(date(2026, 12, 1), 3), 1), [None]);
     // Starting Fri Oct 30, Nov 2 is the next column: the first stays blank.
-    let days = span(date(2026, 10, 30), 10);
+    let days = span(date(2026, 10, 30), 17);
     let labels = month_labels(&days, 4);
     assert_eq!(labels[0], None);
     assert_eq!(labels[1], Some(date(2026, 11, 2)));
@@ -238,9 +244,11 @@ fn the_strip_draws_weeks_as_columns_of_days(cx: &mut TestAppContext) {
             (mon.left(), mon.left()),
             "one column"
         );
-        assert!(mon.bottom() < tue.top() && tue.bottom() < sun.top());
+        assert!(tue.bottom() < sun.top());
+        // The days touch, so the pointer never falls between two.
+        assert_eq!(mon.bottom(), tue.top(), "no gap down");
         assert_eq!(next.top(), mon.top(), "Monday on top again");
-        assert!(next.left() > mon.right(), "the next week to the right");
+        assert_eq!(next.left(), mon.right(), "the next week to the right");
         let strip = window.find("day-chart").bounds();
         assert!(strip.top() < mon.top() && sun.bottom() < strip.bottom());
 
@@ -478,6 +486,49 @@ fn hovering_a_day_shows_its_list(cx: &mut TestAppContext) {
     assert_eq!(state(cx), (true, true), "a pinned list ignores the pointer");
 }
 
+/// The pointer can climb from a day to its list over the days above it:
+/// for a moment they do not take over. A move down or a pause lets them.
+#[gpui_kit::test]
+fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let shown = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let tasks = view.read(cx).day_tasks().read(cx);
+            tasks
+                .rows(cx)
+                .into_iter()
+                .map(|r| r.key.to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.set_scope(Scope::Project("app".into()), cx)
+        });
+        window.render_frame(cx);
+        // Wed Nov 4 holds LLM-107.
+        window.hover("day-2026-11-04", cx);
+    })
+    .unwrap();
+    assert_eq!(shown(cx), ["LLM-107"]);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    // Down the same week to Sun Nov 8 (LLM-103): it takes over at once.
+    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-08", cx))
+        .unwrap();
+    assert_eq!(shown(cx), ["LLM-103"]);
+    // Up over Mon Nov 2 (LLM-109) toward the list: Nov 8 stays.
+    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-02", cx))
+        .unwrap();
+    assert_eq!(shown(cx), ["LLM-103"], "the climb keeps the list");
+    // After a pause, the day under the pointer takes over.
+    cx.executor()
+        .advance_clock(crate::issues::day_chart::AIM_FOR * 2);
+    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-04", cx))
+        .unwrap();
+    assert_eq!(shown(cx), ["LLM-107"]);
+}
+
 /// Moving to a day with more tasks keeps the card and glides its height
 /// to the new content, instead of jumping.
 #[gpui_kit::test]
@@ -507,6 +558,10 @@ fn the_card_glides_to_the_next_days_height(cx: &mut TestAppContext) {
         .unwrap()
     };
     let one = card(cx);
+    // Nov 10 sits above Nov 4 in the grid: past the moment a climb to the
+    // list keeps the first day.
+    cx.executor()
+        .advance_clock(crate::issues::day_chart::AIM_FOR * 2);
     cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-10", cx))
         .unwrap();
     let during = card(cx);
