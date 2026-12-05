@@ -98,21 +98,20 @@ impl Inner {
     }
 
     /// The actor a request names, from the cache when it was seen before.
-    /// A read (`store` false) does not store a
-    /// new one (LLM-854), and an actor not stored yet is not cached.
+    /// A read (`store` false) does not store a new one (LLM-854): it is
+    /// cached with a nil ID, which a write looks past to store it.
     async fn resolve_actor(
         &self,
         input: &llmtodo_api_types::ActorInput,
         store: bool,
     ) -> ApiResult<Actor> {
         let key = format!("{input:?}");
-        if let Some(a) = self.actor_cache.lock().expect("actor cache lock").get(&key) {
+        if let Some(a) = self.actor_cache.lock().expect("actor cache lock").get(&key)
+            && !(store && a.id.as_uuid().is_nil())
+        {
             return Ok(a.clone());
         }
         let actor = store::actors::resolve_input(&self.pool(), input, store).await?;
-        if actor.id.as_uuid().is_nil() {
-            return Ok(actor);
-        }
         self.actor_cache
             .lock()
             .expect("actor cache lock")

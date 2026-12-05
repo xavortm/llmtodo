@@ -865,12 +865,14 @@ pub(crate) async fn wait_on_review(
 }
 
 /// A wanted executor as stored: checked and normalized (LLM-854). A change
-/// queued offline before the check replays as it was sent.
+/// queued offline before the check, which it would refuse, replays as it
+/// was sent.
 fn executor(we: WantedExecutor) -> ApiResult<WantedExecutor> {
-    if crate::offline::replaying() {
-        return Ok(we);
+    match we.normalized() {
+        Ok(n) => Ok(n),
+        Err(_) if crate::offline::replaying() => Ok(we),
+        Err(e) => Err(ApiError::validation(e)),
     }
-    we.normalized().map_err(ApiError::validation)
 }
 
 async fn apply_executor(w: &mut Write<'_>, row: &IssueRow, we: &WantedExecutor) -> ApiResult<bool> {

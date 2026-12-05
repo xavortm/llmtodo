@@ -161,7 +161,9 @@ pub fn detect(
             .map(|a| a.split('_').next().unwrap_or(a).to_string())
     });
 
-    let repo_actor = repo_actor.map(parse_actor).transpose()?;
+    let repo_actor = repo_actor
+        .map(|a| parse_actor(a).map_err(|e| format!("the actor line of .llmtodo.toml: {e}")))
+        .transpose()?;
     let mut actor = if let Some(a) = env("LLMTODO_ACTOR") {
         parse_actor(&a)?
     } else if let Some(a) = repo_actor.filter(|a| !detected_agent || a.kind == ActorKind::Agent) {
