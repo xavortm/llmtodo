@@ -50,15 +50,24 @@ fn expand_home(p: &str) -> PathBuf {
     }
 }
 
+/// Reads the folder's manifest. One that is not valid, such as a damaged
+/// file or a cloud conflict copy, is a validation error that names the file
+/// and the way out (LLM-867).
 fn read_manifest(folder: &Path) -> ApiResult<Option<SyncManifest>> {
-    match std::fs::read(folder.join(MANIFEST)) {
-        Ok(raw) => {
-            Ok(Some(serde_json::from_slice(&raw).map_err(|e| {
-                ApiError::internal(format!("bad sync manifest: {e}"))
-            })?))
-        }
+    let path = folder.join(MANIFEST);
+    match std::fs::read(&path) {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw).map_err(|e| {
+            ApiError::validation(format!(
+                "the sync manifest {} is not valid ({e}); run `llmtodo sync push --force` on the machine with the newest data to replace it",
+                path.display()
+            ))
+            .with_details(json!({ "path": path.display().to_string() }))
+        })?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(ApiError::internal(format!("read sync manifest: {e}"))),
+        Err(e) => Err(ApiError::internal(format!(
+            "read the sync manifest {}: {e}",
+            path.display()
+        ))),
     }
 }
 
@@ -72,7 +81,7 @@ async fn read_manifest_bounded(folder: PathBuf) -> ApiResult<Option<SyncManifest
     let read = tokio::task::spawn_blocking(move || read_manifest(&folder));
     match tokio::time::timeout(MANIFEST_TIMEOUT, read).await {
         Ok(Ok(found)) => found,
-        Ok(Err(e)) => Err(ApiError::internal(format!("read sync manifest: {e}"))),
+        Ok(Err(e)) => Err(ApiError::internal(format!("read the sync manifest: {e}"))),
         Err(_) => Err(ApiError::internal(format!(
             "reading the sync manifest took over {} seconds",
             MANIFEST_TIMEOUT.as_secs()
@@ -241,18 +250,61 @@ fn only_sqlite(st: &AppState) -> ApiResult<()> {
 pub async fn status(st: &AppState) -> ApiResult<SyncStatus> {
     only_sqlite(st)?;
     let f = folder(st, None).await.ok();
+    let mut warnings = Vec::new();
+    // A manifest that cannot be read shows as a warning, so status still
+    // answers and names the way out.
     let remote = match &f {
-        Some(f) => read_manifest_bounded(f.clone()).await?,
+        Some(f) => match read_manifest_bounded(f.clone()).await {
+            Ok(r) => r,
+            Err(e) if e.code == ErrorCode::Validation => {
+                warnings.push(e.message);
+                None
+            }
+            Err(e) => return Err(e),
+        },
         None => None,
     };
+    let local_generation = local_generation(st).await?;
+    let is_primary = st.primary();
+    if let Some(w) = remote
+        .as_ref()
+        .and_then(|r| stranded_writes(r, &st.host, is_primary, local_generation))
+    {
+        warnings.push(w);
+    }
     Ok(SyncStatus {
         host: st.host.clone(),
         folder: f.map(|f| f.display().to_string()),
-        is_primary: st.primary(),
-        local_generation: local_generation(st).await?,
+        is_primary,
+        local_generation,
         unpushed_writes: dirty(st).await?,
         remote,
+        warnings,
     })
+}
+
+/// A warning for a primary whose writes can no longer be pushed: another
+/// machine took the lock, or pushed a newer generation (LLM-867).
+fn stranded_writes(
+    remote: &SyncManifest,
+    host: &str,
+    is_primary: bool,
+    local_generation: i64,
+) -> Option<String> {
+    if !is_primary {
+        return None;
+    }
+    let what = match remote.owner_host.as_deref() {
+        Some(owner) if owner != host => format!("{owner} took the sync lock"),
+        _ if remote.generation > local_generation => format!(
+            "{} pushed generation {}, newer than this machine's {local_generation}",
+            remote.pushed_by, remote.generation
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "{what}, so writes made here cannot be pushed; run `llmtodo sync pull --take --force` to get that copy and drop them, or `llmtodo sync push --force` to keep this machine's copy instead"
+    ))
 }
 
 pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> {
@@ -267,11 +319,15 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
         ));
     }
     let local_gen = local_generation(st).await?;
-    let remote = read_manifest(&f)?;
-    if let Some(r) = &remote {
+    // With --force, a manifest that cannot be read is replaced.
+    let remote = match read_manifest(&f) {
+        Err(e) if req.force && e.code == ErrorCode::Validation => None,
+        r => r?,
+    };
+    if let Some(r) = remote.as_ref().filter(|_| !req.force) {
         if r.generation > local_gen {
             return Err(ApiError::conflict(format!(
-                "the sync folder holds generation {} from {}, newer than this machine's {local_gen}; pull first",
+                "the sync folder holds generation {} from {}, newer than this machine's {local_gen}; pull first, or, if that manifest is damaged, replace it with `llmtodo sync push --force`",
                 r.generation, r.pushed_by
             ))
             .with_details(json!({ "remote": r, "local_generation": local_gen })));
@@ -320,7 +376,12 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
     write_atomic(&f.join(MANIFEST), &serde_json::to_vec_pretty(&manifest)?)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     set_state(st, generation, !req.release, Clear::IfStill(pushed_writes)).await?;
-    tracing::info!(generation, release = req.release, "sync push");
+    tracing::info!(
+        generation,
+        release = req.release,
+        force = req.force,
+        "sync push"
+    );
     Ok(SyncReport {
         manifest,
         backup: None,
@@ -390,8 +451,9 @@ pub async fn pull(st: &AppState, req: SyncPullRequest) -> ApiResult<SyncReport> 
     let ours = db::MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
     if manifest.schema_version > ours {
         return Err(ApiError::validation(format!(
-            "the sync copy has schema {}, newer than this build's {ours}; upgrade llmtodo on this machine first",
-            manifest.schema_version
+            "the sync copy has schema {}, newer than this build's {ours}; upgrade llmtodo on this machine first, or, if the manifest {} is damaged, run `llmtodo sync push --force` on the machine with the newest data",
+            manifest.schema_version,
+            f.join(MANIFEST).display()
         )));
     }
     if let Some(owner) = manifest.owner_host.as_deref().filter(|o| *o != st.host)

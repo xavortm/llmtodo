@@ -15,6 +15,10 @@ pub enum SyncCmd {
         /// read-only until it pulls again.
         #[arg(long)]
         release: bool,
+        /// Replace the folder's copy and manifest even when the manifest is
+        /// damaged, newer, or names another machine's lock. Asks first.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         folder: Option<String>,
     },
@@ -36,9 +40,25 @@ pub async fn run(app: &App, cmd: SyncCmd) -> CliResult {
     let c = app.client().await?;
     match cmd {
         SyncCmd::Status => app.out.ser(&c.sync_status().await?),
-        SyncCmd::Push { release, folder } => app
-            .out
-            .ser(&c.sync_push(&SyncPushRequest { release, folder }).await?),
+        SyncCmd::Push {
+            release,
+            force,
+            folder,
+        } => {
+            if force {
+                app.confirm(
+                    "Replace the sync folder's copy and manifest with this machine's database? Another machine's newer pushes there are lost.",
+                )?;
+            }
+            app.out.ser(
+                &c.sync_push(&SyncPushRequest {
+                    release,
+                    force,
+                    folder,
+                })
+                .await?,
+            )
+        }
         SyncCmd::Pull {
             take,
             force,
