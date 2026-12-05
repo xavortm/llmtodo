@@ -1549,3 +1549,29 @@ async fn a_prune_by_an_overriding_agent_is_marked() {
     assert_eq!(marks, 1, "{page}");
     t.stop().await;
 }
+
+/// LLM-882: a new issue in a review status waits on that status's reviewer,
+/// as a move there does, unless the create names `waiting_on` itself.
+#[tokio::test]
+async fn a_create_into_review_waits_on_the_reviewer() {
+    let t = T::new().await;
+    t.agent_review().await;
+    let create = async |body: Value| t.ok(&agent("a1"), "POST", "/v1/issues", body).await;
+    let v =
+        create(json!({ "title": "To agy", "status": "In Review", "description": SECTION })).await;
+    assert_eq!(v["waiting_on"], "reviewer", "{v}");
+    let v = create(json!({ "title": "To owner", "status": "User review", "description": SECTION }))
+        .await;
+    assert_eq!(v["waiting_on"], "owner", "{v}");
+    let v = create(json!({
+        "title": "Told",
+        "status": "User review",
+        "description": SECTION,
+        "waiting_on": "agent"
+    }))
+    .await;
+    assert_eq!(v["waiting_on"], "agent", "{v}");
+    let v = create(json!({ "title": "Open", "status": "Todo" })).await;
+    assert!(v["waiting_on"].is_null(), "{v}");
+    t.stop().await;
+}
