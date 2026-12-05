@@ -285,9 +285,12 @@ fn controls(issue: &Issue, state: &PanelState<'_>, events: ViewEvents, cx: &App)
             Card::text(tip),
         )
     };
+    // LLM-659: one even step of 8 px above the field, between the field and
+    // the buttons, and under the buttons, where the panel's padding ends.
+    // The panel's gap gives 6 px above, and the top padding the rest.
     v_flex()
-        .gap_1p5()
-        .pt_1()
+        .gap_2()
+        .pt_0p5()
         .children(state.feedback.as_ref().map(|input| {
             div()
                 .id("review-feedback")
@@ -359,7 +362,7 @@ fn try_it_row(issue: &Issue, try_it: &TryIt, events: ViewEvents, cx: &App) -> An
         .id("review-try-it-row")
         .test_support()
         .gap_2()
-        .pb_1()
+        .pb_0p5()
         .child(with_card("review-try-it-tip", button, Card::text(tip)))
         .children(note.map(|(text, color)| {
             div()
@@ -400,7 +403,7 @@ fn agent_notes(pass: &ReviewAnswer, cx: &App) -> AnyElement {
         .test_support()
         .w_full()
         .gap_1()
-        .pt_1()
+        .pt_0p5()
         .child(
             h_flex()
                 .gap_2()
