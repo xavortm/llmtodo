@@ -206,20 +206,25 @@ pub async fn start(config: Config) -> anyhow::Result<Running> {
 
     // Errors after the lock are this folder's start failures: a client
     // that waits on the lock holder reads them (LLM-842).
-    start_locked(config, data_dir, lock)
+    // Damage to a SQLite file can show in any start step, not only in
+    // the open, so the restore advice covers them all.
+    let sqlite = matches!(config.database, Database::Sqlite);
+    start_locked(config, data_dir.clone(), lock)
         .await
-        .map_err(|e| e.context(StartFailed))
+        .map_err(|e| {
+            let e = if sqlite {
+                db::explain_damaged(e, &data_dir)
+            } else {
+                e
+            };
+            e.context(StartFailed)
+        })
 }
 
 /// The rest of [`start`], once the server holds the data folder's lock.
 async fn start_locked(config: Config, data_dir: PathBuf, lock: File) -> anyhow::Result<Running> {
     let (pool, shared) = match &config.database {
-        Database::Sqlite => (
-            db::open(&data_dir)
-                .await
-                .map_err(|e| db::explain_damaged(e, &data_dir))?,
-            None,
-        ),
+        Database::Sqlite => (db::open(&data_dir).await?, None),
         Database::Postgres { url } if config.offline_copy => {
             let s = offline::start(url, &data_dir).await?;
             (s.pool, Some(Arc::new(s.shared)))
