@@ -6384,6 +6384,55 @@ async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
     assert!(parent_of(&get(wandered.clone()).await).is_null());
     assert_eq!(parent_of(&get(trashed.clone()).await), json!(parent));
     assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
+    // The order of the children comes back with the parent.
+    t.ok(
+        &o,
+        "PUT",
+        &format!("/v1/issues/{parent}/order"),
+        json!({ "steps": [[trashed.clone()], [kept.clone()]] }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    assert!(get(kept.clone()).await["order_step"].is_null());
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(get(trashed.clone()).await["order_step"], 1);
+    assert_eq!(get(kept.clone()).await["order_step"], 2);
+    // A child the trash moved and that was trashed before its parent came
+    // back returns to it on its own restore.
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{kept}"), json!({}))
+        .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{kept}/restore"), json!({}))
+        .await;
+    assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
+    // A child whose parent was cleared by hand after a restore stays put.
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{kept}"),
+        json!({ "parent": "" }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{kept}"), json!({}))
+        .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{kept}/restore"), json!({}))
+        .await;
+    assert!(parent_of(&get(kept.clone()).await).is_null());
     t.stop().await;
 }
 

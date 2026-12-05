@@ -196,6 +196,47 @@ pub async fn leave(w: &mut Write<'_>, row: &IssueRow) -> ApiResult<bool> {
     move_one(w, row, None).await
 }
 
+/// Ends the order of a parent going to the trash: its sub-issues lose their
+/// steps, and one `order` entry records the order they had (LLM-866).
+pub async fn release(w: &mut Write<'_>, parent: &IssueRow) -> ApiResult<bool> {
+    let children = order::children(w.c(), &parent.id).await?;
+    apply(w, parent, &children, Vec::new()).await
+}
+
+/// Puts back the order [`release`] ended, for the sub-issues that came back
+/// with the parent. Does nothing when the parent's last order change was
+/// not a release.
+pub async fn restore_released(w: &mut Write<'_>, parent: &IssueRow) -> ApiResult<bool> {
+    let Some((Some(old), Some(new))) = issues::last_order_change(w.c(), &parent.id).await? else {
+        return Ok(false);
+    };
+    if new != "[]" {
+        return Ok(false);
+    }
+    let Ok(old) = serde_json::from_str::<Vec<Vec<String>>>(&old) else {
+        return Ok(false);
+    };
+    let children = order::children(w.c(), &parent.id).await?;
+    let ids: HashMap<&str, &str> = children
+        .iter()
+        .filter(|ch| !ch.deleted)
+        .map(|ch| (ch.key.as_str(), ch.id.as_str()))
+        .collect();
+    let steps: Steps = old
+        .iter()
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|k| ids.get(k.as_str()).map(|id| id.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|ids| !ids.is_empty())
+        .collect();
+    if steps.is_empty() {
+        return Ok(false);
+    }
+    apply(w, parent, &children, steps).await
+}
+
 /// Writes `new` as the order of `parent` when it differs from the order in
 /// `children`. One activity event on the parent records the change, and the
 /// app reloads the parent's sub-issues from it.

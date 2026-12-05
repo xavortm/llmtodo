@@ -1791,13 +1791,14 @@ pub async fn live_children(c: &mut Conn, parent_id: &str) -> ApiResult<Vec<Strin
 }
 
 /// Live, top-level issues whose last parent change cleared `parent_key` (a
-/// JSON string, as the activity stores it) at or after `since`: the
-/// children a trash moved to the top level and nobody moved since
-/// (LLM-866).
+/// JSON string, as the activity stores it) after the activity entry `after`:
+/// the children a trash moved to the top level and nobody moved since
+/// (LLM-866). Entries are compared by `seq`, not by clock, so servers with
+/// different clocks agree.
 pub async fn detached_by_trash(
     c: &mut Conn,
     parent_key: &str,
-    since: &str,
+    after: i64,
 ) -> ApiResult<Vec<String>> {
     Ok(backend::query_scalar(
         "SELECT i.id FROM issues i
@@ -1806,12 +1807,58 @@ pub async fn detached_by_trash(
                        WHERE a.seq = (SELECT max(b.seq) FROM activity b
                                       WHERE b.issue_id = i.id AND b.entity_id = i.id
                                         AND b.field = 'parent')
-                         AND a.old = ? AND a.new IS NULL AND a.created_at >= ?)
+                         AND a.old = ? AND a.new IS NULL AND a.seq > ?)
          ORDER BY i.number",
     )
     .bind(parent_key)
-    .bind(since)
+    .bind(after)
     .fetch_all(&mut *c)
+    .await?)
+}
+
+/// The `seq` of an issue's last activity entry for `field`, such as
+/// `deleted`.
+pub async fn last_event_seq(c: &mut Conn, id: &str, field: &str) -> ApiResult<Option<i64>> {
+    Ok(backend::query_scalar(
+        "SELECT max(seq) FROM activity WHERE issue_id = ? AND entity_id = ? AND field = ?",
+    )
+    .bind(id)
+    .bind(id)
+    .bind(field)
+    .fetch_one(&mut *c)
+    .await?)
+}
+
+/// An issue's last parent change: the old and new value, as JSON text, and
+/// its `seq`.
+pub async fn last_parent_change(
+    c: &mut Conn,
+    id: &str,
+) -> ApiResult<Option<(Option<String>, Option<String>, i64)>> {
+    Ok(backend::query_as(
+        "SELECT old, new, seq FROM activity
+         WHERE issue_id = ? AND entity_id = ? AND field = 'parent'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(id)
+    .fetch_optional(&mut *c)
+    .await?)
+}
+
+/// An issue's last order change: the old and new value, as JSON text.
+pub async fn last_order_change(
+    c: &mut Conn,
+    id: &str,
+) -> ApiResult<Option<(Option<String>, Option<String>)>> {
+    Ok(backend::query_as(
+        "SELECT old, new FROM activity
+         WHERE issue_id = ? AND entity_id = ? AND field = 'order'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(id)
+    .fetch_optional(&mut *c)
     .await?)
 }
 
