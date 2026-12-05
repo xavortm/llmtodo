@@ -540,10 +540,31 @@ async fn json_error_contract() {
         body["error"]["details"],
         serde_json::json!({ "reason": "missing_arguments", "missing": ["--title <TITLE>"] })
     );
-    let (_, body) = err(&["--json", "issue", "review", "set", "LLM-1"]);
-    let missing = body["error"]["details"]["missing"].to_string();
+    let (code, body) = err(&["--json", "issue", "review", "set", "LLM-1"]);
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["details"]["reason"], "missing_arguments");
+    let message = body["error"]["message"].as_str().unwrap();
     assert!(
-        missing.contains("--step") && missing.contains("--check"),
+        message.ends_with("not provided: --step <STEPS>, --check <CHECKS>"),
+        "{body}"
+    );
+    // Other clap errors keep their tip.
+    let (code, body) = err(&["--json", "issue", "create", "--bogus", "x"]);
+    assert_eq!(code, 2);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected argument '--bogus' found; tip:"),
+        "{body}"
+    );
+    // A missing subcommand names the command and its subcommands.
+    let (code, body) = err(&["--json", "issue"]);
+    assert_eq!(code, 2);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("'llmtodo issue' requires a subcommand: ")
+            && message.contains("create"),
         "{body}"
     );
     // Stdout is not a terminal here, so JSON is the default.

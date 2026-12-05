@@ -416,6 +416,47 @@ fn clap_error_body(e: &clap::Error) -> serde_json::Value {
     body
 }
 
+/// A command with no subcommand, such as `llmtodo --json issue`. Clap shows
+/// the help there, or a message whose list has `help` in it. Name the
+/// command and its subcommands instead.
+fn missing_subcommand_body(args: &[std::ffi::OsString]) -> serde_json::Value {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    let mut path = vec![cmd.get_name().to_string()];
+    for a in args.iter().skip(1).filter_map(|a| a.to_str()) {
+        let Some(sub) = cmd.find_subcommand(a).cloned() else {
+            continue;
+        };
+        path.push(sub.get_name().to_string());
+        cmd = sub;
+    }
+    let subs: Vec<&str> = cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        .map(clap::Command::get_name)
+        .collect();
+    if subs.is_empty() {
+        return error_body(
+            ErrorCode::BadRequest,
+            &format!(
+                "'{}' needs arguments; run it with --help to see them",
+                path.join(" ")
+            ),
+        );
+    }
+    let mut body = error_body(
+        ErrorCode::BadRequest,
+        &format!(
+            "'{}' requires a subcommand: {}",
+            path.join(" "),
+            subs.join(", ")
+        ),
+    );
+    body["error"]["details"] =
+        serde_json::json!({ "reason": "missing_arguments", "missing": ["<COMMAND>"] });
+    body
+}
+
 fn parse() -> Result<Cli, ExitCode> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     match Cli::try_parse_from(&args) {
@@ -429,7 +470,16 @@ fn parse() -> Result<Cli, ExitCode> {
             e.exit()
         }
         Err(e) if wants_json(&args) => {
-            errln!("{}", clap_error_body(&e));
+            let body = if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    | clap::error::ErrorKind::MissingSubcommand
+            ) {
+                missing_subcommand_body(&args)
+            } else {
+                clap_error_body(&e)
+            };
+            errln!("{body}");
             Err(ExitCode::from(ErrorCode::BadRequest.exit_code() as u8))
         }
         Err(e) => e.exit(),
