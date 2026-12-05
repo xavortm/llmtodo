@@ -265,4 +265,7 @@ async fn a_lost_server_json_still_reaches_and_stops_the_server() {
         lock.try_lock().is_ok()
     });
     assert!(freed, "the server still holds server.lock");
+    // A stopped server leaves no record to ask.
+    let record = std::fs::read(dir.path().join("server.lock")).unwrap();
+    assert!(record.is_empty(), "{}", String::from_utf8_lossy(&record));
 }

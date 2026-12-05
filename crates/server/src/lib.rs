@@ -288,8 +288,12 @@ async fn start_locked(config: Config, data_dir: PathBuf, lock: File) -> anyhow::
     // The lock file holds the same record, so a client finds this server
     // even when `server.json` is lost or damaged (LLM-841). Only this
     // server writes the file while it holds the lock.
-    write_lock_info(&lock, &info)
-        .with_context(|| format!("write {}", data_dir.join("server.lock").display()))?;
+    // It is only a fallback, so a failed write does not stop the server.
+    if let Err(e) = write_lock_info(&lock, &info) {
+        tracing::warn!(error = %e, "could not write the server record into server.lock");
+    }
+    // The stop empties the record again, so no client asks a dead port.
+    let lock_record = lock.try_clone().ok();
     tracing::info!(%addr, data_dir = %data_dir.display(), "llmtodo server listening");
 
     let app = routes::router(state.clone());
@@ -315,6 +319,9 @@ async fn start_locked(config: Config, data_dir: PathBuf, lock: File) -> anyhow::
                 .is_ok_and(|i| i.pid == std::process::id() && i.port == addr.port())
         {
             std::fs::remove_file(&path).ok();
+        }
+        if let Some(lock) = &lock_record {
+            lock.set_len(0).ok();
         }
         st.pool().close().await;
         if let Some(shared) = &st.shared {

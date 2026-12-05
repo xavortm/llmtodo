@@ -1139,13 +1139,21 @@ pub fn read_lock_info(data_dir: &Path) -> Option<ServerInfo> {
 /// whole or not at all, so other readers find it the usual way. A failure
 /// changes nothing: `server.lock` still finds the server.
 fn restore_server_json(data_dir: &Path, info: &ServerInfo) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Ok(bytes) = serde_json::to_vec_pretty(info) else {
         return;
     };
-    let tmp = data_dir.join(format!("server.json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok()
-        && std::fs::rename(&tmp, data_dir.join("server.json")).is_err()
-    {
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = data_dir.join(format!("server.json.{}-{n}.tmp", std::process::id()));
+    if std::fs::write(&tmp, bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // Only while the lock still names this server: the server may have
+    // stopped since the lookup, which empties the record, and only the
+    // server that holds the lock writes it, so no newer server runs then.
+    let still = read_lock_info(data_dir).is_some_and(|l| l.pid == info.pid && l.port == info.port);
+    if !still || std::fs::rename(&tmp, data_dir.join("server.json")).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }
