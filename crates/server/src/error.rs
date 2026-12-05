@@ -217,12 +217,7 @@ const UNIQUE_TABLES: &[(&str, &str, &str, &str)] = &[
         "round",
         "that review round already exists",
     ),
-    (
-        "files",
-        "file",
-        "url",
-        "a file with that URL already exists",
-    ),
+    ("files", "file", "content", "that file already exists"),
 ];
 
 /// What a unique index guards (LLM-860).
@@ -258,7 +253,7 @@ fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> Duplicate {
         return Duplicate {
             entity: "record",
             field: "value",
-            message: format!("that value already exists (unique index {index})"),
+            message: "that value already exists".into(),
             index,
         };
     };
@@ -294,12 +289,16 @@ impl ApiError {
     /// the field, never the database's own text, so it reads the same on
     /// both backends. [`OnDuplicate::on_duplicate`] names the value too.
     fn duplicate(d: Duplicate) -> Self {
-        ApiError::conflict(d.message).with_details(serde_json::json!({
-            "reason": "duplicate",
-            "entity": d.entity,
-            "field": d.field,
-            "index": d.index,
-        }))
+        // The index name, not the database's text, so a clash outside an
+        // entity endpoint, such as in `db migrate`, can still be traced.
+        ApiError::conflict(format!("{} (unique index {})", d.message, d.index)).with_details(
+            serde_json::json!({
+                "reason": "duplicate",
+                "entity": d.entity,
+                "field": d.field,
+                "index": d.index,
+            }),
+        )
     }
 
     /// The write clashed with a unique index.
@@ -513,7 +512,7 @@ mod tests {
         );
         assert_eq!(
             e.message,
-            "that relation between those issues already exists"
+            "that relation between those issues already exists (unique index relations.type, relations.from_id, relations.to_id)"
         );
         let e = clash("UNIQUE constraint failed: mystery.thing", None);
         assert!(e.message.contains("mystery.thing"), "{}", e.message);
@@ -527,7 +526,10 @@ mod tests {
         let e = r
             .on_duplicate("bug", || "a label named bug".into())
             .unwrap_err();
-        assert_eq!(e.message, "a label with that id already exists");
+        assert_eq!(
+            e.message,
+            "a label with that id already exists (unique index labels.id)"
+        );
         let r: ApiResult<()> = Err(clash("UNIQUE constraint failed: index 'labels_name'", None));
         let e = r
             .on_duplicate("bug", || "a label named bug".into())
