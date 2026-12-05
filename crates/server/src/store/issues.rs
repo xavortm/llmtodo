@@ -956,6 +956,34 @@ async fn push_filters(
     Ok(())
 }
 
+/// Checks the filters a caller sent, before a saved view is merged in, so
+/// a status renamed after a view was saved does not break the view
+/// (LLM-863). A limit of 0 is refused, and so is a status that no team has,
+/// as an unknown label is, so a typo is not an empty list. A name any team
+/// has is fine, since the app sends every team's names for a status type.
+pub async fn check_request(conn: &mut Conn, q: &IssueQuery) -> ApiResult<()> {
+    if q.limit == Some(0) {
+        return Err(ApiError::bad_request("limit must be 1 or more"));
+    }
+    if q.filter.statuses.is_empty() {
+        return Ok(());
+    }
+    let all: Vec<(String, String)> = backend::query_as("SELECT id, name FROM statuses")
+        .fetch_all(&mut *conn)
+        .await?;
+    for n in &q.filter.statuses {
+        let n = n.trim();
+        let lower = n.to_lowercase();
+        if !all
+            .iter()
+            .any(|(id, name)| id == n || name.to_lowercase() == lower)
+        {
+            return Err(ApiError::not_found("status", n));
+        }
+    }
+    Ok(())
+}
+
 /// Keeps only the issues named in `q.keys`. A key that names no issue is
 /// skipped, so a list of keys from live events never fails on one that
 /// went away. The keys resolve inside the query, so a long list costs no
@@ -1208,6 +1236,14 @@ pub async fn query_ids(conn: &mut Conn, me: &Actor, q: &IssueQuery) -> ApiResult
     rows.iter()
         .map(|r| r.try_get("id").map_err(Into::into))
         .collect()
+}
+
+/// Checks a query's filters as a run would, without running it: an unknown
+/// team, project, label, status or assignee is an error. A saved view is
+/// checked so on create and update (LLM-863).
+pub async fn check_filters(conn: &mut Conn, me: &Actor, q: &IssueQuery) -> ApiResult<()> {
+    check_request(conn, q).await?;
+    build_query(conn, me, q, "", false, false).await.map(|_| ())
 }
 
 /// Builds the SQL of an issue query after `prefix`. Returns it with the sort
