@@ -356,8 +356,21 @@ pub struct CreateArgs {
     #[arg(long)]
     pub estimate_minutes: Option<u32>,
     /// Estimated token cost in USD. A claim needs this.
-    #[arg(long)]
+    #[arg(long, value_parser = usd)]
     pub estimate_cost: Option<f64>,
+}
+
+/// A finite dollar amount. JSON has no NaN or infinity, so serde would send
+/// them as null, and the estimate would be dropped with no error (LLM-850).
+pub fn usd(s: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() => Ok(n),
+        Ok(n) if n.is_nan() || s.trim().to_ascii_lowercase().contains("inf") => {
+            Err(format!("{s:?} is not a finite number"))
+        }
+        Ok(_) => Err(format!("{s:?} is too large")),
+        Err(_) => Err(format!("{s:?} is not a number")),
+    }
 }
 
 #[derive(Args)]
@@ -460,7 +473,7 @@ pub struct UpdateArgs {
     pub estimate_minutes: Option<u32>,
     /// Estimated token cost in USD. Changing a set estimate needs
     /// --estimate-reason.
-    #[arg(long)]
+    #[arg(long, value_parser = usd)]
     pub estimate_cost: Option<f64>,
     /// The spec change that justifies changing a set estimate.
     #[arg(long)]

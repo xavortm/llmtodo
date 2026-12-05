@@ -18,10 +18,12 @@ pub enum ReviewCmd {
     /// one. Use short steps, one action per line, and no reasoning.
     Set {
         key: String,
-        /// One step to reproduce. Repeat it for each step, in order.
+        /// One step to reproduce, on one line. Repeat it for each step, in
+        /// order. A blank or multi-line step fails with exit code 6.
         #[arg(long = "step", required = true)]
         steps: Vec<String>,
-        /// One thing to check. Repeat it for each check.
+        /// One thing to check, on one line. Repeat it for each check. A blank
+        /// or multi-line check fails with exit code 6.
         #[arg(long = "check", required = true)]
         checks: Vec<String>,
     },
@@ -75,6 +77,7 @@ pub async fn run(app: &App, c: &llmtodo_client::Client, cmd: ReviewCmd) -> CliRe
     match cmd {
         ReviewCmd::Show { key } => show(app, &c.review(&key).await?),
         ReviewCmd::Set { key, steps, checks } => {
+            llmtodo_core::review::check_items(&steps, &checks).map_err(CliError::Validation)?;
             let req = UpdateIssue {
                 description: BodyChange {
                     patches: vec![Patch::UpsertCollapsible {

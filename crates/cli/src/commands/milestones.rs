@@ -3,6 +3,7 @@
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
+use crate::output::or_dash;
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -44,7 +45,18 @@ pub async fn run(app: &App, cmd: MilestoneCmd) -> CliResult {
             .ok_or_else(|| CliError::Usage("pass --project or set project in .llmtodo.toml".into()))
     };
     match cmd {
-        MilestoneCmd::List { project } => app.out.ser(&c.milestones(&need(project)?).await?),
+        MilestoneCmd::List { project } => app.out.list(
+            &c.milestones(&need(project)?).await?,
+            &["ID", "TARGET", "NAME"],
+            |m| {
+                [
+                    m.id.to_string(),
+                    or_dash(m.target_date.as_deref()),
+                    m.name.clone(),
+                ]
+            },
+            "No milestones.",
+        ),
         MilestoneCmd::Create {
             name,
             project,
