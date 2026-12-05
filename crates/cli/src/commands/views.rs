@@ -62,8 +62,8 @@ pub async fn run(app: &App, cmd: ViewCmd) -> CliResult {
     Ok(())
 }
 
-/// The filters a view sets, as `key=value` pairs. Empty, false and null
-/// ones are left out.
+/// The filters a view sets, as `key=value` pairs, with list values joined
+/// by commas. Empty, false and null ones are left out.
 fn filters(q: &IssueQuery) -> String {
     let Ok(serde_json::Value::Object(m)) = serde_json::to_value(q) else {
         return "-".into();
@@ -79,6 +79,13 @@ fn filters(q: &IssueQuery) -> String {
         .map(|(k, v)| match v {
             serde_json::Value::String(s) => format!("{k}={s}"),
             serde_json::Value::Bool(true) => k,
+            serde_json::Value::Array(a) => {
+                let items: Vec<String> = a
+                    .iter()
+                    .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
+                    .collect();
+                format!("{k}={}", items.join(","))
+            }
             other => format!("{k}={other}"),
         })
         .collect();

@@ -253,7 +253,8 @@ impl Out {
     }
 
     /// A list: JSON, or a table with one row per item for a person
-    /// (LLM-849). `empty` prints when the list is empty.
+    /// (LLM-849). `empty` prints when the list is empty. With `--fields`,
+    /// a person gets the picked fields as before, not the table.
     pub fn list<T: serde::Serialize, const N: usize>(
         &self,
         items: &[T],
@@ -261,7 +262,7 @@ impl Out {
         row: impl Fn(&T) -> [String; N],
         empty: &str,
     ) {
-        if self.json {
+        if self.json || self.fields.is_some() {
             return self.ser(&items);
         }
         if items.is_empty() {

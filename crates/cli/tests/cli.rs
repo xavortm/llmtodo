@@ -1649,5 +1649,10 @@ async fn list_commands_print_tables_for_people() {
         assert!(!text.contains('{'), "{args:?} printed JSON: {text}");
     }
     assert_eq!(t.json("s1", &["label", "list"])[0]["name"], "Bug");
+    let picked = human(&["team", "list", "--fields", "key"]);
+    assert!(
+        picked.contains("\"key\": \"LLM\""),
+        "--fields keeps JSON: {picked}"
+    );
     t.stop().await;
 }
