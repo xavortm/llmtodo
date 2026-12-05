@@ -19,11 +19,11 @@ pub enum ReviewCmd {
     Set {
         key: String,
         /// One step to reproduce, on one line. Repeat it for each step, in
-        /// order. A blank step fails with exit code 6.
+        /// order. A blank or multi-line step fails with exit code 6.
         #[arg(long = "step", required = true)]
         steps: Vec<String>,
         /// One thing to check, on one line. Repeat it for each check. A blank
-        /// check fails with exit code 6.
+        /// or multi-line check fails with exit code 6.
         #[arg(long = "check", required = true)]
         checks: Vec<String>,
     },
