@@ -635,12 +635,11 @@ async fn single_line_fields_refuse_newlines_control_characters_and_length() {
     arn.0.actor.model = Some(format!("arn:aws:bedrock:{}", "x".repeat(130)));
     t.ok(&arn, "GET", "/v1/actors/me", Value::Null).await;
 
-    // An actor part with a newline is refused before anything is stored.
+    // An actor part with a newline is cleaned, so the caller still works.
     let mut odd = agent("odd");
     odd.0.actor.harness = Some("x\ny".into());
-    let (s, v) = t.call(&odd, "GET", "/v1/actors/me", Value::Null).await;
-    assert_eq!(s, 422, "{v}");
-    assert_eq!(v["error"]["details"]["field"], "actor harness");
+    let v = t.ok(&odd, "GET", "/v1/actors/me", Value::Null).await;
+    assert_eq!(v["harness"], "xy", "{v}");
 
     // Good values still work, trimmed, and a 500-character title fits.
     let v = t

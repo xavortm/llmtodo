@@ -28,5 +28,5 @@ pub use review::{
 };
 pub use text::{
     LineError, MAX_ACTOR_PART, MAX_BRANCH, MAX_NAME, MAX_PATH, MAX_TITLE, absolute_path,
-    single_line,
+    clean_line, single_line,
 };

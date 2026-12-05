@@ -248,13 +248,8 @@ pub fn clean_context(client: &mut ClientContext) {
     if let Some(h) = &client.host
         && single_line("host", h, MAX_NAME).is_err()
     {
-        // Drops the characters that break a line, and cuts to the limit.
-        let clean: String = h
-            .chars()
-            .filter(|c| !llmtodo_core::text::breaks_a_line(*c))
-            .take(MAX_NAME)
-            .collect();
-        client.host = Some(if clean.trim().is_empty() {
+        let clean = llmtodo_core::clean_line(h, MAX_NAME);
+        client.host = Some(if clean.is_empty() {
             "unknown-host".into()
         } else {
             clean

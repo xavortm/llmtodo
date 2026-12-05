@@ -101,6 +101,20 @@ pub fn single_line<'a>(field: &str, value: &'a str, max: usize) -> Result<&'a st
     Ok(value)
 }
 
+/// Makes `value` a valid single line instead of refusing it: drops the
+/// characters that break a line, trims, and cuts it to `max` characters.
+/// For values the client fills in on its own, such as the host or the
+/// actor's model, where refusing would lock the caller out.
+pub fn clean_line(value: &str, max: usize) -> String {
+    let kept: String = value.chars().filter(|c| !breaks_a_line(*c)).collect();
+    kept.trim()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
 /// [`single_line`] for a path that must also be absolute, such as a
 /// worktree. Returns the trimmed path. An empty value passes.
 pub fn absolute_path<'a>(field: &str, value: &'a str) -> Result<&'a str, LineError> {
@@ -150,6 +164,13 @@ mod tests {
             assert_eq!(e.rule(), "single_line", "{bad:?}");
             assert_eq!(e.field(), "title");
         }
+    }
+
+    #[test]
+    fn cleans_a_line() {
+        assert_eq!(clean_line(" a\nb\u{202E}c ", 10), "abc");
+        assert_eq!(clean_line("abcdef", 3), "abc");
+        assert_eq!(clean_line("\n", 3), "");
     }
 
     #[test]
