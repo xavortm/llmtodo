@@ -265,15 +265,32 @@ pub struct QueryArgs {
 }
 
 impl QueryArgs {
-    pub fn into_query(self, app: &App) -> IssueQuery {
-        // Duplicate search always spans every project, so an agent finds a
-        // duplicate that lives outside the repo's default project.
-        let use_default = self.project.is_empty()
+    /// Whether the default project from `.llmtodo.toml` applies. Duplicate
+    /// search always spans every project, so an agent finds a duplicate
+    /// that lives outside the repo's default project.
+    fn uses_default_project(&self) -> bool {
+        self.project.is_empty()
             && self.keys.is_empty()
             && !self.all_projects
             && self.similar.is_none()
             && self.view.is_none()
-            && self.parent.is_none();
+            && self.parent.is_none()
+    }
+
+    /// Leaves out the default project when `--team` names a team it is not
+    /// in (LLM-870).
+    pub async fn check_default_project(&mut self, app: &App, c: &llmtodo_client::Client) {
+        // A milestone lives in a project, so with one the project stays.
+        if self.uses_default_project()
+            && self.milestone.is_none()
+            && !app.default_project_fits(c, &self.team).await
+        {
+            self.all_projects = true;
+        }
+    }
+
+    pub fn into_query(self, app: &App) -> IssueQuery {
+        let use_default = self.uses_default_project();
         let projects: Vec<String> = if use_default {
             app.project(None).into_iter().collect()
         } else {
@@ -641,11 +658,13 @@ pub async fn run(app: &App, cmd: IssueCmd) -> CliResult {
             add_commits(app, &mut d);
             app.out.issue_detail(&d);
         }
-        IssueCmd::Query(a) if a.ids => {
+        IssueCmd::Query(mut a) if a.ids => {
+            a.check_default_project(app, c).await;
             let q = a.into_query(app);
             app.out.ser(&c.query_ids(&q).await?);
         }
-        IssueCmd::Query(a) => {
+        IssueCmd::Query(mut a) => {
+            a.check_default_project(app, c).await;
             let q = a.into_query(app);
             let items = c.query_all(&q).await?;
             app.out.issues(&items);
@@ -718,6 +737,18 @@ async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> C
             relations.insert(k, v);
         }
     }
+    let project = match a.project {
+        Some(p) => Some(p),
+        None => {
+            let teams: Vec<String> = a.team.iter().cloned().collect();
+            // A milestone lives in a project, so with one the project stays.
+            if a.milestone.is_some() || app.default_project_fits(c, &teams).await {
+                app.project(None)
+            } else {
+                None
+            }
+        }
+    };
     let req = CreateIssue {
         team: app.team(a.team),
         title: a.title,
@@ -726,7 +757,7 @@ async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> C
         priority: a.priority,
         assignee: a.assignee,
         labels: a.label,
-        project: app.project(a.project),
+        project,
         milestone: a.milestone,
         parent: a.parent,
         wanted_executor: a.for_executor,
