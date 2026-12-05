@@ -439,6 +439,149 @@ async fn duplicates_name_the_clashing_value() {
     t.stop().await;
 }
 
+/// LLM-847: titles, names, branches, worktrees and actor parts are one
+/// short line. Each refusal is a validation error that names the field and
+/// the rule.
+#[tokio::test]
+async fn single_line_fields_refuse_newlines_control_characters_and_length() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(&o, "POST", "/v1/projects", json!({ "name": "Proj" }))
+        .await;
+    let k = t.issue("Fine", json!({})).await;
+    let long_title = "A".repeat(501);
+    let long_name = "n".repeat(101);
+    let cases = [
+        (
+            "POST",
+            "/v1/issues".to_string(),
+            json!({ "title": "line1\nline2" }),
+            "title",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/issues".into(),
+            json!({ "title": "ctrl\u{1}\u{7}\u{1b}[31mred" }),
+            "title",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/issues".into(),
+            json!({ "title": long_title }),
+            "title",
+            "max_length",
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{k}"),
+            json!({ "title": "a\rb" }),
+            "title",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/labels".into(),
+            json!({ "name": "nl\nlabel" }),
+            "label name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/labels".into(),
+            json!({ "name": long_name }),
+            "label name",
+            "max_length",
+        ),
+        (
+            "POST",
+            "/v1/projects".into(),
+            json!({ "name": "new\nline" }),
+            "project name",
+            "single_line",
+        ),
+        (
+            "PATCH",
+            "/v1/projects/proj".into(),
+            json!({ "name": "tab\there" }),
+            "project name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/projects/proj/milestones".into(),
+            json!({ "name": "m\n1" }),
+            "milestone name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/teams/ABC/statuses".into(),
+            json!({ "name": "s\nt", "type": "started" }),
+            "status name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/teams".into(),
+            json!({ "key": "XYZ", "name": "a\nb" }),
+            "team name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/views".into(),
+            json!({ "name": "v\nw", "query": {} }),
+            "view name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/documents".into(),
+            json!({ "project": "proj", "title": "d\x1b", "body": "x" }),
+            "document title",
+            "single_line",
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{k}"),
+            json!({ "branch": "a\nb" }),
+            "branch",
+            "single_line",
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{k}"),
+            json!({ "worktree": "relative/path" }),
+            "worktree",
+            "absolute_path",
+        ),
+    ];
+    for (method, path, body, field, rule) in cases {
+        let (s, v) = t.call(&o, method, &path, body.clone()).await;
+        assert_eq!(s, 422, "{method} {path} {body}: {v}");
+        let e = &v["error"];
+        assert_eq!(e["code"], "validation", "{v}");
+        assert_eq!(e["details"]["field"], field, "{body}: {v}");
+        assert_eq!(e["details"]["rule"], rule, "{body}: {v}");
+    }
+
+    // An actor part with a newline is refused before anything is stored.
+    let mut odd = agent("odd");
+    odd.0.actor.harness = Some("x\ny".into());
+    let (s, v) = t.call(&odd, "GET", "/v1/actors/me", Value::Null).await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["error"]["details"]["field"], "actor harness");
+
+    // Good values still work, trimmed, and a 500-character title fits.
+    let v = t
+        .ok(&o, "PATCH", &format!("/v1/issues/{k}"), json!({ "title": format!("  {}  ", "B".repeat(500)), "branch": "llm-1-x", "worktree": "/tmp/wt" }))
+        .await;
+    assert_eq!(v["title"].as_str().unwrap().len(), 500);
+    t.stop().await;
+}
+
 #[tokio::test]
 async fn labels_and_groups() {
     let t = T::new().await;

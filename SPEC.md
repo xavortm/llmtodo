@@ -332,6 +332,7 @@ Gap review additions:
 Gap review additions:
 
 - A full description replace needs `--base-version`, or `--force` to skip the check. A patch does not need a version, because its section or exact string must still match. A patch that finds no match, or more than one, fails.
+- Titles, names, branches, worktree paths and actor parts are one line (LLM-847). The server trims them and refuses newlines, tabs and other control characters, with exit code 6 and `details.field` and `details.rule`. Titles of issues and documents hold at most 500 characters, names at most 100, a branch 255 and a worktree path 1024, which must be absolute. Descriptions, comments and bodies stay multi-line. `core::text` holds the one check.
 - `issue restore <key>` takes an issue out of the trash. `issue restore <key> --revision <n>` brings back an old description.
 - Moving an issue to another team gives it a new key. The old key stays as an alias, so old links, commits and PR titles still resolve.
 - The server rejects a parent change or a `blocks` relation that would create a cycle.
