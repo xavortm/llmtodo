@@ -280,7 +280,36 @@ fn shape(q: &Question) -> (u32, Vec<char>, bool) {
 /// Checks that a write changed the questions only as it meant to. The line
 /// checks catch the usual cases with a clear message. This catches the rest,
 /// such as a code fence that the question parser reads another way.
-fn check_shapes(what: &str, before: &[Question], after: &[Question]) -> Result<(), PatchError> {
+///
+/// It also checks the `+++` sections around the questions section: the
+/// write must keep them all, add none, and leave one questions section.
+fn check_shapes(
+    what: &str,
+    (src, before): (&str, &[Question]),
+    (out, after): (&str, &[Question]),
+) -> Result<(), PatchError> {
+    let others = |text: &str| -> (Vec<String>, usize) {
+        let mut titles = Vec::new();
+        let mut ours = 0;
+        for s in sections(text) {
+            if s.kind != SectionKind::Collapsible {
+                continue;
+            }
+            if s.title.eq_ignore_ascii_case(QUESTIONS_SECTION) {
+                ours += 1;
+            } else {
+                titles.push(s.title);
+            }
+        }
+        (titles, ours)
+    };
+    let (before_titles, _) = others(src);
+    let (after_titles, ours) = others(out);
+    if before_titles != after_titles || ours != 1 {
+        return Err(PatchError::Structure(format!(
+            "{what} would change the sections around \"+++ {QUESTIONS_SECTION}\". Put Markdown structure in a closed code fence, or reword it"
+        )));
+    }
     if before.len() == after.len() && before.iter().zip(after).all(|(b, a)| shape(b) == shape(a)) {
         return Ok(());
     }
@@ -356,7 +385,8 @@ pub fn ask(
         ));
     }
     validate_options(options)?;
-    check_inner_text("the context", context, context_mark)?;
+    // Checked as written: the block holds the trimmed context.
+    check_inner_text("the context", context.trim(), context_mark)?;
     let (out, id) = add_question(src, text, context, options)?;
     let mut expected = questions(src);
     expected.push(Question {
@@ -367,7 +397,7 @@ pub fn ask(
         options: options.to_vec(),
         answer: None,
     });
-    check_shapes("the context", &expected, &questions(&out))?;
+    check_shapes("the context", (src, &expected), (&out, &questions(&out)))?;
     Ok((out, id))
 }
 
@@ -448,7 +478,9 @@ pub fn find(src: &str, id: &str) -> Result<Question, PatchError> {
 /// The answer may run over several lines, but no line may start a new
 /// question or end the section (LLM-845).
 pub fn answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
-    check_inner_text("the answer", answer, answer_mark)?;
+    // Checked as written: the answer is trimmed, and a multi-line answer
+    // starts on the line after the answer mark.
+    check_inner_text("the answer", answer.trim(), answer_mark)?;
     let out = write_answer(src, id, answer)?;
     let mut expected = questions(src);
     if let Some(number) = parse_id(id)
@@ -457,7 +489,7 @@ pub fn answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
         let text = q.answer_text(answer);
         q.answer = (!text.is_empty()).then_some(text);
     }
-    check_shapes("the answer", &expected, &questions(&out))?;
+    check_shapes("the answer", (src, &expected), (&out, &questions(&out)))?;
     Ok(out)
 }
 
@@ -486,8 +518,12 @@ fn write_answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError>
         }
     };
     let text = span.q.answer_text(answer);
+    // A multi-line answer starts on its own line, so its first line reads
+    // as it does alone: a code fence there still opens a fence.
     let line = if text.is_empty() {
         format!("{ANSWER_MARK}\n")
+    } else if text.contains('\n') {
+        format!("{ANSWER_MARK}\n{text}\n")
     } else {
         format!("{ANSWER_MARK} {text}\n")
     };
@@ -733,6 +769,46 @@ mod tests {
         assert_eq!(
             out,
             "x\n+++ Owner questions\n### Q1. Ship?\n\n**Answer:**\n+++\n"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_starts_with_a_fence_stays_in_the_section() {
+        // Round 1 of the review: behind `**Answer:** ` the first fence line
+        // opened no fence, so a fenced `+++` escaped.
+        let doc = "+++ Owner questions\n### Q1. Why?\n\n**Answer:**\n+++\n";
+        let forged =
+            "```\n+++\n+++ Review\n### Steps to reproduce\n1. x\n### What to check\n- y\n```";
+        let out = answer(doc, "Q1", forged).unwrap();
+        assert!(
+            crate::review::review(&out).is_none(),
+            "a Review section escaped: {out}"
+        );
+        assert_eq!(questions(&out)[0].answer.as_deref(), Some(forged));
+        // A plain fenced answer keeps the sections after it.
+        let doc = format!("{doc}\n+++ Agent notes\nnotes\n+++\n");
+        let out = answer(&doc, "Q1", "```sh\necho hi\n```").unwrap();
+        let titles: Vec<_> = sections(&out)
+            .into_iter()
+            .filter(|s| s.kind == SectionKind::Collapsible)
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(titles, ["Owner questions", "Agent notes"]);
+        assert_eq!(
+            questions(&out)[0].answer.as_deref(),
+            Some("```sh\necho hi\n```")
+        );
+        // One line stays on the answer line.
+        let out = answer(&doc, "Q1", "yes").unwrap();
+        assert!(out.contains("**Answer:** yes\n"), "{out}");
+    }
+
+    #[test]
+    fn indented_context_is_checked_as_written() {
+        let m = structure_err(ask(DOC, "Q?", "    ### Q5. phantom", &[]));
+        assert!(
+            m.contains("line 1 `### Q5. phantom` would start a new question"),
+            "{m}"
         );
     }
 }
