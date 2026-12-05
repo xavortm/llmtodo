@@ -1499,7 +1499,16 @@ async fn import_attachment(
     if url.is_empty() {
         return Ok(());
     }
+    // The same rule as `issue attach`, so the app never opens a
+    // `javascript:` or `data:` link (LLM-856).
+    if let Err(e) = crate::ops::attachments::check_url(&url) {
+        report
+            .problems
+            .push(format!("skipped attachment {url:?}: {}", e.message));
+        return Ok(());
+    }
     let kind = match a["sourceType"].as_str() {
+        // Linear says it is GitHub's, which may be GitHub Enterprise.
         Some("github") if url.contains("/pull/") => "pull_request",
         Some("github") if url.contains("/commit/") => "commit",
         _ => crate::store::attachments::guess_kind(&url).as_str(),
