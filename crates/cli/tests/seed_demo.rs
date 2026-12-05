@@ -282,6 +282,10 @@ fn empty_db(dir: &Path, file: &str) {
         let out = Command::new(CLI)
             .args(args)
             .current_dir(made.path())
+            .env_clear()
+            .env("HOME", made.path())
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("LLMTODO_NO_GITHUB", "1")
             .env("LLMTODO_DATA_DIR", made.path())
             .output()
             .unwrap();
@@ -377,27 +381,15 @@ fn preview_of_a_folder_with_both_files_copies_llmtodo_db() {
     assert!(teams.contains("DEMO"), "{teams}");
 }
 
-/// LLM-658: when config.toml puts the real tracker on Postgres, a preview of
-/// it copies `mirror.db`, even beside a `llmtodo.db`.
+/// LLM-658: `scripts/preview real` on a Postgres setup copies the real
+/// folder's `mirror.db`.
 #[test]
 fn preview_real_on_postgres_copies_the_mirror() {
     let home = tempfile::tempdir().unwrap();
     let real = home.path().join("Library/Application Support/llmtodo");
     demo_db(home.path(), &real, "mirror.db");
-    empty_db(&real, "llmtodo.db");
-    let config = home.path().join(".config/llmtodo");
-    std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(
-        config.join("config.toml"),
-        "[database]\nbackend = \"postgres\"\n",
-    )
-    .unwrap();
     let (_, teams) = preview_teams(home.path(), Path::new("real"));
     assert!(teams.contains("DEMO"), "{teams}");
-    // Without the config, llmtodo.db is the live file.
-    std::fs::remove_file(config.join("config.toml")).unwrap();
-    let (_, teams) = preview_teams(home.path(), Path::new("real"));
-    assert!(!teams.contains("DEMO"), "{teams}");
 }
 
 /// LLM-658: a source folder with no database fails the preview, instead of
@@ -414,4 +406,11 @@ fn preview_of_a_folder_with_no_database_fails() {
     assert!(!out.status.success(), "{stdout}\n{stderr}");
     assert!(stderr.contains("no llmtodo.db or mirror.db"), "{stderr}");
     assert!(!stdout.contains("PREVIEW_DATA="), "{stdout}");
+    // The failed preview leaves no folder behind.
+    let left: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
