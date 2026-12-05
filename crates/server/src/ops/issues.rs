@@ -136,7 +136,8 @@ pub async fn create(
     forced_number: Option<i64>,
 ) -> ApiResult<String> {
     let ctx = w.ctx;
-    let title = req.title.trim().to_string();
+    let title =
+        llmtodo_core::single_line("title", &req.title, llmtodo_core::MAX_TITLE)?.to_string();
     if title.is_empty() {
         return Err(ApiError::validation("title is empty"));
     }
@@ -425,7 +426,11 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
     ) = store::issues::git_fields(w.c(), id).await?;
     let mut changed = false;
     if let Some(b) = req.branch.as_deref() {
-        let new = b.map(str::to_string);
+        let new = b
+            .map(|b| llmtodo_core::single_line("branch", b, llmtodo_core::MAX_BRANCH))
+            .transpose()?
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
         if new != branch {
             store::issues::set_git_branch(w.c(), new.as_deref(), id).await?;
             w.event(
@@ -441,7 +446,11 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         }
     }
     if let Some(wt) = req.worktree.as_deref() {
-        let new = wt.map(str::to_string);
+        let new = wt
+            .map(|wt| llmtodo_core::absolute_path("worktree", wt))
+            .transpose()?
+            .filter(|wt| !wt.is_empty())
+            .map(str::to_string);
         let new_host = new.as_ref().and(w.ctx.client.host.clone());
         if new != worktree || new_host != host {
             store::issues::set_git_worktree(w.c(), new.as_deref(), new_host.as_deref(), id).await?;
@@ -462,6 +471,7 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
     if let Some(p) = req.pr.as_deref() {
         let new = p.map(str::to_string);
         if let Some(url) = &new {
+            llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(ApiError::validation(format!(
                     "the PR must be a web URL, got {url:?}"
@@ -732,7 +742,7 @@ async fn apply_team(w: &mut Write<'_>, row: &mut IssueRow, team: &str) -> ApiRes
 }
 
 async fn apply_title(w: &mut Write<'_>, row: &IssueRow, title: &str) -> ApiResult<bool> {
-    let title = title.trim();
+    let title = llmtodo_core::single_line("title", title, llmtodo_core::MAX_TITLE)?;
     if title.is_empty() {
         return Err(ApiError::validation("title is empty"));
     }

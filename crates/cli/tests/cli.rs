@@ -528,6 +528,54 @@ async fn json_error_contract() {
         (code, body["error"]["code"].as_str()),
         (2, Some("bad_request"))
     );
+    // A missing argument is named in the message and in details (LLM-851).
+    let (code, body) = err(&["--json", "issue", "create"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        body["error"]["message"],
+        "the following required arguments were not provided: --title <TITLE>",
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"],
+        serde_json::json!({ "reason": "missing_arguments", "missing": ["--title <TITLE>"] })
+    );
+    let (code, body) = err(&["--json", "issue", "review", "set", "LLM-1"]);
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["details"]["reason"], "missing_arguments");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("not provided: --step <STEPS>, --check <CHECKS>"),
+        "{body}"
+    );
+    // Other clap errors keep their tip.
+    let (code, body) = err(&["--json", "issue", "create", "--bogus", "x"]);
+    assert_eq!(code, 2);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected argument '--bogus' found; tip:"),
+        "{body}"
+    );
+    // A missing subcommand names the command and its subcommands.
+    let (code, body) = err(&["--json", "issue"]);
+    assert_eq!(code, 2);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("'llmtodo issue' requires a subcommand: ")
+            && message.contains("create"),
+        "{body}"
+    );
+    // A flag's value is no subcommand.
+    let (_, body) = err(&["--json", "--fields", "status", "issue"]);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("'llmtodo issue' requires"),
+        "{body}"
+    );
     // Stdout is not a terminal here, so JSON is the default.
     let (code, body) = err(&["issue", "nosuchcommand"]);
     assert_eq!(

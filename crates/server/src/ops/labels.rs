@@ -11,7 +11,7 @@ use super::check_color;
 use crate::db::new_id;
 
 pub async fn create(w: &mut Write<'_>, req: CreateLabel) -> ApiResult<String> {
-    let name = req.name.trim();
+    let name = llmtodo_core::single_line("label name", &req.name, llmtodo_core::MAX_NAME)?;
     if name.is_empty() || name.contains('/') {
         return Err(ApiError::validation(
             "label name must be non-empty and hold no '/'",
@@ -74,7 +74,8 @@ fn label_clash(name: &str, group: Option<&str>) -> String {
 
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateLabel) -> ApiResult<String> {
     let l = labels::resolve_any(w.c(), r).await?;
-    if let Some(name) = req.name.as_deref().map(str::trim) {
+    if let Some(name) = req.name.as_deref() {
+        let name = llmtodo_core::single_line("label name", name, llmtodo_core::MAX_NAME)?;
         if name.is_empty() || name.contains('/') {
             return Err(ApiError::validation(
                 "label name must be non-empty and hold no '/'",

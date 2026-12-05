@@ -663,6 +663,8 @@ async fn ctx_of(twin: &AppState, context: Option<&str>) -> ApiResult<Ctx> {
             serde_json::from_slice(&raw)?
         }
     };
+    let mut client = client;
+    crate::state::clean_context(&mut client);
     let actor = store::actors::resolve_input(&twin.pool(), &client.actor).await?;
     Ok(Ctx { client, actor })
 }
