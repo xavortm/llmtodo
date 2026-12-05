@@ -181,6 +181,19 @@ pub async fn create(
         )
         .with_details(json!({ "reason": "duplicate_original_missing" })));
     }
+    // LLM-865: the parent and the related issues are found before the
+    // insert, so the key the new issue is about to take is not found, not
+    // read as the new issue itself. Later steps get the IDs.
+    let parent = match Change::text(req.parent.clone()) {
+        Change::Set(p) => Some(issues::resolve_live(w.c(), &p).await?.id),
+        _ => req.parent.clone(),
+    };
+    let mut relations = Vec::new();
+    for (kind, others) in &req.relations {
+        for other in others {
+            relations.push((*kind, issues::resolve_live(w.c(), other).await?.id));
+        }
+    }
     let number: i64 = match forced_number {
         Some(n) => {
             store::teams::reserve_number(w.c(), n, &team.id).await?;
@@ -297,7 +310,7 @@ pub async fn create(
         labels: (!req.labels.is_empty()).then_some(req.labels),
         project: Change::text(req.project),
         milestone: Change::text(req.milestone),
-        parent: Change::text(req.parent),
+        parent: Change::text(parent),
         // A finished issue waits on no one, as on a status change.
         waiting_on: match req.waiting_on {
             Some(_) if !status.kind().is_open() => Change::Keep,
@@ -317,10 +330,8 @@ pub async fn create(
     if status.review && status.kind().is_open() && !wait_given {
         wait_on_review(w, &row, &status).await?;
     }
-    for (kind, others) in req.relations {
-        for other in others {
-            relations::add(w, &id, kind, &other).await?;
-        }
+    for (kind, other) in relations {
+        relations::add(w, &id, kind, &other).await?;
     }
     Ok(id)
 }
