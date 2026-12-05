@@ -136,7 +136,8 @@ pub async fn create(
     forced_number: Option<i64>,
 ) -> ApiResult<String> {
     let ctx = w.ctx;
-    let title = req.title.trim().to_string();
+    let title =
+        llmtodo_core::single_line("title", &req.title, llmtodo_core::MAX_TITLE)?.to_string();
     if title.is_empty() {
         return Err(ApiError::validation("title is empty"));
     }
@@ -294,12 +295,26 @@ pub async fn create(
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateIssue) -> ApiResult<String> {
     // An offline change to an issue trashed meanwhile still applies, so the
     // trash keeps it (LLM-471).
-    let row = if crate::offline::replaying() {
+    let replaying = crate::offline::replaying();
+    let row = if replaying {
         let id = issues::resolve_id(w.c(), r).await?;
         issues::row(w.c(), &id).await?
     } else {
         issues::resolve_live(w.c(), r).await?
     };
+    // LLM-845: an empty answer would open the question again with none of
+    // the checks of `undo-answer`, which owns that step. A replay keeps a
+    // change that an older client made offline before this rule.
+    let empty_answer = req
+        .description
+        .patches
+        .iter()
+        .any(|p| matches!(p, Patch::AnswerQuestion { answer, .. } if answer.trim().is_empty()));
+    if empty_answer && !replaying {
+        return Err(ApiError::validation(
+            "an answer needs text. To open an answered question again, run `llmtodo issue undo-answer` as the actor who answered, before anyone else writes to the issue, or edit the description",
+        ));
+    }
     apply_fields(w, &row, req, false).await?;
 
     Ok(row.id)
@@ -425,7 +440,11 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
     ) = store::issues::git_fields(w.c(), id).await?;
     let mut changed = false;
     if let Some(b) = req.branch.as_deref() {
-        let new = b.map(str::to_string);
+        let new = b
+            .map(|b| llmtodo_core::single_line("branch", b, llmtodo_core::MAX_BRANCH))
+            .transpose()?
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
         if new != branch {
             store::issues::set_git_branch(w.c(), new.as_deref(), id).await?;
             w.event(
@@ -441,7 +460,11 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         }
     }
     if let Some(wt) = req.worktree.as_deref() {
-        let new = wt.map(str::to_string);
+        let new = wt
+            .map(|wt| llmtodo_core::absolute_path("worktree", wt))
+            .transpose()?
+            .filter(|wt| !wt.is_empty())
+            .map(str::to_string);
         let new_host = new.as_ref().and(w.ctx.client.host.clone());
         if new != worktree || new_host != host {
             store::issues::set_git_worktree(w.c(), new.as_deref(), new_host.as_deref(), id).await?;
@@ -462,6 +485,7 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
     if let Some(p) = req.pr.as_deref() {
         let new = p.map(str::to_string);
         if let Some(url) = &new {
+            llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
             if !(url.starts_with("https://") || url.starts_with("http://")) {
                 return Err(ApiError::validation(format!(
                     "the PR must be a web URL, got {url:?}"
@@ -732,7 +756,7 @@ async fn apply_team(w: &mut Write<'_>, row: &mut IssueRow, team: &str) -> ApiRes
 }
 
 async fn apply_title(w: &mut Write<'_>, row: &IssueRow, title: &str) -> ApiResult<bool> {
-    let title = title.trim();
+    let title = llmtodo_core::single_line("title", title, llmtodo_core::MAX_TITLE)?;
     if title.is_empty() {
         return Err(ApiError::validation("title is empty"));
     }

@@ -30,7 +30,8 @@ pub async fn update(w: &mut Write<'_>, req: UpdateSettings) -> ApiResult<()> {
     // Statuses, teams and the default team are cached per write.
     w.catalog_changed();
     if let Some(v) = &req.workspace_name {
-        db::set_setting(w.c(), "workspace_name", v.trim()).await?;
+        let v = llmtodo_core::single_line("workspace name", v, llmtodo_core::MAX_NAME)?;
+        db::set_setting(w.c(), "workspace_name", v).await?;
     }
     if let Some(v) = &req.default_team {
         let v = v.trim();
