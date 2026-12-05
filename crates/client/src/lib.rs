@@ -919,7 +919,7 @@ impl Connect {
         // `db migrate` or a server that is stopping.
         let mut lost_lock: Option<ErrorDetail> = None;
         let mut respawns = 0;
-        for _ in 0..100 {
+        for tick in 0..100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Some((c, _)) = find_server(&self.data_dir, &self.context).await {
                 return Ok(c);
@@ -932,12 +932,16 @@ impl Connect {
             if lost_lock.is_some() {
                 // The server that holds the lock may fail to start too.
                 // Its error is the one to show (LLM-842).
-                let other = logged_error(&log, log_start, |d| d.code != ErrorCode::Conflict);
+                let other = logged_error(&log, log_start, |d| {
+                    d.code != ErrorCode::Conflict && d.details["start"] == true
+                });
                 if let Some(detail) = other {
                     return Err(start_failure(detail));
                 }
                 // The holder went away without a server: start one again.
-                if respawns < 3 && lock_is_free(&self.data_dir) {
+                // The check takes the lock for a moment, so it runs only
+                // every half second, to rarely race another start.
+                if tick % 10 == 9 && respawns < 3 && lock_is_free(&self.data_dir) {
                     respawns += 1;
                     lost_lock = None;
                     spawned = spawn_server(bin, &self.data_dir)?;
@@ -957,7 +961,10 @@ impl Connect {
             }
         }
         Err(ClientError::Unreachable(match lost_lock {
-            Some(detail) => format!("{}, but it did not answer within 5 seconds", detail.message),
+            Some(_) => format!(
+                "another process holds the data folder, such as a server that does not answer, a stopping server or `llmtodo db migrate`, and no server answered within 5 seconds; see {}",
+                log.display()
+            ),
             None => format!(
                 "started the server, but it did not answer within 5 seconds; see {}",
                 log.display()
@@ -998,14 +1005,23 @@ fn start_failure(detail: ErrorDetail) -> ClientError {
             detail,
         };
     }
-    ClientError::Unreachable(format!("the server stopped at start: {}", detail.message))
+    let message = detail.message;
+    if message.starts_with("the server could not start") {
+        ClientError::Unreachable(message)
+    } else {
+        ClientError::Unreachable(format!("the server stopped at start: {message}"))
+    }
 }
 
 /// Whether the server `pid` logged this error. `server run` puts its pid
 /// in `details.pid`, because every server for a data folder logs to the
-/// same file.
+/// same file. A line with no pid, from an older `llmtodo`, counts as
+/// this server's, as before.
 fn logged_by(detail: &ErrorDetail, pid: u32) -> bool {
-    detail.details["pid"].as_u64() == Some(u64::from(pid))
+    match detail.details["pid"].as_u64() {
+        Some(p) => p == u64::from(pid),
+        None => true,
+    }
 }
 
 /// The last error printed to the log after byte `from` that `accept`
@@ -1319,6 +1335,10 @@ mod tests {
             (ErrorCode::Internal, "mine")
         );
         assert!(database_failure(&log, start, 7).is_none());
+        // A line with no pid, from an older `llmtodo`, counts as anyone's.
+        let old = serde_json::json!({ "error": { "code": "internal", "message": "old" } });
+        let old: ErrorBody = serde_json::from_value(old).unwrap();
+        assert!(logged_by(&old.error, 7));
     }
 
     /// LLM-842: what a started server that exited at once logged decides

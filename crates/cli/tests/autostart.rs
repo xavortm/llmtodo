@@ -75,7 +75,7 @@ fn a_server_that_lost_the_lock_keeps_the_wait() {
     assert_eq!(out.status.code(), Some(7));
     let message = error_message(&out);
     assert!(
-        message.contains("another llmtodo server already runs"),
+        message.contains("another process holds the data folder"),
         "{message}"
     );
 }
@@ -116,4 +116,38 @@ fn a_freed_lock_starts_the_server_again() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stopped.status.success());
+}
+
+/// LLM-842: when the process that holds the lock is a server that fails to
+/// start, the CLI shows that server's error instead of waiting.
+#[test]
+fn the_lock_holders_start_error_ends_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = std::fs::File::create(dir.path().join("server.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let log = dir.path().join("server-stderr.log");
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .unwrap();
+        let line = serde_json::json!({ "error": { "code": "internal",
+            "message": "the server could not start: disk on fire",
+            "details": { "pid": 1, "start": true } } });
+        writeln!(f, "{line}").unwrap();
+        drop(lock);
+    });
+    let started = Instant::now();
+    let out = run(dir.path(), &["team", "list"]);
+    holder.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "it waited it out"
+    );
+    assert_eq!(out.status.code(), Some(7));
+    let message = error_message(&out);
+    assert!(message.contains("disk on fire"), "{message}");
 }

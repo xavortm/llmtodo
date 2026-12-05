@@ -296,13 +296,17 @@ const SQLITE_CORRUPT: i64 = 11;
 /// Adds what to do to an error about a damaged database file: name the
 /// newest backup, or say that there is none.
 fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
+    // Some steps keep only the error's text, so the text counts too.
     let damaged = e.chain().any(|cause| {
         cause
             .downcast_ref::<sqlx::Error>()
             .and_then(sqlx::Error::as_database_error)
             .and_then(|d| d.code())
             .is_some_and(|c| damaged_code(&c))
-    });
+    }) || {
+        let text = format!("{e:#}");
+        text.contains("file is not a database") || text.contains("database disk image is malformed")
+    };
     if !damaged {
         return e;
     }
@@ -558,8 +562,21 @@ fn trim_backups(dir: &Path, reason: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The newest whole backup of any kind, by its modified time, or None when
-/// there is none.
+/// The kinds of whole copies that [`backup`] writes. `db use` and
+/// `db migrate` also set files aside in `backups/`, such as a failed
+/// copy, which are no backups to restore.
+const BACKUP_KINDS: [&str; 7] = [
+    "daily",
+    "manual",
+    "pre-migrate",
+    "pre-import",
+    "pre-pull",
+    "pre-prune",
+    "pre-db-migrate",
+];
+
+/// The newest whole backup that [`backup`] wrote, by its modified time,
+/// or None when there is none.
 pub fn newest_backup(data_dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(data_dir.join("backups"))
         .ok()?
@@ -567,7 +584,10 @@ pub fn newest_backup(data_dir: &Path) -> Option<PathBuf> {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("llmtodo-") && name.ends_with(".db")
+            name.ends_with(".db")
+                && BACKUP_KINDS
+                    .iter()
+                    .any(|k| name.starts_with(&format!("llmtodo-{k}-")))
         })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .max()
@@ -741,6 +761,12 @@ mod tests {
         let new = backups.join("llmtodo-pre-migrate-20261202T000000.000Z.db");
         std::fs::write(&old, b"").unwrap();
         std::fs::write(backups.join("llmtodo-daily-x.db.partial"), b"").unwrap();
+        // A file set aside by `db migrate` is no backup.
+        std::fs::write(
+            backups.join("llmtodo-failed-copy-20261203T000000.000Z.db"),
+            b"",
+        )
+        .unwrap();
         std::fs::write(&new, b"").unwrap();
         let t = std::time::SystemTime::now();
         std::fs::File::options()

@@ -425,9 +425,16 @@ pub fn init_logging(data_dir: &Path) -> tracing_appender::non_blocking::WorkerGu
     guard
 }
 
+/// Marks an error of [`run`] that came before the server answered, as
+/// opposed to one while it served or stopped. A client that waits for a
+/// server it did not start counts only these (LLM-842).
+#[derive(Debug, thiserror::Error)]
+#[error("the server could not start")]
+pub struct StartFailed;
+
 /// Runs until stopped by `/v1/server/stop` or Ctrl-C.
 pub async fn run(config: Config) -> anyhow::Result<()> {
-    let running = start(config).await?;
+    let running = start(config).await.map_err(|e| e.context(StartFailed))?;
     let state = running.state.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
