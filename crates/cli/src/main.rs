@@ -332,6 +332,57 @@ impl App {
     pub fn project(&self, flag: Option<String>) -> Option<String> {
         flag.or_else(|| self.detected.repo.project.clone())
     }
+
+    /// Whether the default project from `.llmtodo.toml` may be used with
+    /// the teams given by `--team` (LLM-870). It may when no team is given,
+    /// when they are the repo's own team, or when the project is in one of
+    /// them. Otherwise a note on stderr says it is left out.
+    pub async fn default_project_fits(&self, c: &llmtodo_client::Client, teams: &[String]) -> bool {
+        let Some(project) = &self.detected.repo.project else {
+            return true;
+        };
+        let own = self.detected.repo.team.as_deref();
+        if teams.is_empty()
+            || teams
+                .iter()
+                .all(|t| own.is_some_and(|o| o.eq_ignore_ascii_case(t)))
+        {
+            return true;
+        }
+        // A project that cannot be read is kept, so the command reports
+        // its own error, such as a typo in the project name.
+        let Ok(p) = c.project(project).await else {
+            return true;
+        };
+        // A project with no teams is open to every team.
+        if p.teams.is_empty() {
+            return true;
+        }
+        let has = |key: &str| p.teams.iter().any(|k| k.eq_ignore_ascii_case(key));
+        // The project is kept only when every given team is one of its
+        // teams (the ticket's rule). A team is looked up only when its key
+        // does not match. One that cannot be read counts as fitting, so the
+        // command reports its own error.
+        let mut outside = Vec::new();
+        for t in teams {
+            if has(t) {
+                continue;
+            }
+            if let Ok(team) = c.team(t).await
+                && !has(&team.key)
+            {
+                outside.push(t.as_str());
+            }
+        }
+        if outside.is_empty() {
+            return true;
+        }
+        ehprintln!(
+            "note: not using project {project}, the default from .llmtodo.toml: it is not in team {}; pass --project to choose one",
+            outside.join(", ")
+        );
+        false
+    }
 }
 
 /// Reads one line of stdin. Text that is not UTF-8 is a usage error, as in
