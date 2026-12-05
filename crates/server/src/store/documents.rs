@@ -107,20 +107,31 @@ pub async fn trashed_with_slug(conn: &mut Conn, project_id: &str, slug: &str) ->
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<DocRow> {
     let r = r.trim();
     // A document slug never holds a `/`, so the last one splits, and a
-    // project name may hold one. The project resolves first, as for
-    // `doc create`, so its slug, ID or name all work (LLM-864).
+    // project name may hold one. A project's slug or ID is unique, trashed
+    // projects included, so it names the project. Only when none matches
+    // is the part read as a name, as `doc create` reads it (LLM-864).
     let row = if let Some((project, slug)) = r.rsplit_once('/') {
-        let p = match crate::store::projects::resolve(conn, project).await {
-            Ok(p) => p,
-            Err(e) if e.code == ErrorCode::NotFound => {
-                return Err(ApiError::not_found("document", r));
-            }
-            Err(e) => return Err(e),
+        let exact: Option<String> = backend::query_scalar(crate::sql!(
+            "SELECT id FROM projects WHERE slug = ? COLLATE NOCASE OR id = ?"
+        ))
+        .bind(project)
+        .bind(project)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let project_id = match exact {
+            Some(id) => id,
+            None => match crate::store::projects::resolve(conn, project).await {
+                Ok(p) => p.id,
+                Err(e) if e.code == ErrorCode::NotFound => {
+                    return Err(ApiError::not_found("document", r));
+                }
+                Err(e) => return Err(e),
+            },
         };
         backend::query_as::<DocRow>(crate::sql!(
             "{D_SELECT} WHERE d.project_id = ? AND d.slug = ? COLLATE NOCASE"
         ))
-        .bind(&p.id)
+        .bind(&project_id)
         .bind(slug)
         .fetch_optional(&mut *conn)
         .await?
