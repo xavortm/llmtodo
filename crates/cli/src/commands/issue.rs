@@ -257,8 +257,9 @@ pub struct QueryArgs {
     pub description: bool,
     #[arg(long)]
     pub updated_after: Option<jiff::Timestamp>,
-    /// Stop after this many issues. All pages are fetched otherwise.
-    #[arg(long)]
+    /// Stop after this many issues, 1 or more. All pages are fetched
+    /// otherwise.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: Option<u32>,
     /// Print only the IDs of every match, as one list, in one request.
     #[arg(long, conflicts_with_all = ["limit", "description"])]
