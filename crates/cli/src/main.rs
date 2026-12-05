@@ -1,5 +1,9 @@
 //! `llmtodo`: the CLI for agents and people, and the server binary.
 
+// `println!` and `eprintln!` panic on a closed pipe, such as `| head`.
+// Write through `output::outln!` and `output::errln!` instead (LLM-839).
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod commands;
 mod context;
 mod output;
@@ -12,7 +16,7 @@ use clap::{Args, Parser, Subcommand};
 use llmtodo_client::ClientError;
 use llmtodo_client::types::ErrorCode;
 
-use crate::output::Out;
+use crate::output::{Out, err, errln};
 
 #[derive(Parser)]
 #[command(
@@ -311,7 +315,7 @@ impl App {
                 "{question} Pass -y to confirm without a prompt."
             )));
         }
-        eprint!("{question} [y/N] ");
+        err!("{question} [y/N] ");
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -389,7 +393,7 @@ fn parse() -> Result<Cli, ExitCode> {
                 .unwrap_or("bad arguments")
                 .trim_start_matches("error: ")
                 .to_string();
-            eprintln!("{}", error_body(ErrorCode::BadRequest, &message));
+            errln!("{}", error_body(ErrorCode::BadRequest, &message));
             Err(ExitCode::from(ErrorCode::BadRequest.exit_code() as u8))
         }
         Err(e) => e.exit(),
@@ -402,6 +406,7 @@ fn main() -> ExitCode {
         Err(code) => return code,
     };
     let out = Out::new(cli.global.json, cli.global.human, cli.global.fields.clone());
+    output::set_json_errors(out.json);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -411,13 +416,13 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if out.json {
-                eprintln!("{}", e.body());
+                errln!("{}", e.body());
             } else {
                 let msg = e.body()["error"]["message"]
                     .as_str()
                     .unwrap_or("error")
                     .to_string();
-                eprintln!("error: {msg}");
+                errln!("error: {msg}");
             }
             ExitCode::from(e.exit_code() as u8)
         }
