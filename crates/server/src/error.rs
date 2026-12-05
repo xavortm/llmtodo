@@ -134,16 +134,107 @@ impl ApiError {
     }
 }
 
+/// The tables with a unique index, each with the entity and the field that
+/// index guards. Checked in order, by the table that starts the index name.
+const UNIQUE_TABLES: &[(&str, &str, &str)] = &[
+    ("saved_views", "view", "name"),
+    ("labels", "label", "name"),
+    ("statuses", "status", "name"),
+    ("projects", "project", "slug"),
+    ("milestones", "milestone", "name"),
+    ("teams", "team", "key"),
+    ("documents", "document", "slug"),
+    ("attachments", "attachment", "url"),
+    ("relations", "relation", "issues"),
+    ("issues", "issue", "key"),
+    ("issue_keys", "issue", "key"),
+    ("actors", "actor", "identity"),
+    ("claims", "claim", "issue"),
+    ("reviews", "review", "round"),
+    ("files", "file", "url"),
+];
+
+/// The entity and the field a unique index guards (LLM-860). Postgres names
+/// the index, such as `labels_name` or `projects_slug_key`. SQLite names it
+/// in the message: `UNIQUE constraint failed: index 'labels_name'`, or the
+/// columns, as in `statuses.team_id, statuses.name`.
+fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> (&'static str, &'static str) {
+    let target = match db.constraint() {
+        Some(c) => c.to_string(),
+        None => {
+            let m = db.message();
+            let rest = m.split_once("constraint failed: ").map_or(m, |(_, r)| r);
+            rest.strip_prefix("index '")
+                .map_or(rest, |r| r.trim_end_matches('\''))
+                .to_string()
+        }
+    };
+    let found = UNIQUE_TABLES.iter().find(|(table, ..)| {
+        target
+            .strip_prefix(table)
+            .is_some_and(|r| r.is_empty() || r.starts_with(['_', '.']))
+    });
+    match found {
+        Some((_, entity, _)) if target.contains("linear_id") => (entity, "linear_id"),
+        Some((_, entity, field)) => (entity, field),
+        None => ("record", "value"),
+    }
+}
+
+impl ApiError {
+    /// A write that a unique index refused. The message names the entity and
+    /// the field, never the database's own text, so it reads the same on
+    /// both backends. [`OnDuplicate::on_duplicate`] names the value too.
+    fn duplicate((entity, field): (&str, &str)) -> Self {
+        let article = if entity.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
+        ApiError::conflict(format!(
+            "{article} {entity} with that {field} already exists"
+        ))
+        .with_details(serde_json::json!({
+            "reason": "duplicate",
+            "entity": entity,
+            "field": field,
+        }))
+    }
+
+    /// The write clashed with a unique index.
+    pub fn is_duplicate(&self) -> bool {
+        self.code == ErrorCode::Conflict && self.details["reason"] == "duplicate"
+    }
+}
+
+/// Names the clashing value in a unique-index error, such as `a label named
+/// "bug" already exists in group Kind`. Other errors pass through.
+pub trait OnDuplicate<T> {
+    fn on_duplicate(self, value: &str, message: impl FnOnce() -> String) -> ApiResult<T>;
+}
+
+impl<T> OnDuplicate<T> for ApiResult<T> {
+    fn on_duplicate(self, value: &str, message: impl FnOnce() -> String) -> ApiResult<T> {
+        self.map_err(|mut e| {
+            if e.is_duplicate() {
+                e.message = message();
+                e.details["value"] = value.into();
+            }
+            e
+        })
+    }
+}
+
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         if let Some(reason) = lost_database(&e) {
             return ApiError::database_unreachable(reason);
         }
         if let sqlx::Error::Database(db) = &e {
-            let msg = db.message();
-            if msg.contains("UNIQUE constraint failed") {
-                return ApiError::conflict(format!("already exists: {msg}"));
+            if db.kind() == sqlx::error::ErrorKind::UniqueViolation {
+                return ApiError::duplicate(duplicate_target(db.as_ref()));
             }
+            let msg = db.message();
             if msg.contains("FOREIGN KEY constraint failed") {
                 return ApiError::validation(format!("still in use or missing a reference: {msg}"));
             }
