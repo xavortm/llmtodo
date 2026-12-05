@@ -316,7 +316,7 @@ Ask the owner a question. It goes into the `+++ Owner questions` section, and th
 - `<key>`
 - `<question>`: The question, on one line
 - `-o, --option <options>` (repeatable): `a=Fork` or just `Fork`. Letters go a, b, c ... when left out
-- `--context <context>`: Background for the owner, in Markdown. Outside a code fence, no line may be a `### Q<n>.` heading, an answer line (`**Answer:**` or `Answer:`), an option line (`- a)`, `- a.`, `* a)` or `* a.`) or a `+++` line
+- `--context <context>`: Background for the owner, in Markdown. Outside a code fence, no line may be a `### Q<n>.` heading, an answer line (`**Answer:**` or `Answer:`), an option line (`- a)`, `- a.`, `* a)` or `* a.`) or a `+++` or `+++ Title` line. A code fence left open or a lone carriage return fails too
 
 ### `llmtodo issue answer`
 
@@ -324,7 +324,7 @@ Answer an owner question, such as `issue answer LLM-12 Q1 b`. A single option le
 
 - `<key>`
 - `<id>`: `Q1`, or just `1`
-- `<answer>`: The answer. It may run over several lines, but no line may start a new question or hold a `+++` line. An empty answer fails: `issue undo-answer` opens an answered question again
+- `<answer>`: The answer. It may run over several lines, but outside a code fence no line may be a `### Q<n>.` heading or a `+++` or `+++ Title` line, no code fence may stay open, and no line may end in a lone carriage return. An empty answer fails: `issue undo-answer` opens an answered question again
 
 ### `llmtodo issue undo-answer`
 

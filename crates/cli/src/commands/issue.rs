@@ -105,7 +105,8 @@ pub enum IssueCmd {
         /// Background for the owner, in Markdown. Outside a code fence, no
         /// line may be a `### Q<n>.` heading, an answer line (`**Answer:**` or
         /// `Answer:`), an option line (`- a)`, `- a.`, `* a)` or `* a.`) or a
-        /// `+++` line.
+        /// `+++` or `+++ Title` line. A code fence left open or a lone
+        /// carriage return fails too.
         #[arg(long)]
         context: Option<String>,
     },
@@ -116,9 +117,11 @@ pub enum IssueCmd {
         key: String,
         /// `Q1`, or just `1`.
         id: String,
-        /// The answer. It may run over several lines, but no line may start
-        /// a new question or hold a `+++` line. An empty answer fails: `issue
-        /// undo-answer` opens an answered question again.
+        /// The answer. It may run over several lines, but outside a code
+        /// fence no line may be a `### Q<n>.` heading or a `+++` or `+++
+        /// Title` line, no code fence may stay open, and no line may end in a
+        /// lone carriage return. An empty answer fails: `issue undo-answer`
+        /// opens an answered question again.
         answer: String,
     },
     /// Take back an answer: the question opens again and the issue waits on

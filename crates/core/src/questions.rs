@@ -358,7 +358,7 @@ pub fn validate_options(options: &[QuestionOption]) -> Result<(), PatchError> {
                 o.letter
             )));
         }
-        if o.text.trim().is_empty() || o.text.contains('\n') {
+        if o.text.trim().is_empty() || o.text.contains(['\n', '\r']) {
             return Err(PatchError::Question(format!(
                 "option {:?} needs one line of text",
                 o.letter
@@ -379,7 +379,7 @@ pub fn ask(
     options: &[QuestionOption],
 ) -> Result<(String, String), PatchError> {
     let text = text.trim();
-    if text.is_empty() || text.contains('\n') {
+    if text.is_empty() || text.contains(['\n', '\r']) {
         return Err(PatchError::Question(
             "the question needs one line of text".into(),
         ));
@@ -828,5 +828,11 @@ mod tests {
     fn a_broken_description_is_blamed_not_the_context() {
         let m = structure_err(ask("Notes:\n```\nsome code", "Ship?", "", &[]));
         assert!(m.contains("leaves a code fence open"), "{m}");
+    }
+
+    #[test]
+    fn a_carriage_return_in_the_question_or_an_option_is_refused() {
+        assert!(ask(DOC, "Ship?\r**Answer:** yes", "", &[]).is_err());
+        assert!(ask(DOC, "Ship?", "", &opts(&[('a', "x\ry"), ('b', "z")])).is_err());
     }
 }
