@@ -5549,8 +5549,10 @@ async fn query_and_view_filters_are_checked() {
     assert_eq!(s, 200);
     let (s, _) = q(json!({ "teams": ["ABC", "XYZ"], "statuses": ["Parked"] })).await;
     assert_eq!(s, 200);
-    let (s, v) = q(json!({ "teams": ["ABC"], "statuses": ["Parked"] })).await;
-    assert_eq!(s, 404, "{v}");
+    // The app sends every team's names for a status type with one team.
+    let (s, v) = q(json!({ "teams": ["ABC"], "statuses": ["Todo", "Parked"] })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
 
     let (s, v) = q(json!({ "limit": 0 })).await;
     assert_eq!(
@@ -5614,6 +5616,54 @@ async fn query_and_view_filters_are_checked() {
     assert_eq!(code, "not_found");
     // The view is unchanged and still runs.
     let (s, v) = q(json!({ "view": "Mine" })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    // A status renamed after the view was saved does not break it.
+    let parked = t.ok(&o, "GET", "/v1/teams/XYZ", json!(null)).await["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Parked")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.ok(
+        &o,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Parked", "query": { "statuses": ["Parked"] } }),
+    )
+    .await;
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/statuses/{parked}"),
+        json!({ "name": "On hold" }),
+    )
+    .await;
+    let (s, v) = q(json!({ "view": "Parked" })).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            "/v1/issues/query/ids",
+            json!({ "view": "Parked" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    // An ID with spaces around it matches as the ID does.
+    let todo = t.ok(&o, "GET", "/v1/teams/ABC", json!(null)).await["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Todo")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, v) = q(json!({ "statuses": [format!(" {todo} ")] })).await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     t.stop().await;

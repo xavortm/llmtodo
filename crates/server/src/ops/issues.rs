@@ -26,6 +26,7 @@ use crate::store::{self, activity, actors, deps, issue_detail, labels, projects,
 /// trips after its filters resolve (LLM-651).
 pub async fn query(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Page<Issue>> {
     let ((q, found), lookup) = issues::Lookup::beside(c, async |c: &mut Conn| {
+        issues::check_request(c, &q).await?;
         let q = with_view(c, q).await?;
         let found = issues::query(c, actor, &q).await?;
         Ok((q, found))
@@ -46,6 +47,7 @@ pub async fn query(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Page
 /// The IDs of every issue a query matches, with no paging. The app keeps a
 /// saved view exact with it, and reads no full issues to do so.
 pub async fn query_ids(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Vec<IssueId>> {
+    issues::check_request(c, &q).await?;
     let q = with_view(c, q).await?;
     let ids = issues::query_ids(c, actor, &q).await?;
     Ok(ids.iter().map(|id| crate::db::parse_uuid(id)).collect())
