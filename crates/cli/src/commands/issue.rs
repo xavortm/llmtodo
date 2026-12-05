@@ -398,15 +398,21 @@ pub struct CreateArgs {
 /// A timestamp, or a plain date as the start of that day in UTC (LLM-871).
 pub fn time_or_date(s: &str) -> Result<jiff::Timestamp, String> {
     let s = s.trim();
-    if let Ok(t) = s.parse::<jiff::Timestamp>() {
-        return Ok(t);
-    }
-    s.parse::<jiff::civil::Date>()
-        .ok()
+    let time_err = match s.parse::<jiff::Timestamp>() {
+        Ok(t) => return Ok(t),
+        Err(e) => e,
+    };
+    // Only a bare date: jiff's date parser also takes a full date and time
+    // with no offset, and would drop the time.
+    let bare = s.len() == 10 && !s.contains(['T', 't', ' ']);
+    bare.then(|| s.parse::<jiff::civil::Date>().ok())
+        .flatten()
         .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC).ok())
         .map(|z| z.timestamp())
         .ok_or_else(|| {
-            format!("{s:?} is not a date such as 2026-12-01 or a time such as 2026-12-01T09:30:00Z")
+            format!(
+                "{s:?} is not a date such as 2026-12-01 or a time such as 2026-12-01T09:30:00Z ({time_err})"
+            )
         })
 }
 
@@ -1202,5 +1208,8 @@ mod tests {
         let t = super::time_or_date("2099-01-01T09:30:00Z").unwrap();
         assert_eq!(t.to_string(), "2099-01-01T09:30:00Z");
         assert!(super::time_or_date("tomorrow").is_err());
+        // A time with no offset is refused, not cut to its date.
+        let e = super::time_or_date("2026-12-01T18:00:00").unwrap_err();
+        assert!(e.contains("offset"), "{e}");
     }
 }

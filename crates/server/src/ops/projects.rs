@@ -153,7 +153,8 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
     if slug.is_empty() {
         // Without --slug, the slug comes from the name (LLM-871).
         return Err(ApiError::validation(match req.slug {
-            Some(_) => "project slug is empty".to_string(),
+            Some(s) if s.trim().is_empty() => "project slug is empty".to_string(),
+            Some(s) => format!("project slug {s:?} has no letters or digits"),
             None => format!(
                 "project name {name:?} has no letters or digits to make a slug from; pass a slug (`--slug` in the CLI)"
             ),
