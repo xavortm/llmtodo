@@ -241,11 +241,16 @@ pub async fn restore_released(
     if steps.is_empty() {
         return Ok(false);
     }
-    for pair in steps.windows(2) {
-        for from in &pair[0] {
-            for to in &pair[1] {
-                if deps::blocks_path(w.c(), to, from).await?.is_some() {
-                    return Ok(false);
+    // The order makes each task block every task of a later step, so it
+    // closes a cycle exactly when another relation already leads from a
+    // later step back to an earlier one.
+    for (i, earlier) in steps.iter().enumerate() {
+        for later in &steps[i + 1..] {
+            for from in earlier {
+                for to in later {
+                    if deps::blocks_path(w.c(), to, from).await?.is_some() {
+                        return Ok(false);
+                    }
                 }
             }
         }

@@ -6631,6 +6631,35 @@ async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
         .await;
     assert_eq!(parent_of(&get(x.clone()).await), json!(q));
     assert!(get(x.clone()).await["order_step"].is_null());
+    // A three-step order whose ends another relation now joins backwards.
+    let r = t.issue("R", json!({})).await;
+    let ks: Vec<String> = {
+        let mut v = Vec::new();
+        for name in ["R1", "R2", "R3"] {
+            v.push(t.issue(name, json!({ "parent": r })).await);
+        }
+        v
+    };
+    t.ok(
+        &o,
+        "PUT",
+        &format!("/v1/issues/{r}/order"),
+        json!({ "steps": [[ks[0].clone()], [ks[1].clone()], [ks[2].clone()]] }),
+    )
+    .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{r}"), json!({}))
+        .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{}/relations", ks[2]),
+        json!({ "type": "blocks", "issue": ks[0] }),
+    )
+    .await;
+    t.ok(&o, "POST", &format!("/v1/issues/{r}/restore"), json!({}))
+        .await;
+    assert_eq!(parent_of(&get(ks[1].clone()).await), json!(r));
+    assert!(get(ks[1].clone()).await["order_step"].is_null());
     t.stop().await;
 }
 

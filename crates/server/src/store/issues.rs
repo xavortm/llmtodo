@@ -1863,23 +1863,6 @@ pub async fn last_event_seq(c: &mut Conn, id: &str, field: &str) -> ApiResult<Op
     .await?)
 }
 
-/// An issue's last parent change: the old and new value, as JSON text, and
-/// its `seq`.
-pub async fn last_parent_change(
-    c: &mut Conn,
-    id: &str,
-) -> ApiResult<Option<(Option<String>, Option<String>, i64)>> {
-    Ok(backend::query_as(
-        "SELECT old, new, seq FROM activity
-         WHERE issue_id = ? AND entity_id = ? AND field = 'parent'
-         ORDER BY seq DESC LIMIT 1",
-    )
-    .bind(id)
-    .bind(id)
-    .fetch_optional(&mut *c)
-    .await?)
-}
-
 /// An issue's last order change: the old and new value, as JSON text, and
 /// its `seq`.
 pub async fn last_order_change(
