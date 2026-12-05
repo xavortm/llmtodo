@@ -283,10 +283,13 @@ async fn start_locked(config: Config, data_dir: PathBuf, lock: File) -> anyhow::
         version: VERSION.to_string(),
         started_at: state.started_at,
     };
-    std::fs::write(
-        server_json_path(&data_dir),
-        serde_json::to_vec_pretty(&info)?,
-    )?;
+    let info = serde_json::to_vec_pretty(&info)?;
+    std::fs::write(server_json_path(&data_dir), &info)?;
+    // The lock file holds the same record, so a client finds this server
+    // even when `server.json` is lost or damaged (LLM-841). Only this
+    // server writes the file while it holds the lock.
+    write_lock_info(&lock, &info)
+        .with_context(|| format!("write {}", data_dir.join("server.lock").display()))?;
     tracing::info!(%addr, data_dir = %data_dir.display(), "llmtodo server listening");
 
     let app = routes::router(state.clone());
@@ -340,6 +343,16 @@ async fn start_locked(config: Config, data_dir: PathBuf, lock: File) -> anyhow::
 #[error("another llmtodo server already runs on {}; see {}", .data_dir.display(), server_json_path(.data_dir).display())]
 pub struct AlreadyRunning {
     pub data_dir: PathBuf,
+}
+
+/// Replaces the lock file's text with `info`, the server's record.
+fn write_lock_info(lock: &File, info: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    let mut f = lock;
+    f.set_len(0)?;
+    f.seek(std::io::SeekFrom::Start(0))?;
+    f.write_all(info)?;
+    f.flush()
 }
 
 /// Takes the server lock, or fails at once when another server holds it.
