@@ -1533,6 +1533,13 @@ async fn non_finite_estimates_and_prices_are_refused() {
             );
         }
     }
+    // A finite input whose default cache price overflows.
+    let out = t
+        .bare_cmd("s1", &["settings", "set", "--model-price=x=1e308,1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // `cmd` gives new issues an estimate of $1.50.
     let v = t.json("s1", &["issue", "view", "LLM-1"]);
     assert_eq!(v["estimate_cost_usd"], 1.5, "the estimate is unchanged");
     t.stop().await;
