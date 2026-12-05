@@ -237,6 +237,7 @@ pub fn clean_context(client: &mut ClientContext) {
             *v = None;
         }
     };
+    let had_host = client.host.is_some();
     keep(&mut client.branch, &|s| {
         single_line("branch", s, MAX_BRANCH).is_ok()
     });
@@ -253,9 +254,9 @@ pub fn clean_context(client: &mut ClientContext) {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
     }
-    // A worktree names a folder on the host. Without the host the app
-    // would take it for a local folder.
-    if client.host.is_none() {
+    // A worktree names a folder on the host. When the host was dropped, the
+    // app would take the worktree for a local folder, so it goes too.
+    if had_host && client.host.is_none() {
         client.worktree = None;
     }
 }
