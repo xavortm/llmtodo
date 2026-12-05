@@ -102,7 +102,9 @@ pub enum IssueCmd {
         /// `a=Fork` or just `Fork`. Letters go a, b, c ... when left out.
         #[arg(long = "option", short = 'o')]
         options: Vec<String>,
-        /// Background for the owner, in Markdown.
+        /// Background for the owner, in Markdown. Outside a code fence, no
+        /// line may be a `### Q<n>.` heading, an `**Answer:**` line, a `- a)`
+        /// option or a `+++` line.
         #[arg(long)]
         context: Option<String>,
     },
@@ -113,7 +115,9 @@ pub enum IssueCmd {
         key: String,
         /// `Q1`, or just `1`.
         id: String,
-        /// The answer. An empty string opens the question again.
+        /// The answer. It may run over several lines, but no line may start
+        /// a new question or hold a `+++` line. An empty answer fails: `issue
+        /// undo-answer` opens an answered question again.
         answer: String,
     },
     /// Take back an answer: the question opens again and the issue waits on

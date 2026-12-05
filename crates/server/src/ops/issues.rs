@@ -292,6 +292,18 @@ pub async fn create(
 }
 
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateIssue) -> ApiResult<String> {
+    // LLM-845: an empty answer would open the question again with none of
+    // the checks of `undo-answer`, which owns that step.
+    let empty_answer = req
+        .description
+        .patches
+        .iter()
+        .any(|p| matches!(p, Patch::AnswerQuestion { answer, .. } if answer.trim().is_empty()));
+    if empty_answer {
+        return Err(ApiError::validation(
+            "an answer needs text. To open an answered question again, run `llmtodo issue undo-answer`",
+        ));
+    }
     // An offline change to an issue trashed meanwhile still applies, so the
     // trash keeps it (LLM-471).
     let row = if crate::offline::replaying() {

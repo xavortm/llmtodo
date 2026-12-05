@@ -194,7 +194,8 @@ pub enum Patch {
         options: Vec<crate::questions::QuestionOption>,
     },
     /// Write the answer to one question, such as `Q1`. A single option
-    /// letter expands to the option. An empty answer opens it again.
+    /// letter expands to the option. An empty answer opens it again, but
+    /// the update route refuses one: only `undo-answer` opens a question.
     AnswerQuestion { id: String, answer: String },
 }
 

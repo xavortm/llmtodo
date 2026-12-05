@@ -27,7 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::markdown::{PatchError, Section, SectionKind, sections};
+use crate::markdown::{PatchError, Section, SectionKind, check_inner_text, sections};
 
 /// The title of the questions section.
 pub const QUESTIONS_SECTION: &str = "Owner questions";
@@ -247,6 +247,48 @@ pub fn open_questions(src: &str) -> Vec<Question> {
         .collect()
 }
 
+/// What a line of a question's context would do to the section, if
+/// anything (LLM-845).
+fn context_mark(line: &str) -> Option<&'static str> {
+    if question_heading(line).is_some() {
+        Some("would start a new question")
+    } else if answer_line(line).is_some() {
+        Some("would mark the question as answered")
+    } else if option_line(line).is_some() {
+        Some("would read as an option of the question")
+    } else {
+        None
+    }
+}
+
+/// What a line of an answer would do to the section, if anything. The
+/// answer runs to the next question, so only a question heading ends it.
+fn answer_mark(line: &str) -> Option<&'static str> {
+    question_heading(line).map(|_| "would start a new question")
+}
+
+/// The parts of a question that the section's structure decides: its
+/// number, options and whether it has an answer.
+fn shape(q: &Question) -> (u32, Vec<char>, bool) {
+    (
+        q.number,
+        q.options.iter().map(|o| o.letter).collect(),
+        q.answer.is_some(),
+    )
+}
+
+/// Checks that a write changed the questions only as it meant to. The line
+/// checks catch the usual cases with a clear message. This catches the rest,
+/// such as a code fence that the question parser reads another way.
+fn check_shapes(what: &str, before: &[Question], after: &[Question]) -> Result<(), PatchError> {
+    if before.len() == after.len() && before.iter().zip(after).all(|(b, a)| shape(b) == shape(a)) {
+        return Ok(());
+    }
+    Err(PatchError::Structure(format!(
+        "{what} would change the other questions of the \"+++ {QUESTIONS_SECTION}\" section. Put Markdown structure in a closed code fence, or reword it"
+    )))
+}
+
 fn question_block(number: u32, text: &str, context: &str, options: &[QuestionOption]) -> String {
     let mut b = format!("### Q{number}. {}\n", text.trim());
     if !context.trim().is_empty() {
@@ -314,6 +356,27 @@ pub fn ask(
         ));
     }
     validate_options(options)?;
+    check_inner_text("the context", context, context_mark)?;
+    let (out, id) = add_question(src, text, context, options)?;
+    let mut expected = questions(src);
+    expected.push(Question {
+        id: id.clone(),
+        number: parse_id(&id).unwrap_or_default(),
+        text: text.to_string(),
+        context: String::new(),
+        options: options.to_vec(),
+        answer: None,
+    });
+    check_shapes("the context", &expected, &questions(&out))?;
+    Ok((out, id))
+}
+
+fn add_question(
+    src: &str,
+    text: &str,
+    context: &str,
+    options: &[QuestionOption],
+) -> Result<(String, String), PatchError> {
     match questions_section(src)? {
         None => {
             let block = question_block(1, text, context, options);
@@ -333,8 +396,14 @@ pub fn ask(
                 + 1;
             let block = question_block(n, text, context, options);
             let before = src[s.body_start..s.body_end].trim_end();
-            let mut body = before.to_string();
-            if !body.is_empty() {
+            // The opening line may end the text with no newline.
+            let mut body = if s.body_start == src.len() && !src.ends_with('\n') {
+                "\n".to_string()
+            } else {
+                String::new()
+            };
+            body.push_str(before);
+            if !before.is_empty() {
                 body.push_str("\n\n");
             }
             body.push_str(&block);
@@ -375,7 +444,24 @@ pub fn find(src: &str, id: &str) -> Result<Question, PatchError> {
 /// a single option letter expands to `b) Option text`. Any other text is
 /// kept as written, so the owner can answer outside the options. An empty
 /// answer opens the question again.
+///
+/// The answer may run over several lines, but no line may start a new
+/// question or end the section (LLM-845).
 pub fn answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
+    check_inner_text("the answer", answer, answer_mark)?;
+    let out = write_answer(src, id, answer)?;
+    let mut expected = questions(src);
+    if let Some(number) = parse_id(id)
+        && let Some(q) = expected.iter_mut().find(|q| q.number == number)
+    {
+        let text = q.answer_text(answer);
+        q.answer = (!text.is_empty()).then_some(text);
+    }
+    check_shapes("the answer", &expected, &questions(&out))?;
+    Ok(out)
+}
+
+fn write_answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
     let Some(number) = parse_id(id) else {
         return Err(PatchError::Question(format!(
             "{id:?} is not a question ID such as Q1"
@@ -572,5 +658,81 @@ mod tests {
         assert_eq!(q.options.len(), 2);
         assert!(q.context.contains("not an option"));
         assert_eq!(q.answer, None);
+    }
+
+    fn structure_err<T: std::fmt::Debug>(r: Result<T, PatchError>) -> String {
+        match r {
+            Err(PatchError::Structure(m)) => m,
+            other => panic!("expected a structure error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_cannot_answer_or_add_questions() {
+        // LLM-845: the repro from the ticket.
+        let m = structure_err(ask(
+            "",
+            "Free text?",
+            "ctx\n**Answer:** injected\n### Q5. phantom",
+            &[],
+        ));
+        assert!(
+            m.contains("line 2 `**Answer:** injected` would mark"),
+            "{m}"
+        );
+        for (context, why) in [
+            ("### Q5. phantom", "would start a new question"),
+            ("Answer: yes", "would mark the question as answered"),
+            ("- a) sneaky", "would read as an option"),
+            ("+++", "would close the section early"),
+            ("```\nopen fence", "never closes it"),
+        ] {
+            let m = structure_err(ask(DOC, "Q?", context, &[]));
+            assert!(m.contains(why), "{context:?}: {m}");
+        }
+        // Structure inside a closed fence is kept as context.
+        let (out, id) = ask(DOC, "Q?", "```md\n### Q9. x\n**Answer:** y\n```", &[]).unwrap();
+        let q = find(&out, &id).unwrap();
+        assert!(q.is_open());
+        assert_eq!(questions(&out).len(), 3);
+    }
+
+    #[test]
+    fn answer_cannot_add_questions_or_end_the_section() {
+        let m = structure_err(answer(DOC, "Q1", "yes\n### Q2. injected"));
+        assert!(
+            m.contains("line 2 `### Q2. injected` would start a new question"),
+            "{m}"
+        );
+        let m = structure_err(answer(DOC, "Q1", "yes\n+++\n+++ Review"));
+        assert!(m.contains("would close the section early"), "{m}");
+        let m = structure_err(answer(DOC, "Q1", "see\n```\ncode"));
+        assert!(m.contains("never closes it"), "{m}");
+        // A multi-line answer that keeps the structure is fine, and so is an
+        // `**Answer:**` line inside it.
+        let out = answer(DOC, "Q1", "Fixed.\n\n- a) is slower\n**Answer:** b").unwrap();
+        let qs = questions(&out);
+        assert_eq!(qs.len(), 2);
+        assert!(qs[0].answer.as_deref().unwrap().starts_with("Fixed."));
+        assert_eq!(qs[1].answer.as_deref(), Some("llmtodo"));
+    }
+
+    #[test]
+    fn a_fence_the_question_parser_reads_differently_is_caught() {
+        // Core's fence scan sees one closed fence; the question parser
+        // toggles on each fence line and would hide Q2. The line check
+        // reads fences as every reader does, so it names the open fence.
+        let m = structure_err(answer(DOC, "Q1", "x\n```\n~~~\n```"));
+        assert!(m.contains("never closes it"), "{m}");
+    }
+
+    #[test]
+    fn ask_after_a_last_line_section_opener() {
+        let (out, id) = ask("x\n+++ Owner questions", "Ship?", "", &[]).unwrap();
+        assert_eq!(id, "Q1");
+        assert_eq!(
+            out,
+            "x\n+++ Owner questions\n### Q1. Ship?\n\n**Answer:**\n+++\n"
+        );
     }
 }

@@ -312,6 +312,8 @@ Optional context.
 
 Each question starts with a `### Q<n>.` heading. `- a)` lines are options. The answer runs from `**Answer:**` to the next question, and an empty answer means the question is open.
 
+Context and answers cannot change this structure. Outside a code fence, the server refuses, with exit code 6, a context line that is a `### Q<n>.` heading, an `**Answer:**` line or a `- a)` option, and an answer line that is a `### Q<n>.` heading. A `+++` line or an open code fence is refused in both. An empty answer is refused too. Use `issue undo-answer` to open a question again.
+
 ## Give a new project an icon
 
 Every project gets a Lucide icon, and the agent picks it. The app draws it in the sidebar and the title bar. Do this when you create a project, or run `llmtodo init --create`:

@@ -316,7 +316,7 @@ Ask the owner a question. It goes into the `+++ Owner questions` section, and th
 - `<key>`
 - `<question>`: The question, on one line
 - `-o, --option <options>` (repeatable): `a=Fork` or just `Fork`. Letters go a, b, c ... when left out
-- `--context <context>`: Background for the owner, in Markdown
+- `--context <context>`: Background for the owner, in Markdown. Outside a code fence, no line may be a `### Q<n>.` heading, an `**Answer:**` line, a `- a)` option or a `+++` line
 
 ### `llmtodo issue answer`
 
@@ -324,7 +324,7 @@ Answer an owner question, such as `issue answer LLM-12 Q1 b`. A single option le
 
 - `<key>`
 - `<id>`: `Q1`, or just `1`
-- `<answer>`: The answer. An empty string opens the question again
+- `<answer>`: The answer. It may run over several lines, but no line may start a new question or hold a `+++` line. An empty answer fails: `issue undo-answer` opens an answered question again
 
 ### `llmtodo issue undo-answer`
 
