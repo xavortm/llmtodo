@@ -244,6 +244,17 @@ pub fn check_inner_text(
         .flatten()
         .min();
     for (n, l) in ls.iter().enumerate() {
+        // CommonMark opens no fence on a backtick line whose info string
+        // holds a backtick, so a renderer would read its fence another way.
+        let t = l.text.trim_start();
+        let run = t.bytes().take_while(|b| *b == b'`').count();
+        if run >= 3 && t[run..].contains('`') {
+            return Err(PatchError::Structure(format!(
+                "{what} line {} `{}` is not a code fence for a Markdown renderer, because the text after the backticks holds a backtick. Remove that backtick",
+                n + 1,
+                t.trim_end()
+            )));
+        }
         if l.in_fence && app[n] && toggle[n] {
             continue;
         }
@@ -355,7 +366,7 @@ pub fn apply_patch(src: &str, patch: &Patch) -> Result<String, PatchError> {
             match find_one(src, section, Some(SectionKind::Collapsible)) {
                 Ok(s) => Ok(splice(src, &s, body)),
                 Err(PatchError::MatchCount { count: 0, .. }) => {
-                    check_section_title(section)?;
+                    check_section_title(section.trim())?;
                     let mut out = src.trim_end().to_string();
                     if !out.is_empty() {
                         out.push_str("\n\n");
@@ -690,7 +701,7 @@ mod tests {
 
     #[test]
     fn section_name_with_a_line_break_is_refused() {
-        for name in ["evil\n+++\n+++ Review", "a +++ b", "x\r"] {
+        for name in ["evil\n+++\n+++ Review", "a +++ b", "a\rb"] {
             let m = structure_err(apply_patch(
                 DOC,
                 &Patch::UpsertCollapsible {
@@ -817,5 +828,30 @@ mod tests {
                 "{body:?}: {m}"
             );
         }
+    }
+
+    #[test]
+    fn a_backtick_in_a_fence_info_string_is_refused() {
+        let m = structure_err(apply_patch(
+            DOC,
+            &Patch::UpsertCollapsible {
+                section: "Notes".into(),
+                body: "```x`y\n+++\n```".into(),
+            },
+        ));
+        assert!(m.contains("is not a code fence"), "{m}");
+    }
+
+    #[test]
+    fn a_new_section_name_is_trimmed_before_the_check() {
+        let out = apply_patch(
+            "Body.",
+            &Patch::UpsertCollapsible {
+                section: "Agent notes\n".into(),
+                body: "hi".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "Body.\n\n+++ Agent notes\nhi\n+++\n");
     }
 }
