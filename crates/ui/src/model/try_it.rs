@@ -483,6 +483,18 @@ mod tests {
         assert_eq!(args[4], "/tmp/run");
     }
 
+    /// A shell loop that waits until `gate` exists. It also ends when the
+    /// test's temporary folder is gone, as after a failed test, or after 30
+    /// seconds, as after a killed one, so a stand-in script never loops on.
+    fn wait_for_gate(gate: &Path) -> String {
+        let dir = gate.parent().unwrap();
+        format!(
+            "i=0\nwhile [ ! -f '{}' ] && [ -d '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n",
+            gate.display(),
+            dir.display()
+        )
+    }
+
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let start = Instant::now();
         while !done() {
@@ -498,12 +510,17 @@ mod tests {
     fn a_run_starts_opens_and_cleans_up_its_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let gate = tmp.path().join("quit");
-        // Stands in for scripts/preview: it writes into TMPDIR, says the
-        // app is open, and waits until the test lets the app quit.
+        let told = tmp.path().join("folder");
+        // Stands in for scripts/preview: it writes into TMPDIR, tells the
+        // test which folder that is, says the app is open, and waits until
+        // the test lets the app quit. The test reads its own run's folder
+        // from the script, because the shared parent folder can hold
+        // folders that earlier runs left behind (LLM-819).
         let script = format!(
             "#!/bin/sh\necho \"$LLMTODO_PREVIEW_TICKET $LLMTODO_PREVIEW_APP\" > \"$TMPDIR/seen\"\n\
-             echo PREVIEW_DATA=$TMPDIR/x\nwhile [ ! -f '{}' ]; do sleep 0.05; done\necho PREVIEW_EXIT=0\n",
-            gate.display()
+             printf '%s' \"$TMPDIR\" > '{}'\necho PREVIEW_DATA=$TMPDIR/x\n{}echo PREVIEW_EXIT=0\n",
+            told.display(),
+            wait_for_gate(&gate)
         );
         let app = checkout(tmp.path(), "LLM-3", &script);
         let launch = check("LLM-3", &build(&app, false, None), None).unwrap();
@@ -513,20 +530,19 @@ mod tests {
         wait_for("running", || {
             previews.state("LLM-3") == Some(RunState::Running)
         });
-        let folders = || {
-            std::fs::read_dir(std::env::temp_dir().join("llmtodo-try-it"))
-                .map(|d| {
-                    d.filter_map(Result::ok)
-                        .filter(|e| e.file_name().to_string_lossy().starts_with("LLM-3-"))
-                        .map(|e| e.path())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        let mine = folders();
-        let seen: Vec<_> = mine.iter().filter(|f| f.join("seen").is_file()).collect();
-        assert_eq!(seen.len(), 1, "{mine:?}");
-        let folder = seen[0].clone();
+        let folder = PathBuf::from(std::fs::read_to_string(&told).unwrap());
+        assert_eq!(
+            folder.parent(),
+            Some(std::env::temp_dir().join("llmtodo-try-it").as_path())
+        );
+        assert!(
+            folder
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("LLM-3-"),
+            "{folder:?}"
+        );
         let text = std::fs::read_to_string(folder.join("seen")).unwrap();
         assert!(text.starts_with("LLM-3 exec '"), "{text}");
         std::fs::write(&gate, "").unwrap();
@@ -557,10 +573,7 @@ mod tests {
     fn a_second_click_while_starting_does_not_start_another() {
         let tmp = tempfile::tempdir().unwrap();
         let gate = tmp.path().join("go");
-        let script = format!(
-            "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.05; done\n",
-            gate.display()
-        );
+        let script = format!("#!/bin/sh\n{}", wait_for_gate(&gate));
         let app = checkout(tmp.path(), "LLM-5", &script);
         let launch = check("LLM-5", &build(&app, false, None), None).unwrap();
         let previews = Previews::default();
