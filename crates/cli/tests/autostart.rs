@@ -50,12 +50,9 @@ fn an_empty_database_with_backups_is_refused() {
         String::from_utf8_lossy(&out.stderr)
     );
     stop_and_wait(dir.path());
-    let backup = std::fs::read_dir(dir.path().join("backups"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    // A daily backup can follow the manual one under load. The server names
+    // the newest.
+    let backup = llmtodo_server::db::newest_backup(dir.path()).unwrap();
     std::fs::write(dir.path().join("llmtodo.db"), b"").unwrap();
 
     let out = run(dir.path(), &["team", "list"]);

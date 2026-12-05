@@ -295,7 +295,7 @@ pub fn refuse_empty(data_dir: &Path) -> anyhow::Result<()> {
         return Ok(());
     };
     anyhow::bail!(
-        "{} is empty (0 bytes) while backups exist, so its data is lost; copy the newest backup, {}, in its place. To start an empty tracker instead, move the empty file aside",
+        "{} is empty (0 bytes) while backups exist, so its data is lost; stop every llmtodo server, move it aside with its -wal and -shm files, and copy the newest backup, {}, in its place. To start an empty tracker instead, only move the files aside",
         path.display(),
         backup.display(),
     )
@@ -756,6 +756,8 @@ const LISTEN_GRACE: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// LLM-843: only an empty file with a backup beside it and no WAL is
     /// refused.
     #[test]
@@ -778,8 +780,6 @@ mod tests {
         std::fs::write(db_path(dir.path()), b"SQLite format 3").unwrap();
         assert!(refuse_empty(dir.path()).is_ok(), "a file with data");
     }
-
-    use super::*;
 
     /// LLM-842: extended codes, such as 779 for a damaged index, count.
     #[test]
