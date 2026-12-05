@@ -575,7 +575,7 @@ GPUI Kit's key contexts, such as `mode == normal`, carry the vim modes.
 
 ### Previews (owner decision)
 
-`scripts/preview` lets the owner try the app without risk to real data. By default it builds fresh demo data with `scripts/seed-demo`, which shows every feature and UI state; `real`, `empty` or a folder path pick other data. It puts the data in a fresh temporary folder, starts a server there on a free port, opens the app against it, and waits until the app exits. The owner then reports issues. `LLMTODO_DATA_DIR` and `server.json` make this work, so the port is not fixed at 7878. 7878 is only the default.
+`scripts/preview` lets the owner try the app without risk to real data. By default it builds fresh demo data with `scripts/seed-demo`, which shows every feature and UI state; `real`, `empty` or a folder path pick other data. It puts the data in a fresh temporary folder, starts a server there on a free port, opens the app against it, and waits until the app exits. Then it stops the server and removes the folder, and on a failure it prints the end of the app's log first. The owner then reports issues. `LLMTODO_DATA_DIR` and `server.json` make this work, so the port is not fixed at 7878. 7878 is only the default.
 
 A preview can never write real data (LLM-137). It always opens on its temporary folder. The sidebar still lists the real tracker, so the owner can look up a real ticket. The real tracker is read-only whenever the app opened on another folder: the HTTP client refuses every write, and the app does not start the real server. To look up a real ticket, the real server must already run. Preview UI settings live in `~/Library/Application Support/llmtodo-preview`.
 

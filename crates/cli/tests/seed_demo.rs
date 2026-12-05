@@ -167,6 +167,7 @@ fn preview_stays_out_of_the_real_folder() {
         .env("TMPDIR", tmp.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("LLMTODO_BIN", CLI)
+        .env("LLMTODO_PREVIEW_KEEP", "1")
         .env(
             "LLMTODO_PREVIEW_APP",
             "echo \"data=$LLMTODO_DATA_DIR\"; echo \"config=$LLMTODO_CONFIG_DIR\"",
@@ -222,6 +223,7 @@ fn preview_leaves_no_server() {
         .env("TMPDIR", tmp.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("LLMTODO_BIN", CLI)
+        .env("LLMTODO_PREVIEW_KEEP", "1")
         .env(
             "LLMTODO_PREVIEW_APP",
             "sleep 0.3; \"$LLMTODO_BIN\" --json --no-input team list",
@@ -245,6 +247,47 @@ fn preview_leaves_no_server() {
     assert!(app_log.contains("DEMO"), "{app_log}");
 }
 
+/// LLM-880: a preview removes its temporary folder when it ends, whether the
+/// app succeeds or fails, and a failed app's last lines still reach stderr.
+#[test]
+fn preview_leaves_no_temporary_folder() {
+    let home = tempfile::tempdir().unwrap();
+    for (mode, app, code) in [
+        ("empty", "\"$LLMTODO_BIN\" --json --no-input team list", 0),
+        ("empty", "echo the app broke; exit 3", 3),
+        ("demo", "true", 0),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/preview"))
+            .arg(mode)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", tmp.path())
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("LLMTODO_BIN", CLI)
+            .env("LLMTODO_PREVIEW_APP", app)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(code), "{app}: {stdout}\n{stderr}");
+        let data = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("PREVIEW_DATA="))
+            .expect("no PREVIEW_DATA line");
+        assert_eq!(lock_holders(Path::new(data)), "", "{app}");
+        let left: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{app} left {left:?}");
+        if code != 0 {
+            assert!(stderr.contains("the app broke"), "{stderr}");
+        }
+    }
+}
+
 /// Runs `scripts/preview <source>` with `app` in place of the app, and returns
 /// its output.
 fn preview_folder(home: &Path, tmp: &Path, source: &Path, app: &str) -> Output {
@@ -256,6 +299,7 @@ fn preview_folder(home: &Path, tmp: &Path, source: &Path, app: &str) -> Output {
         .env("TMPDIR", tmp)
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("LLMTODO_BIN", CLI)
+        .env("LLMTODO_PREVIEW_KEEP", "1")
         .env("LLMTODO_PREVIEW_APP", app)
         .output()
         .unwrap()
