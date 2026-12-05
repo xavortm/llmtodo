@@ -723,6 +723,46 @@ async fn labels_and_groups() {
     t.stop().await;
 }
 
+/// LLM-869: a long cycle's message names ten keys and counts the rest,
+/// and `details.cycle` keeps them all.
+#[tokio::test]
+async fn a_long_cycle_keeps_the_message_short() {
+    let t = T::new().await;
+    let mut keys = Vec::new();
+    for i in 0..15 {
+        keys.push(t.issue(&format!("Link {i}"), json!({})).await);
+    }
+    for pair in keys.windows(2) {
+        t.ok(
+            &owner(),
+            "POST",
+            &format!("/v1/issues/{}/relations", pair[0]),
+            json!({ "type": "blocks", "issue": pair[1] }),
+        )
+        .await;
+    }
+    let (status, v) = t
+        .call(
+            &owner(),
+            "POST",
+            &format!("/v1/issues/{}/relations", keys[14]),
+            json!({ "type": "blocks", "issue": keys[0] }),
+        )
+        .await;
+    assert_eq!(status, 422, "{v}");
+    assert_eq!(
+        v["error"]["details"]["cycle"].as_array().unwrap().len(),
+        16,
+        "{v}"
+    );
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("… 6 more blocks {} (all 16 keys", keys[14])),
+        "{message}"
+    );
+    t.stop().await;
+}
+
 /// LLM-857: an agent's status change that would end another session's
 /// claim needs `force`, as release does. The holder, the owner and a move
 /// that keeps the claim are not blocked.
