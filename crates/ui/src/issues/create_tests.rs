@@ -182,6 +182,10 @@ fn new_goes_to_the_sidebar_project_and_checks_its_words(cx: &mut TestAppContext)
     for (command, message) in [
         ("new Ship label:nope", "Unknown label: nope"),
         ("new Ship status:later", "Unknown status: later"),
+        (
+            "new Ship status:duplicate",
+            "A duplicate needs its original: create the issue, then mark it a duplicate",
+        ),
         ("new Ship priority:soon", "Unknown priority: soon"),
         ("new label:docs", "Type a title for the new issue"),
     ] {

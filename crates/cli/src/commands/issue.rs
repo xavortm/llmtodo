@@ -352,7 +352,7 @@ pub struct CreateArgs {
     pub blocked_by: Vec<String>,
     #[arg(long)]
     pub related: Vec<String>,
-    /// The original of this issue. A new issue in the Duplicate status
+    /// The original of this issue. It sets the Duplicate status, which
     /// needs it.
     #[arg(long)]
     pub duplicate_of: Option<String>,

@@ -163,15 +163,18 @@ pub async fn create(
     }
     // The same rule as a status change (LLM-862): a duplicate names its
     // original. The relation is added below, after the insert.
+    // A create queued offline before this rule still replays.
     if is_duplicate_status(&status)
+        && !crate::offline::replaying()
         && req
             .relations
             .get(&RelationInput::Duplicate)
             .is_none_or(Vec::is_empty)
     {
         return Err(ApiError::validation(
-            "The new issue cannot start as a duplicate without its original. Pass `--duplicate-of <KEY>`, or create it in another status first, then run `llmtodo issue relation add <NEW KEY> duplicate <KEY>` and move it",
-        ));
+            "The new issue cannot start as a duplicate without its original. Send a duplicate relation with it (`--duplicate-of <KEY>` in the CLI), or create it in another status first, then run `llmtodo issue relation add <NEW KEY> duplicate <KEY>`",
+        )
+        .with_details(json!({ "reason": "duplicate_original_missing" })));
     }
     let number: i64 = match forced_number {
         Some(n) => {
@@ -289,7 +292,12 @@ pub async fn create(
         project: Change::text(req.project),
         milestone: Change::text(req.milestone),
         parent: Change::text(req.parent),
-        waiting_on: req.waiting_on.map_or(Change::Keep, Change::Set),
+        // A finished issue waits on no one, as on a status change.
+        waiting_on: match req.waiting_on {
+            Some(_) if !status.kind().is_open() => Change::Keep,
+            Some(wo) => Change::Set(wo),
+            None => Change::Keep,
+        },
         estimate_minutes: req.estimate_minutes,
         estimate_cost_usd: req.estimate_cost_usd,
         ..Default::default()
@@ -1113,7 +1121,8 @@ async fn set_status_from(
             return Err(ApiError::validation(format!(
                 "{} needs a duplicate relation to the original first: `llmtodo issue relation add {} duplicate <KEY>`",
                 row.key, row.key
-            )));
+            ))
+            .with_details(json!({ "reason": "duplicate_original_missing" })));
         }
     }
     if status.review {

@@ -4193,6 +4193,14 @@ impl Workspace {
                 Some(word) => {
                     let team = team.as_deref().unwrap_or_default();
                     match catalog.find_status(team, word) {
+                        // The server needs the original with a Duplicate
+                        // status (LLM-862), and the new-issue bar has no
+                        // way to name it.
+                        Some(s) if s.name.eq_ignore_ascii_case("duplicate") => {
+                            return Err(
+                                "A duplicate needs its original: create the issue, then mark it a duplicate".to_string(),
+                            );
+                        }
                         Some(s) => Some(s.name.to_string()),
                         None => return Err(format!("Unknown status: {word}")),
                     }
