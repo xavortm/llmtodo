@@ -609,13 +609,16 @@ pub async fn apply_fields(
     let waiting_on_kept = req.waiting_on.is_keep();
     // Before any field changes: a new assignee in the same update would end
     // the claim first and hide it from the guard (LLM-857). With a team
-    // move, the status block below checks it in the new team.
+    // move, the status is the new team's.
     if let Some(s) = &req.status
         && !creating
         && !req.description.force
-        && req.team.is_none()
     {
-        let status = w.status_by_name(&row.team_id, s).await?;
+        let team_id = match &req.team {
+            Some(t) => teams::team_row(w.c(), t).await?.id,
+            None => row.team_id.clone(),
+        };
+        let status = w.status_by_name(&team_id, s).await?;
         guard_claim_end(w, &row, &status, "pass --force to move it anyway").await?;
     }
 
@@ -668,11 +671,6 @@ pub async fn apply_fields(
     }
     if let Some(s) = &req.status {
         let status = w.status_by_name(&row.team_id, s).await?;
-        // With a team move, the status is the new team's, so the guard
-        // runs here, after the move. A team move ends no claim.
-        if !creating && !req.description.force && req.team.is_some() {
-            guard_claim_end(w, &row, &status, "pass --force to move it anyway").await?;
-        }
         // No step above changes the status, and a team move reads the row
         // again, so `row` holds the current one.
         let moved = set_status_fresh(w, &row, &status).await?;

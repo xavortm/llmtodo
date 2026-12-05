@@ -741,17 +741,17 @@ async fn a_status_change_keeps_another_sessions_claim() {
             "{status}"
         );
     }
-    // A new assignee in the same update does not get around it.
-    assert_eq!(
-        t.err(
-            &agent("s2"),
-            "PATCH",
-            &path,
-            json!({ "status": "Done", "assignee": "owner" }),
-        )
-        .await,
-        "claim_held"
-    );
+    // A new assignee in the same update does not get around it, with or
+    // without a team.
+    for body in [
+        json!({ "status": "Done", "assignee": "owner" }),
+        json!({ "status": "Done", "assignee": "owner", "team": "ABC" }),
+    ] {
+        assert_eq!(
+            t.err(&agent("s2"), "PATCH", &path, body).await,
+            "claim_held"
+        );
+    }
     // Other edits, and a move that keeps the claim, still work.
     let v = t
         .ok(
