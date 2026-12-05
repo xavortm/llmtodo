@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
+use crate::output::out;
 use crate::{App, CliError, CliResult};
 
 /// The skill files, embedded from the repo skill.
@@ -71,7 +72,7 @@ pub async fn run(app: &App, cmd: SkillCmd) -> CliResult {
                         names.join(", ")
                     ))
                 })?;
-            print!("{text}");
+            out!("{text}");
             Ok(())
         }
     }
