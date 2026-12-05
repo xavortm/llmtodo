@@ -14,13 +14,11 @@
 # Set LLMTODO_PREVIEW_TICKET=<KEY> to mark the window as that ticket's
 # preview build: a yellow title bar and a gray Dock icon (LLM-592).
 #
-# Prints PREVIEW_EXIT=<code> and the paths of the logs when the app exits, and
-# the end of the failing log on stderr when something fails. No server for the
-# preview's folder is left running after that, and the temporary folder is
-# gone (LLM-880), whether the preview succeeds or fails. The logs of the last
-# preview to end stay in $TMPDIR/llmtodo-preview-logs, which each preview
-# replaces, so they never pile up. LLMTODO_PREVIEW_KEEP=1 keeps the whole
-# folder instead, for tests and for a closer look.
+# Prints PREVIEW_EXIT=<code> when the app exits. No server for the preview's
+# folder is left running after that. A preview that succeeds removes its
+# temporary folder (LLM-880). One that fails keeps it, with every log in it,
+# prints the end of the failing log on stderr and the paths of the logs.
+# LLMTODO_PREVIEW_KEEP=1 keeps the folder of a success too.
 set -u
 # A folder argument names a folder from the caller's directory.
 case "${1:-}" in
@@ -43,17 +41,10 @@ if [ -z "${LLMTODO_PREVIEW_APP:-}" ] || [ -z "${LLMTODO_BIN:-}" ]; then
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/llmtodo-preview.XXXXXX") || exit 1
 keep=""
-case "${LLMTODO_PREVIEW_KEEP:-}" in
-  "" | 0 | false | no) ;;
+case $(printf '%s' "${LLMTODO_PREVIEW_KEEP:-}" | tr '[:upper:]' '[:lower:]') in
+  "" | 0 | false | no | n | off) ;;
   *) keep=1 ;;
 esac
-logs="${TMPDIR:-/tmp}/llmtodo-preview-logs"
-# Where each log is once the script ends.
-if [ -n "$keep" ]; then
-  app_log="$tmp/app.log" server_log="$tmp/server.out" seed_log="$tmp.seed.log"
-else
-  app_log="$logs/app.log" server_log="$logs/server.out" seed_log="$logs/seed.log"
-fi
 
 # The app starts a server of its own when it finds none, so stop whatever holds
 # this folder's lock, not only the server started below.
@@ -63,35 +54,25 @@ cleanup() {
   [ -z "$server_pid" ] || wait "$server_pid" 2>/dev/null
   server_pid=""
 }
-# The folder goes only once its servers have stopped, and its logs move to
-# $logs first. A server that would not stop keeps the folder, because its
-# lock is the only way to find that server.
+# A successful preview's folder goes once its servers have stopped. A failed
+# one keeps it, with every log the app and its servers wrote. A server that
+# would not stop keeps it too, because its lock is the only way to find that
+# server.
 remove() {
-  [ -z "$keep" ] || return 0
-  if [ -d "$tmp" ]; then
-    rm -rf "$logs" && mkdir -p "$logs" &&
-      for f in app.log server.out; do
-        [ ! -f "$tmp/$f" ] || cp "$tmp/$f" "$logs/$f"
-      done
-    [ ! -f "$tmp.seed.log" ] || cp "$tmp.seed.log" "$logs/seed.log"
-  fi
+  [ -z "$keep" ] && [ "$1" -eq 0 ] || return 0
   if [ -n "$(server_pids "$tmp")" ]; then
     echo "kept $tmp: a server for it still runs" >&2
     return 0
   fi
   rm -rf "$tmp" "$tmp.seed.log"
 }
-# `show_log <what failed> <log now> <log after the script ends>`. Shows a
-# panic's message, which a backtrace pushes out of the tail, the end of the
-# log, and last what failed, as Try it shows the last line.
+# `show_log <what failed> <log>`. Shows the end of the log, then what
+# failed, last, as Try it shows the last line. The folder stays.
 show_log() {
-  if [ -s "$2" ]; then
-    grep -m 1 -A 1 "panicked at" "$2" >&2
-    tail -n 20 "$2" >&2
-  fi
-  echo "$1; log: $3" >&2
+  [ ! -s "$2" ] || tail -n 20 "$2" >&2
+  echo "$1; log: $2" >&2
 }
-trap 'code=$?; trap - EXIT; cleanup; remove; exit "$code"' EXIT
+trap 'code=$?; trap - EXIT; cleanup; remove "$code"; exit "$code"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 # Fails before the preview opens, and removes its copy of the data, which
@@ -103,7 +84,8 @@ fail() {
 }
 
 if [ "$mode" = demo ]; then
-  scripts/seed-demo "$tmp" >"$tmp.seed.log" 2>&1 || { show_log "demo seed failed" "$tmp.seed.log" "$seed_log"; exit 1; }
+  scripts/seed-demo "$tmp" >"$tmp.seed.log" 2>&1 || { show_log "demo seed failed" "$tmp.seed.log"; exit 1; }
+  rm -f "$tmp.seed.log"
 elif [ -n "$source_dir" ]; then
   # A folder on a shared Postgres database keeps its data in mirror.db, the
   # server's local copy (LLM-658). The CLI says whether config.toml puts this
@@ -150,7 +132,7 @@ server_ready() { grep -Eq "\"pid\": *$server_pid[^0-9]" "$tmp/server.json" 2>/de
 i=0
 until server_ready || [ $i -ge 100 ] || ! kill -0 "$server_pid" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
 if ! server_ready; then
-  show_log "preview server did not start" "$tmp/server.out" "$server_log"
+  show_log "preview server did not start" "$tmp/server.out"
   exit 1
 fi
 echo "PREVIEW_DATA=$tmp"
@@ -208,8 +190,10 @@ cleanup
 if left=$(server_pids "$tmp") && [ -n "$left" ]; then
   echo "PREVIEW_LEFTOVER_SERVER=$left" >&2
 fi
-[ "$code" -eq 0 ] || show_log "the app exited with $code" "$tmp/app.log" "$app_log"
+[ "$code" -eq 0 ] || show_log "the app exited with $code" "$tmp/app.log"
 echo "PREVIEW_EXIT=$code"
-echo "PREVIEW_APP_LOG=$app_log"
-echo "PREVIEW_SERVER_LOG=$server_log"
+if [ -n "$keep" ] || [ "$code" -ne 0 ]; then
+  echo "PREVIEW_APP_LOG=$tmp/app.log"
+  echo "PREVIEW_SERVER_LOG=$tmp/server.out"
+fi
 exit "$code"
