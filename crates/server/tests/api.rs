@@ -2441,6 +2441,7 @@ async fn sync_recovers_from_a_bad_manifest() {
         .ok(&owner(), "POST", "/v1/sync/push", json!({ "force": true }))
         .await;
     assert_eq!(r["manifest"]["generation"], 100);
+    let damaged_generation = 1i64 << 40;
     b.ok(
         &owner(),
         "POST",
@@ -2483,7 +2484,8 @@ async fn sync_recovers_from_a_bad_manifest() {
             json!({ "folder": folder, "force": true }),
         )
         .await;
-    assert_eq!(r["manifest"]["generation"], i64::MAX);
+    // The huge generation is ignored: the push builds on the sane range.
+    assert_eq!(r["manifest"]["generation"], damaged_generation + 1);
     assert_eq!(r["manifest"]["owner_host"], "mac-b");
 
     // A is still the primary, but B took the lock: A's status says so.

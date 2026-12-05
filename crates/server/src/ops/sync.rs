@@ -21,6 +21,10 @@ use crate::store::backend;
 const DB_FILE: &str = "llmtodo.db.gz";
 const MANIFEST: &str = "manifest.json";
 
+/// The highest generation a push builds on. A push a second for a
+/// thousand years stays below it; a larger one comes from a damaged file.
+const MAX_GENERATION: i64 = 1 << 40;
+
 async fn folder(st: &AppState, over: Option<&str>) -> ApiResult<PathBuf> {
     let f = match over.filter(|f| !f.trim().is_empty()) {
         Some(f) => f.to_string(),
@@ -58,7 +62,7 @@ fn read_manifest(folder: &Path) -> ApiResult<Option<SyncManifest>> {
     match std::fs::read(&path) {
         Ok(raw) => Ok(Some(serde_json::from_slice(&raw).map_err(|e| {
             ApiError::validation(format!(
-                "the sync manifest {} is not valid ({e}); run `llmtodo sync push --force` on the machine with the newest data to replace it",
+                "the sync manifest {} is not valid ({e}); if the sync folder is not still syncing it, run `llmtodo sync push --force` on the machine with the newest data to replace it",
                 path.display()
             ))
             .with_details(json!({ "path": path.display().to_string() }))
@@ -317,7 +321,7 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
     if !st.primary() && !req.force {
         return Err(ApiError::new(
             ErrorCode::NotPrimary,
-            "this machine is not the primary; only the primary pushes, or `llmtodo sync push --force` replaces the folder's copy",
+            "this machine is not the primary; only the primary pushes",
         ));
     }
     let local_gen = local_generation(st).await?;
@@ -329,7 +333,7 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
     if let Some(r) = remote.as_ref().filter(|_| !req.force) {
         if r.generation > local_gen {
             return Err(ApiError::conflict(format!(
-                "the sync folder holds generation {} from {}, newer than this machine's {local_gen}; pull first, or, if that manifest is damaged, replace it with `llmtodo sync push --force`",
+                "the sync folder holds generation {} from {}, newer than this machine's {local_gen}; pull first",
                 r.generation, r.pushed_by
             ))
             .with_details(json!({ "remote": r, "local_generation": local_gen })));
@@ -364,10 +368,13 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
         blocking(move || copy_missing(&from, &to).map_err(io_err("copy files"))).await?
     };
 
-    // Saturates: a damaged manifest can name any generation.
-    let generation = local_gen
-        .max(remote.as_ref().map_or(0, |r| r.generation))
-        .saturating_add(1);
+    // A damaged manifest can name any generation. One past the sane range
+    // is ignored, so later pushes still compare generations.
+    let remote_gen = remote
+        .as_ref()
+        .map_or(0, |r| r.generation)
+        .clamp(0, MAX_GENERATION);
+    let generation = local_gen.max(remote_gen).saturating_add(1);
     let manifest = SyncManifest {
         owner_host: (!req.release).then(|| st.host.clone()),
         pushed_by: st.host.clone(),
@@ -456,9 +463,8 @@ pub async fn pull(st: &AppState, req: SyncPullRequest) -> ApiResult<SyncReport> 
     let ours = db::MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0);
     if manifest.schema_version > ours {
         return Err(ApiError::validation(format!(
-            "the sync copy has schema {}, newer than this build's {ours}; upgrade llmtodo on this machine first, or, if the manifest {} is damaged, run `llmtodo sync push --force` on the machine with the newest data",
-            manifest.schema_version,
-            f.join(MANIFEST).display()
+            "the sync copy has schema {}, newer than this build's {ours}; upgrade llmtodo on this machine first",
+            manifest.schema_version
         )));
     }
     if let Some(owner) = manifest.owner_host.as_deref().filter(|o| *o != st.host)
