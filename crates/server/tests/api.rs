@@ -2531,7 +2531,7 @@ async fn implausible_usage_is_not_counted() {
         w.0.usage = Some([("claude-opus-5-5".to_string(), u)].into());
         w
     };
-    // One request with 2^63 input tokens: ignored, but seen.
+    // One request with 2^63 input tokens: ignored, and not marked seen.
     let v = t
         .ok(
             &with(1, 1 << 63),
@@ -2541,10 +2541,10 @@ async fn implausible_usage_is_not_counted() {
         )
         .await;
     assert!(v.get("cost_usd").is_none(), "{v}");
-    // The next request adds 100 tokens on top of the bad count: counted.
+    // The next sane report counts in full.
     let v = t
         .ok(
-            &with(2, (1 << 63) + 100),
+            &with(2, 100),
             "PATCH",
             &format!("/v1/issues/{b}"),
             json!({ "priority": "low" }),
@@ -2553,7 +2553,22 @@ async fn implausible_usage_is_not_counted() {
     let ub = &v["usage"]["by_model"]["claude-opus-5-5"];
     assert_eq!(
         (ub["requests"].as_u64(), ub["input"].as_u64()),
-        (Some(1), Some(100))
+        (Some(2), Some(100))
+    );
+    // A request that was counted while it was still being written adds
+    // tokens with no new request: they count.
+    let v = t
+        .ok(
+            &with(2, 150),
+            "PATCH",
+            &format!("/v1/issues/{b}"),
+            json!({ "priority": "high" }),
+        )
+        .await;
+    let ub = &v["usage"]["by_model"]["claude-opus-5-5"];
+    assert_eq!(
+        (ub["requests"].as_u64(), ub["input"].as_u64()),
+        (Some(2), Some(150))
     );
     // Counts at the top of the range on another transcript.
     let mut w = with(1, u64::MAX);
@@ -2567,7 +2582,7 @@ async fn implausible_usage_is_not_counted() {
     .await;
 
     let r = t.ok(&owner(), "GET", "/v1/usage", Value::Null).await;
-    assert_eq!(r["total"]["total_tokens"], 100, "{r}");
+    assert_eq!(r["total"]["total_tokens"], 150, "{r}");
     assert_eq!(r["issues"].as_array().unwrap().len(), 1, "{r}");
     t.stop().await;
 }

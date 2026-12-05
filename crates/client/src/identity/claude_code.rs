@@ -144,7 +144,9 @@ struct UsageCache {
     marks: Vec<super::active_time::Mark>,
 }
 
-const USAGE_CACHE_FORMAT: u32 = 3;
+/// Bumped when the format or the parsing changes. 4 skips implausible lines
+/// (LLM-840), so a cache that summed one is parsed again.
+const USAGE_CACHE_FORMAT: u32 = 4;
 
 /// How many requests [`UsageCache::recent`] keeps by ID.
 const RECENT_REQUESTS: usize = 256;

@@ -48,9 +48,9 @@ pub async fn prices(conn: &mut Conn) -> ApiResult<BTreeMap<String, ModelPrice>> 
 
 pub type WorkSessionRow = (String, String, String, i64);
 
-/// The most API requests one report can add. Far above any real session,
-/// and low enough that stored sums stay far from overflow.
-const MAX_REQUESTS_PER_REPORT: u64 = 10_000_000;
+/// The most API requests one transcript can report. Far above any real
+/// session, and low enough that stored sums stay far from overflow.
+const MAX_REQUESTS: u64 = 10_000_000;
 
 type Row = (String, i64, i64, i64, i64, i64, i64);
 
@@ -98,12 +98,15 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
             Some(s) => now.since(&to_usage(s)).unwrap_or(*now),
         };
         // A damaged or made-up transcript reports counts that no request
-        // can use. They are marked seen but never counted (LLM-840).
-        let plausible = delta.is_plausible() && delta.requests <= MAX_REQUESTS_PER_REPORT;
-        if !plausible {
-            tracing::warn!(%transcript, %model, ?delta, "ignored implausible token usage");
+        // can use. They are neither counted nor marked seen, so the next
+        // sane report counts from the last sane one (LLM-840). The check is
+        // on the whole transcript: a delta can add tokens to a request that
+        // an earlier report already counted.
+        if !(now.is_plausible() && now.requests <= MAX_REQUESTS) {
+            tracing::warn!(%transcript, %model, ?now, "ignored implausible token usage");
+            continue;
         }
-        if plausible && !delta.is_zero() {
+        if !delta.is_zero() {
             backend::query(
                 "INSERT INTO work_session_usage (work_session_id, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (work_session_id, model) DO UPDATE SET requests = work_session_usage.requests + excluded.requests, input = work_session_usage.input + excluded.input, output = work_session_usage.output + excluded.output,
