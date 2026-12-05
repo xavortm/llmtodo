@@ -35,6 +35,27 @@ agy reviews a throwaway clone (no hardlinks, no remote, build cache copied in) w
 
 The reviewer never edits code, commits, branches or claims. A builder never edits a reviewer's answer.
 
+### Match the review to the risk
+
+Review costs more than the fix on most small tickets. A bug-hunt sweep on 2026-12-05 cost about twice its estimate, mostly from review passes that found rare edge cases in code written to fix the pass before. So size the review by risk:
+
+- **Small or low-risk change**, such as an error text, a CLI flag check or a test fix: the reviewer agent only. Skip `/code-review`.
+- **Risky change**, such as server start-up, sync, claims, reviews, permissions or migrations: the reviewer agent, then `/code-review` at `medium`. Use `high` only when the owner asks.
+- **At most two `/code-review` passes.** If the second pass still finds a blocking problem, fix it, and the orchestrator or the owner reads that last commit. Do not run a third pass.
+- **A finding blocks only when the new code is worse than `main`, or misses the ticket's "Done when".** A rare edge case that `main` has too goes into Agent notes, declined with that reason.
+- **Do not grow the scope.** A problem found during review that the ticket does not cover goes into Agent notes. File a ticket for it only when the owner asks, or when it is a real bug with a clear repro, and leave it for a later run.
+
+### Large sweeps with parallel agents
+
+Before a run of many tickets, ask the owner for a token budget and agree on the review level above. Then:
+
+- **Bundle tiny tickets.** Several one-line fixes in one area go into one branch and one PR, with one review.
+- **One fresh agent per ticket, or per small bundle.** A long-lived agent that works through many tickets carries an ever larger context, and every step and every resume after a usage limit re-reads it. Use a cheaper model, such as Sonnet, for simple CLI and text fixes.
+- **One orchestrator merges.** Builders push and report "ready to merge". The orchestrator merges with `gh pr merge <n> --merge`, never with `--delete-branch`: gh removes any worktree that has the PR's branch checked out, with its uncommitted work. Delete branches only after every worktree is done.
+- **Never use `git stash` in a worktree.** All worktrees of a repo share one stash list, so another agent can pop yours. Keep work in progress in a WIP commit on your own branch.
+- **Run `scripts/check` from a worktree as `COMPOSE_PROJECT_NAME=llmtodo scripts/check`.** Without it, docker compose tries to start a second Postgres container on the same port and fails.
+- **Expect the shared test Postgres to be busy.** Several runs at once can hit its connection limit ("too many clients"). Run the step again.
+
 ## Worktrees and data
 
 A new git worktree starts without a `target` folder and compiles every dependency again. Several at once overload the machine. Before the first build in a worktree, copy the build cache from the main checkout: `cp -cRp <main checkout>/target <worktree>/target`. The copy takes under a minute and uses almost no disk, because APFS shares the file blocks.
