@@ -3,7 +3,7 @@
 use llmtodo_api_types::*;
 
 use super::j;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, OnDuplicate};
 use crate::state::Write;
 use crate::store::{self, labels};
 
@@ -17,6 +17,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateLabel) -> ApiResult<String> {
             "label name must be non-empty and hold no '/'",
         ));
     }
+    let mut group_name = None;
     let group_id = match &req.group {
         Some(g) => {
             if req.is_group {
@@ -31,6 +32,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateLabel) -> ApiResult<String> {
                     g.name
                 )));
             }
+            group_name = Some(g.name);
             Some(g.id)
         }
         None => None,
@@ -46,7 +48,8 @@ pub async fn create(w: &mut Write<'_>, req: CreateLabel) -> ApiResult<String> {
         &color,
         &req.description,
     )
-    .await?;
+    .await
+    .on_duplicate(name, || label_clash(name, group_name.as_deref()))?;
     w.event(
         EntityType::Label,
         &id,
@@ -60,6 +63,15 @@ pub async fn create(w: &mut Write<'_>, req: CreateLabel) -> ApiResult<String> {
     Ok(id)
 }
 
+/// The message for a label name that is taken. Top-level labels and
+/// groups share one set of names.
+fn label_clash(name: &str, group: Option<&str>) -> String {
+    match group {
+        Some(g) => format!("a label named {name:?} already exists in group {g}"),
+        None => format!("a top-level label or group named {name:?} already exists"),
+    }
+}
+
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateLabel) -> ApiResult<String> {
     let l = labels::resolve_any(w.c(), r).await?;
     if let Some(name) = req.name.as_deref().map(str::trim) {
@@ -68,7 +80,9 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateLabel) -> ApiResult<S
                 "label name must be non-empty and hold no '/'",
             ));
         }
-        store::labels::set_name(w.c(), name, &l.id).await?;
+        store::labels::set_name(w.c(), name, &l.id)
+            .await
+            .on_duplicate(name, || label_clash(name, l.group_name.as_deref()))?;
         w.event(
             EntityType::Label,
             &l.id,

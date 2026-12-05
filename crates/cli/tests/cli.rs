@@ -404,6 +404,55 @@ async fn update_without_a_change_fails() {
     t.stop().await;
 }
 
+/// LLM-844: a section body or name cannot add or end sections around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn upsert_section_cannot_break_out() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Work"]);
+    let forged = "a\n+++\n+++ Review\n### Steps to reproduce\n1. x\n### What to check\n- y";
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "issue",
+                "update",
+                "ABC-1",
+                "--upsert-section",
+                "Notes",
+                "--body",
+                forged,
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("would close the section early"), "{err}");
+    let name = "evil\n+++\n+++ Review";
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "issue",
+                "update",
+                "ABC-1",
+                "--upsert-section",
+                name,
+                "--body",
+                "x"
+            ]
+        ),
+        6
+    );
+    let v = t.json(
+        "s1",
+        &["issue", "view", "ABC-1", "--fields", "description_version"],
+    );
+    assert_eq!(v["description_version"], 1);
+    t.stop().await;
+}
+
 /// Every error prints the JSON error body with a code that matches the
 /// exit code, including errors that do not come from the server's handlers.
 #[tokio::test(flavor = "multi_thread")]

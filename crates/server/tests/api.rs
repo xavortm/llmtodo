@@ -275,6 +275,170 @@ async fn create_view_query_update() {
     t.stop().await;
 }
 
+/// LLM-860: a write that clashes with a unique index names the entity, the
+/// field and the value, in the same words on SQLite and on Postgres, and
+/// never shows the database's own text.
+#[tokio::test]
+async fn duplicates_name_the_clashing_value() {
+    let t = T::new().await;
+    let o = owner();
+    async fn clash(t: &T, method: &str, path: &str, body: Value) -> Value {
+        let (s, v) = t.call(&owner(), method, path, body).await;
+        assert_eq!(s, 409, "{method} {path}: {v}");
+        let e = &v["error"];
+        assert_eq!(e["code"], "conflict", "{v}");
+        assert_eq!(e["details"]["reason"], "duplicate", "{v}");
+        let m = e["message"].as_str().unwrap();
+        for raw in ["UNIQUE", "constraint", "duplicate key"] {
+            assert!(!m.contains(raw), "{m}");
+        }
+        e.clone()
+    }
+
+    t.ok(
+        &o,
+        "POST",
+        "/v1/labels",
+        json!({ "name": "Kind", "is_group": true }),
+    )
+    .await;
+    t.ok(
+        &o,
+        "POST",
+        "/v1/labels",
+        json!({ "name": "bug", "group": "Kind" }),
+    )
+    .await;
+    let e = clash(
+        &t,
+        "POST",
+        "/v1/labels",
+        json!({ "name": "BUG", "group": "Kind" }),
+    )
+    .await;
+    assert_eq!(
+        e["message"],
+        r#"a label named "BUG" already exists in group Kind"#
+    );
+    assert_eq!(e["details"]["entity"], "label");
+    assert_eq!(e["details"]["field"], "name");
+    assert_eq!(e["details"]["value"], "BUG");
+    let top = t
+        .ok(&o, "POST", "/v1/labels", json!({ "name": "top" }))
+        .await;
+    let e = clash(&t, "POST", "/v1/labels", json!({ "name": "kind" })).await;
+    assert_eq!(
+        e["message"],
+        r#"a top-level label or group named "kind" already exists"#
+    );
+    let e = clash(
+        &t,
+        "PATCH",
+        &format!("/v1/labels/{}", top["id"].as_str().unwrap()),
+        json!({ "name": "Kind" }),
+    )
+    .await;
+    assert_eq!(e["details"]["value"], "Kind");
+
+    let team = t.ok(&o, "GET", "/v1/teams/ABC", Value::Null).await;
+    let started = team["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "In Progress")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = clash(
+        &t,
+        "PATCH",
+        &format!("/v1/statuses/{started}"),
+        json!({ "name": "done" }),
+    )
+    .await;
+    assert_eq!(
+        e["message"],
+        r#"team ABC already has a status named "done""#
+    );
+    assert_eq!(e["details"]["entity"], "status");
+    let e = clash(
+        &t,
+        "POST",
+        "/v1/teams/ABC/statuses",
+        json!({ "name": "Todo", "type": "unstarted" }),
+    )
+    .await;
+    assert_eq!(e["details"]["value"], "Todo");
+
+    let e = clash(
+        &t,
+        "POST",
+        "/v1/teams",
+        json!({ "key": "abc", "name": "Again" }),
+    )
+    .await;
+    assert_eq!(e["message"], r#"a team with key "ABC" already exists"#);
+    assert_eq!(e["details"]["field"], "key");
+
+    t.ok(&o, "POST", "/v1/projects", json!({ "name": "Bughunt" }))
+        .await;
+    let e = clash(&t, "POST", "/v1/projects", json!({ "name": "bughunt" })).await;
+    assert_eq!(
+        e["message"],
+        r#"a project with slug "bughunt" already exists"#
+    );
+    assert_eq!(e["details"]["entity"], "project");
+    assert_eq!(e["details"]["field"], "slug");
+
+    t.ok(
+        &o,
+        "POST",
+        "/v1/projects/bughunt/milestones",
+        json!({ "name": "M1" }),
+    )
+    .await;
+    let e = clash(
+        &t,
+        "POST",
+        "/v1/projects/bughunt/milestones",
+        json!({ "name": "m1" }),
+    )
+    .await;
+    assert_eq!(
+        e["message"],
+        r#"project bughunt already has a milestone named "m1""#
+    );
+    assert_eq!(e["details"]["entity"], "milestone");
+
+    t.ok(
+        &o,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Mine", "query": {} }),
+    )
+    .await;
+    let e = clash(
+        &t,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Mine", "query": {} }),
+    )
+    .await;
+    assert_eq!(e["message"], r#"a view named "Mine" already exists"#);
+    assert_eq!(e["details"]["entity"], "view");
+
+    let doc = json!({ "project": "bughunt", "title": "Spec", "body": "a" });
+    t.ok(&o, "POST", "/v1/documents", doc.clone()).await;
+    let e = clash(&t, "POST", "/v1/documents", doc).await;
+    assert_eq!(
+        e["message"],
+        r#"project bughunt already has a document with slug "spec""#
+    );
+    assert_eq!(e["details"]["entity"], "document");
+    t.stop().await;
+}
+
 #[tokio::test]
 async fn labels_and_groups() {
     let t = T::new().await;
