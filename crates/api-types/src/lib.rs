@@ -215,8 +215,9 @@ pub struct Actor {
 /// pages: 50,000 issues take 10 (LLM-465).
 pub const MAX_ISSUE_PAGE: u32 = 5000;
 
-/// The highest model price, in USD per million tokens. A higher one makes
-/// a cost overflow to infinity, which JSON sends as null (LLM-875).
+/// The highest model price, in USD per million tokens. A sanity cap, well
+/// below the point where a cost overflows f64 to infinity, which JSON sends
+/// as null (LLM-875).
 pub const MAX_MODEL_PRICE: f64 = 1_000_000.0;
 
 /// One page of a list. Pass `next_cursor` back as `cursor` for the next page.
@@ -1582,6 +1583,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_prices_have_a_range() {
+        let p = |x: f64| ModelPrice {
+            output: x,
+            ..Default::default()
+        };
+        assert!(p(0.0).in_range());
+        assert!(p(MAX_MODEL_PRICE).in_range());
+        for bad in [-1.0, MAX_MODEL_PRICE * 2.0, 1e308, f64::INFINITY, f64::NAN] {
+            assert!(!p(bad).in_range(), "{bad}");
+        }
+    }
+
+    #[test]
     fn error_codes_are_stable() {
         assert_eq!(ErrorCode::ClaimHeld.exit_code(), 4);
         assert_eq!(ErrorCode::DatabaseUnreachable.exit_code(), 7);
@@ -1779,6 +1793,19 @@ pub struct ModelPrice {
 }
 
 impl ModelPrice {
+    /// Whether every price is from 0 to [`MAX_MODEL_PRICE`].
+    pub fn in_range(&self) -> bool {
+        [
+            self.input,
+            self.output,
+            self.cache_write_5m,
+            self.cache_write_1h,
+            self.cache_read,
+        ]
+        .iter()
+        .all(|x| (0.0..=MAX_MODEL_PRICE).contains(x))
+    }
+
     pub fn cost(&self, u: &TokenUsage) -> f64 {
         (u.input as f64 * self.input
             + u.output as f64 * self.output

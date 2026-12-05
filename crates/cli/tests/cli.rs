@@ -1801,7 +1801,13 @@ async fn non_finite_estimates_and_prices_are_refused() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     // A finite price over the cap would make costs overflow (LLM-875).
-    for price in ["x=1,1e308", "x=2000000,1", "x=1,1,1,1,1e7"] {
+    for price in [
+        "x=1,1e308",
+        "x=2000000,1",
+        "x=1,1,1,1,1e7",
+        "x=600000,1",
+        "x=-1,1",
+    ] {
         let out = t
             .bare_cmd(
                 "s1",

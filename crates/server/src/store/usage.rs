@@ -41,7 +41,9 @@ pub async fn prices(conn: &mut Conn) -> ApiResult<BTreeMap<String, ModelPrice>> 
     if let Some(raw) = raw
         && let Ok(over) = serde_json::from_str::<BTreeMap<String, ModelPrice>>(&raw)
     {
-        all.extend(over);
+        // A price out of range, saved before LLM-875, is ignored, so the
+        // model shows as unpriced and its cost does not turn null.
+        all.extend(over.into_iter().filter(|(_, p)| p.in_range()));
     }
     Ok(all)
 }
