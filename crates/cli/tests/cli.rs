@@ -2301,18 +2301,22 @@ async fn repo_config_problems_warn() {
     t.stop().await;
 }
 
-/// `file get` refuses a terminal (LLM-876), but a pipe still gets the file.
-/// Tests run with stdout piped, so the request goes on to the server.
+/// `file get` refuses a terminal (LLM-876), but a pipe and `-o` still get
+/// the raw bytes, escapes included. Tests run with stdout piped.
 #[tokio::test(flavor = "multi_thread")]
 async fn file_get_to_a_pipe_still_runs() {
     let t = T::new().await;
+    let bytes: &[u8] = b"\x1b]0;pwned\x07\x00\xffpng";
     let hash = "0".repeat(64);
-    assert_eq!(t.code("s1", &["--json", "file", "get", &hash]), 3);
-    let out = t.dir.path().join("out.bin");
-    let out = out.to_str().unwrap();
-    assert_eq!(
-        t.code("s1", &["--json", "file", "get", &hash, "-o", out]),
-        3
-    );
+    let files = t.dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join(&hash), bytes).unwrap();
+    let out = t.bare_cmd("s1", &["file", "get", &hash]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, bytes);
+    let path = t.dir.path().join("out.bin");
+    let p = path.to_str().unwrap();
+    assert_eq!(t.code("s1", &["file", "get", &hash, "-o", p]), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     t.stop().await;
 }
