@@ -55,15 +55,29 @@ async fn rejects_server_for_another_data_folder() {
 }
 
 /// A server for the right folder, but `server.json` names another PID, so the
-/// file is not from this server.
+/// file is not from this server. The record in `server.lock` still finds
+/// the running server, and `server.json` is written again (LLM-841). With
+/// no record there, as from an older server, nothing is found.
 #[tokio::test]
 async fn rejects_server_json_with_other_pid() {
     let dir = tempfile::tempdir().unwrap();
     let s = start(dir.path()).await;
-    let mut info: ServerInfo =
+    let real: ServerInfo =
         serde_json::from_slice(&std::fs::read(dir.path().join("server.json")).unwrap()).unwrap();
+    let mut info = real.clone();
     info.pid = info.pid.wrapping_add(1);
     write_info(dir.path(), &info);
+    let c = connect(dir.path())
+        .connect()
+        .await
+        .expect("server.lock names it");
+    assert_eq!(c.health().await.unwrap().pid, real.pid);
+    let again: ServerInfo =
+        serde_json::from_slice(&std::fs::read(dir.path().join("server.json")).unwrap()).unwrap();
+    assert_eq!(again.pid, real.pid, "server.json was not written again");
+
+    write_info(dir.path(), &info);
+    std::fs::write(dir.path().join("server.lock"), b"").unwrap();
     assert!(connect(dir.path()).connect().await.is_err());
     s.stop().await.unwrap();
 }

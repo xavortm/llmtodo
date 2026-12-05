@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
-use crate::output::{hprintln, safe};
+use crate::output::{ehprintln, hprintln, safe};
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -20,10 +20,9 @@ pub enum DocCmd {
         #[arg(long)]
         search: Option<String>,
     },
-    /// Read a document by ID or `project/slug`.
-    View {
-        doc: String,
-    },
+    /// Read a document by ID, `project/slug`, or a bare slug in the default
+    /// project from `.llmtodo.toml`.
+    View { doc: String },
     Create {
         title: String,
         #[arg(long)]
@@ -35,7 +34,8 @@ pub enum DocCmd {
         #[arg(long)]
         body_file: Option<PathBuf>,
     },
-    /// Change a title, replace the body, or patch one section.
+    /// Change a title, replace the body, or patch one section. The document
+    /// is named as for `view`.
     Update {
         doc: String,
         #[arg(long)]
@@ -62,20 +62,56 @@ pub enum DocCmd {
         #[arg(long, requires = "replace")]
         with: Option<String>,
     },
-    Delete {
-        doc: String,
-    },
+    /// Move a document to the trash. Named as for `view`.
+    Delete { doc: String },
+    /// A document's revisions. Named as for `view`.
     History {
         doc: String,
         /// Include the full text of every revision.
         #[arg(long)]
         bodies: bool,
     },
+    /// Restore a trashed document, or an older revision. Named as for
+    /// `view`.
     Restore {
         doc: String,
         #[arg(long)]
         revision: Option<i64>,
     },
+}
+
+/// Whether `r` is a document ID: a UUID such as
+/// `01a245df-db3c-772f-9d94-e870270fd4ad`, dashes at 8, 13, 18 and 23.
+fn is_id(r: &str) -> bool {
+    r.len() == 36
+        && r.char_indices().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// A bare slug, such as `spec`, is read in the default project from
+/// `.llmtodo.toml`, with a note on stderr (LLM-864). The project is looked
+/// up as `doc create` looks it up, so a name works too, and the ref uses
+/// its slug. An ID or a `project/slug` stays as it is.
+async fn doc_ref(app: &App, c: &llmtodo_client::Client, doc: String) -> String {
+    let r = doc.trim();
+    if r.contains('/') || is_id(r) {
+        return doc;
+    }
+    let Some(p) = app.project(None) else {
+        return doc;
+    };
+    // An unknown project is left to the server, which says the document
+    // is not found.
+    let p = c.project(&p).await.map(|p| p.slug).unwrap_or(p);
+    ehprintln!(
+        "note: document {r} is read as {p}/{r}, in the default project from .llmtodo.toml; pass <project>/{r} for another project"
+    );
+    format!("{p}/{r}")
 }
 
 pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
@@ -100,6 +136,7 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             "No documents.",
         ),
         DocCmd::View { doc } => {
+            let doc = doc_ref(app, c, doc).await;
             let d = c.document(&doc).await?;
             if app.out.json {
                 app.out.ser(&d);
@@ -148,6 +185,7 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             replace,
             with,
         } => {
+            let doc = doc_ref(app, c, doc).await;
             let mut patches = Vec::new();
             if let Some(section) = section {
                 let body = read_text(section_body, section_body_file)?.ok_or_else(|| {
@@ -178,17 +216,22 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             app.out.ser(&c.update_document(&doc, &u).await?)
         }
         DocCmd::Delete { doc } => {
+            let doc = doc_ref(app, c, doc).await;
             app.confirm(&format!("Move document {doc} to the trash?"))?;
             app.out.ser(&c.delete_document(&doc).await?)
         }
         DocCmd::History { doc, bodies } => {
+            let doc = doc_ref(app, c, doc).await;
             let q = HistoryQuery { bodies };
             app.out.ser(&c.document_history(&doc, &q).await?)
         }
-        DocCmd::Restore { doc, revision } => app.out.ser(
-            &c.restore_document(&doc, &RestoreRequest { revision })
-                .await?,
-        ),
+        DocCmd::Restore { doc, revision } => {
+            let doc = doc_ref(app, c, doc).await;
+            app.out.ser(
+                &c.restore_document(&doc, &RestoreRequest { revision })
+                    .await?,
+            )
+        }
     }
     Ok(())
 }
