@@ -312,10 +312,12 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
     let f = folder(st, req.folder.as_deref()).await?;
     std::fs::create_dir_all(&f)
         .map_err(|e| ApiError::internal(format!("create {}: {e}", f.display())))?;
-    if !st.primary() {
+    // --force also works on a machine that released the lock, so a
+    // damaged manifest after `push --release` can still be replaced.
+    if !st.primary() && !req.force {
         return Err(ApiError::new(
             ErrorCode::NotPrimary,
-            "this machine is not the primary; only the primary pushes",
+            "this machine is not the primary; only the primary pushes, or `llmtodo sync push --force` replaces the folder's copy",
         ));
     }
     let local_gen = local_generation(st).await?;
@@ -362,7 +364,10 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
         blocking(move || copy_missing(&from, &to).map_err(io_err("copy files"))).await?
     };
 
-    let generation = local_gen.max(remote.as_ref().map_or(0, |r| r.generation)) + 1;
+    // Saturates: a damaged manifest can name any generation.
+    let generation = local_gen
+        .max(remote.as_ref().map_or(0, |r| r.generation))
+        .saturating_add(1);
     let manifest = SyncManifest {
         owner_host: (!req.release).then(|| st.host.clone()),
         pushed_by: st.host.clone(),

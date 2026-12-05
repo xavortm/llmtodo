@@ -2451,6 +2451,41 @@ async fn sync_recovers_from_a_bad_manifest() {
     let v = b.ok(&owner(), "GET", "/v1/issues/ABC-1", Value::Null).await;
     assert_eq!(v["title"], "Written on A");
 
+    // After `push --release` no machine is the primary. A damaged manifest
+    // then is still replaced, and a huge generation saturates.
+    b.ok(
+        &owner(),
+        "POST",
+        "/v1/sync/push",
+        json!({ "folder": folder, "release": true }),
+    )
+    .await;
+    std::fs::write(
+        &manifest,
+        r#"{"client_version":"x","db_bytes":1,"generation":9223372036854775807,"owner_host":null,"pushed_at":"2026-12-05T06:51:02Z","pushed_by":"x","schema_version":1}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        b.err(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder })
+        )
+        .await,
+        "not_primary"
+    );
+    let r = b
+        .ok(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder, "force": true }),
+        )
+        .await;
+    assert_eq!(r["manifest"]["generation"], i64::MAX);
+    assert_eq!(r["manifest"]["owner_host"], "mac-b");
+
     // A is still the primary, but B took the lock: A's status says so.
     let st = a.ok(&owner(), "GET", "/v1/sync/status", Value::Null).await;
     assert_eq!(st["is_primary"], true);
