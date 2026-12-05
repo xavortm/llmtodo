@@ -1634,6 +1634,17 @@ impl Workspace {
             cx.notify();
             store.upsert(issue)
         });
+        if self.answers.read(cx).awaits(id) {
+            let store = self.store.read(cx);
+            let loaded = store.get(id).is_some_and(|i| i.description_loaded);
+            let open: Vec<u32> = store
+                .open_questions_of(id)
+                .iter()
+                .map(|q| q.number)
+                .collect();
+            self.answers
+                .update(cx, |a, cx| a.copy_came(id, loaded, &open, cx));
+        }
         let before = old.as_ref().map(|o| o.description.clone());
         let kept = self.close_editor_on_lock(id, before.as_deref(), cx);
         self.announce_claim(id, old.and_then(|o| o.claim).as_ref(), kept, cx);
@@ -3971,8 +3982,11 @@ impl Workspace {
         };
         match result {
             Ok(message) => {
-                self.answers
-                    .update(cx, |a, cx| a.clear(issue, number, window, cx));
+                // A picked option leaves a draft in the field alone.
+                if typed {
+                    self.answers
+                        .update(cx, |a, cx| a.clear(issue, number, window, cx));
+                }
                 if self.answers.read(cx).focused(window, cx) {
                     if self.inbox_shown(cx) {
                         self.inbox
@@ -4004,7 +4018,12 @@ impl Workspace {
                     cx,
                 );
             }
-            Err(message) => self.message = message.into(),
+            Err(message) => {
+                self.answers.update(cx, |a, cx| {
+                    a.set_error(issue, number, message.clone().into(), cx)
+                });
+                self.message = message.into();
+            }
         }
         cx.notify();
     }

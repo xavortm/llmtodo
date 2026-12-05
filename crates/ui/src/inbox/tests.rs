@@ -1097,3 +1097,48 @@ fn a_refused_answer_keeps_its_text_and_says_why(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// LLM-881: a picked option leaves a typed draft alone. When the server's
+/// copy shows the question answered by someone else meanwhile, the
+/// refusal's reason goes, since the question will not come back.
+#[gpui_kit::test]
+fn a_refusal_for_a_question_answered_meanwhile_leaves_no_reason(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    let issue = cx.read(|cx| view.read(cx).issue_by_key("LLM-103", cx).id);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |this, cx| this.run_command("inbox", window, cx));
+        window.render_frame(cx);
+        let field = view.read(cx).answers().read(cx).get(issue, 1).unwrap();
+        field.update(cx, |f, cx| f.set_value("a draft", window, cx));
+        view.update(cx, |this, cx| {
+            this.answer_question(issue, 1, "b".into(), window, cx)
+        });
+    })
+    .unwrap();
+    assert_eq!(answers(&mut requests).len(), 1);
+    let error =
+        |cx: &mut TestAppContext| cx.read(|cx| view.read(cx).answers().read(cx).error(issue, 1));
+    cx.read(|cx| {
+        let field = view.read(cx).answers().read(cx).get(issue, 1).unwrap();
+        assert_eq!(field.read(cx).value().as_ref(), "a draft");
+    });
+    view.update(cx, |this, cx| {
+        this.apply_event(
+            crate::model::backend::Event::WriteFailed {
+                key: "LLM-103".into(),
+                kind: WriteKind::Answer,
+                message: "Q1 is already answered".into(),
+                stale: false,
+                summary: None,
+            },
+            cx,
+        );
+    });
+    assert!(error(cx).is_some());
+    // The server's copy has Q1 answered, by an agent.
+    let server = cx.read(|cx| view.read(cx).issue_by_key("LLM-103", cx).clone());
+    assert!(server.description_loaded);
+    view.update(cx, |this, cx| this.receive_issue(server, cx));
+    assert_eq!(error(cx), None);
+}

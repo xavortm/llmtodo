@@ -141,6 +141,10 @@ pub struct AnswerInputs {
     /// Why a question's last answer was refused, shown under its card until
     /// the owner edits the field or answers again.
     errors: HashMap<(IssueId, u32), SharedString>,
+    /// Issues with a refused answer whose server copy has not come yet.
+    /// Until it comes, the app's copy still shows the answer, so the
+    /// question looks answered though the server kept it open.
+    awaiting: std::collections::HashSet<IssueId>,
     /// Drops fields the app no longer shows whenever the store changes.
     _store: Subscription,
 }
@@ -175,6 +179,7 @@ impl AnswerInputs {
             sent: VecDeque::new(),
             restore: HashMap::new(),
             errors: HashMap::new(),
+            awaiting: Default::default(),
             _store: store,
         }
     }
@@ -203,12 +208,40 @@ impl AnswerInputs {
         let feedback = &self.feedback;
         self.clear_feedback
             .retain(|issue| feedback.contains_key(issue));
-        // A refused answer's question is open again only once the server's
-        // copy comes, after the refusal. So its text and error stay while
-        // the issue does.
-        let kept = |&(issue, _): &(IssueId, u32)| store.get(issue).is_some_and(|i| !i.deleted);
+        self.awaiting
+            .retain(|&issue| store.get(issue).is_some_and(|i| !i.deleted));
+        let awaiting = &self.awaiting;
+        let kept = |&(issue, number): &(IssueId, u32)| {
+            awaiting.contains(&issue) || is_open(store, issue, number)
+        };
         self.restore.retain(|k, _| kept(k));
         self.errors.retain(|k, _| kept(k));
+    }
+
+    /// Whether a refused answer to `issue` waits for the server's copy.
+    pub fn awaits(&self, issue: IssueId) -> bool {
+        self.awaiting.contains(&issue)
+    }
+
+    /// The server's copy of `issue` came, with `open` its open question
+    /// numbers. A refused answer's question is open in it again, unless
+    /// someone else answered it meanwhile: then its text and reason go. A
+    /// copy without the text (`loaded` false) cannot tell, so they wait for
+    /// one that has it.
+    pub fn copy_came(
+        &mut self,
+        issue: IssueId,
+        loaded: bool,
+        open: &[u32],
+        cx: &mut Context<Self>,
+    ) {
+        if !loaded || !self.awaiting.remove(&issue) {
+            return;
+        }
+        let kept = |&(id, number): &(IssueId, u32)| id != issue || open.contains(&number);
+        self.restore.retain(|k, _| kept(k));
+        self.errors.retain(|k, _| kept(k));
+        cx.notify();
     }
 
     /// How many answer fields and feedback fields it holds, for tests.
@@ -322,6 +355,7 @@ impl AnswerInputs {
             self.restore.insert(at, text);
         }
         self.errors.insert(at, error);
+        self.awaiting.insert(sent.issue);
         cx.notify();
     }
 
@@ -412,6 +446,14 @@ impl AnswerInputs {
             input.update(cx, |state, cx| state.set_value("", window, cx));
         }
     }
+}
+
+/// Whether question `number` of `issue` is open in the store.
+fn is_open(store: &IssueStore, issue: IssueId, number: u32) -> bool {
+    store
+        .open_questions_of(issue)
+        .iter()
+        .any(|q| q.number == number)
 }
 
 /// The border of a question card. It alone marks the selected card, so the
