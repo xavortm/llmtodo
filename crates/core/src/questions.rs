@@ -503,7 +503,6 @@ pub fn check_answer(answer: &str) -> Result<(), PatchError> {
 ///
 /// The answer may run over several lines, but no line may start a new
 /// question or end the section (LLM-845).
-
 pub fn answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError> {
     check_answer(answer)?;
     let out = write_answer(src, id, answer)?;
@@ -545,15 +544,14 @@ fn write_answer(src: &str, id: &str, answer: &str) -> Result<String, PatchError>
     // An answer saved before LLM-845 kept its first line after the answer
     // mark, so a code fence there opened none, and its closing fence line
     // opens one that hides the rest of the section. Replacing that answer
-    // would drop everything after it.
-    // Read as it is stored, an answer that hides nothing leaves no fence
-    // open.
-    if let Some(start) = span.answer_start {
-        if crate::markdown::leaves_fence_open(&src[start..span.end]) {
-            return Err(PatchError::Structure(format!(
-                "Q{number}'s earlier answer leaves a code fence open or holds structure, so a new answer would drop the text after it. Fix the description first"
-            )));
-        }
+    // would drop everything after it. Read as it is stored, an answer that
+    // hides nothing leaves no fence open.
+    if let Some(start) = span.answer_start
+        && crate::markdown::leaves_fence_open(&src[start..span.end])
+    {
+        return Err(PatchError::Structure(format!(
+            "Q{number}'s earlier answer leaves a code fence open, so a new answer would drop the text after it. Fix the description first"
+        )));
     }
     let text = span.q.answer_text(answer);
     // A multi-line answer starts on its own line, so its first line reads
