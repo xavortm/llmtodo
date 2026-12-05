@@ -48,7 +48,7 @@ git -C "$dir/wt-sync" remote add origin https://github.com/example/demo-sync.git
 cd "$dir"
 
 export LLMTODO_DATA_DIR="$dir" LLMTODO_PORT=0 LLMTODO_NO_GITHUB=1 LLMTODO_NO_USAGE=1
-unset LLMTODO_SESSION HERDR_PANE_ID CLAUDE_CODE_SESSION_ID AI_AGENT CLAUDECODE CLAUDE_EFFORT LLMTODO_MODEL 2>/dev/null || true
+unset LLMTODO_SESSION HERDR_PANE_ID CLAUDE_CODE_SESSION_ID AI_AGENT CLAUDECODE CLAUDE_EFFORT LLMTODO_MODEL ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID 2>/dev/null || true
 
 # The first CLI call below starts a server for this folder. Stop it on every
 # exit, a failed seed included. `server stop` returns before the server has

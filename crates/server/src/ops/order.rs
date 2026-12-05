@@ -282,7 +282,7 @@ pub async fn rewrite_edges(w: &mut Write<'_>, parent_id: &str) -> ApiResult<()> 
                     cycle.extend(path);
                     return Err(ApiError::validation(format!(
                         "the order puts {from_key} before {to_key}, but that makes a cycle: {}. Remove the manual relation or change the order.",
-                        cycle.join(" blocks ")
+                        super::relations::cycle_text(&cycle)
                     ))
                     .with_details(json!({ "reason": "order_cycle", "cycle": cycle })));
                 }
