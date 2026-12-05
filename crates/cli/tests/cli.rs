@@ -1773,3 +1773,51 @@ async fn list_commands_print_tables_for_people() {
     );
     t.stop().await;
 }
+
+/// `--fields` that matches no field of the output warns on stderr and
+/// names the fields (LLM-852).
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_fields_warn() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["issue", "create", "-t", "One"]);
+    let run = |args: &[&str]| {
+        let out = t.cmd("s1", args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "version"]);
+    assert_eq!(stdout.trim(), "{}");
+    assert!(
+        stderr.contains("warning: no item of this output has --fields version."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("description_version"),
+        "lists the fields: {stderr}"
+    );
+
+    // A typo next to a good name is named too.
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "key,titel,status.nme"]);
+    assert!(stdout.contains("LLM-1"), "{stdout}");
+    assert!(stderr.contains("--fields titel, status.nme."), "{stderr}");
+
+    // Known fields and nested ones stay quiet.
+    let (_, stderr) = run(&["issue", "query", "--fields", "key,status.name"]);
+    assert!(!stderr.contains("--fields"), "{stderr}");
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", ","]);
+    assert!(
+        stdout.contains("\"key\""),
+        "an empty --fields filters nothing: {stdout}"
+    );
+    assert!(!stderr.contains("--fields"), "{stderr}");
+    let (_, stderr) = run(&["issue", "query", "--status", "Done", "--fields", "nope"]);
+    assert!(
+        !stderr.contains("--fields"),
+        "an empty list has no fields: {stderr}"
+    );
+    t.stop().await;
+}
