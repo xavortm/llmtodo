@@ -31,6 +31,60 @@ fn error_message(out: &std::process::Output) -> String {
     body["error"]["message"].as_str().unwrap().to_string()
 }
 
+/// LLM-843: an empty `llmtodo.db` with backups beside it lost its data. The
+/// server refuses it and names the backup, instead of starting an empty
+/// tracker. A new folder still starts.
+#[test]
+fn an_empty_database_with_backups_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(dir.path(), &["team", "create", "ABC", "Alpha"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(dir.path(), &["server", "backup"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stop_and_wait(dir.path());
+    // A daily backup can follow the manual one under load. The server names
+    // the newest.
+    let backup = llmtodo_server::db::newest_backup(dir.path()).unwrap();
+    std::fs::write(dir.path().join("llmtodo.db"), b"").unwrap();
+
+    let out = run(dir.path(), &["team", "list"]);
+    assert_eq!(out.status.code(), Some(7));
+    let message = error_message(&out);
+    assert!(message.contains("is empty"), "{message}");
+    assert!(message.contains(&backup.display().to_string()), "{message}");
+    assert_eq!(
+        std::fs::metadata(dir.path().join("llmtodo.db"))
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+/// Stops the folder's server and waits until it has let go of the lock, so
+/// its last checkpoint is done.
+fn stop_and_wait(dir: &Path) {
+    let out = run(dir, &["server", "stop"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = std::fs::File::open(dir.join("server.lock")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lock.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "the server still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// LLM-842: a server that cannot open its database exits at once. The CLI
 /// stops waiting then, and shows the server's own error, with the newest
 /// backup to restore.
