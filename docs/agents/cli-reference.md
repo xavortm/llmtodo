@@ -140,7 +140,7 @@ Create an issue
 - `--blocks <blocks>` (repeatable)
 - `--blocked-by <blocked_by>` (repeatable)
 - `--related <related>` (repeatable)
-- `--duplicate-of <duplicate_of>`: The original of this issue. A new issue in the Duplicate status needs it
+- `--duplicate-of <duplicate_of>`: The original of this issue. It sets the Duplicate status, which needs it
 - `--estimate-minutes <estimate_minutes>`: Estimated agent working time in minutes. A claim needs this
 - `--estimate-cost <estimate_cost>`: Estimated token cost in USD. A claim needs this
 
