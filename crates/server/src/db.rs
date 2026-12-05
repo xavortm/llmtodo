@@ -278,26 +278,41 @@ fn options(path: &Path) -> SqliteConnectOptions {
         .pragma("mmap_size", "268435456")
 }
 
-/// Refuses to open an empty `llmtodo.db` when `backups/` holds a backup
-/// (LLM-843). SQLite takes a 0-byte file for a new database, so a file
-/// truncated by a full disk or a bad copy would start as an empty tracker
-/// and hide the loss. A file whose WAL still holds pages is a database
-/// that was never checkpointed, and a folder with no backups is new.
+/// Refuses to open an empty `llmtodo.db` that lost its data (LLM-843).
+/// SQLite takes a 0-byte file for a new database, so a file truncated by a
+/// full disk or a bad copy would start as an empty tracker and hide the
+/// loss. It counts as lost when `backups/` holds a backup, or when the
+/// `-wal` file holds pages: SQLite writes the header to the main file when
+/// it turns WAL on, so only a truncation leaves an empty file beside a
+/// WAL, and opening it would delete the WAL. A new folder has neither.
 pub fn refuse_empty(data_dir: &Path) -> anyhow::Result<()> {
     let path = db_path(data_dir);
     let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
-    let mut wal = path.clone().into_os_string();
-    wal.push("-wal");
-    if len(&path) != Some(0) || len(Path::new(&wal)).is_some_and(|l| l > 0) {
+    if len(&path) != Some(0) {
         return Ok(());
     }
-    let Some(backup) = newest_backup(data_dir) else {
-        return Ok(());
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    let wal_pages = len(Path::new(&wal)).is_some_and(|l| l > 0);
+    let restore = match newest_backup(data_dir) {
+        Some(b) => format!(
+            "stop every llmtodo server, move it aside with its -wal and -shm files, and copy the newest backup, {}, in its place",
+            b.display()
+        ),
+        None if wal_pages => {
+            "stop every llmtodo server and move it aside with its -wal and -shm files, keeping them"
+                .to_string()
+        }
+        None => return Ok(()),
+    };
+    let why = if wal_pages {
+        "its -wal file still holds pages, which opening it would delete"
+    } else {
+        "backups exist, so its data is lost"
     };
     anyhow::bail!(
-        "{} is empty (0 bytes) while backups exist, so its data is lost; stop every llmtodo server, move it aside with its -wal and -shm files, and copy the newest backup, {}, in its place. To start an empty tracker instead, only move the files aside",
+        "{} is empty (0 bytes) while {why}; {restore}. To start an empty tracker instead, only move the files aside",
         path.display(),
-        backup.display(),
     )
 }
 
@@ -758,10 +773,10 @@ const LISTEN_GRACE: Duration = Duration::from_secs(60);
 mod tests {
     use super::*;
 
-    /// LLM-843: only an empty file with a backup beside it and no WAL is
-    /// refused.
+    /// LLM-843: an empty file is refused when a backup or the WAL shows it
+    /// lost data.
     #[test]
-    fn an_empty_database_is_refused_only_with_backups() {
+    fn an_empty_database_is_refused_when_it_lost_data() {
         let dir = tempfile::tempdir().unwrap();
         assert!(refuse_empty(dir.path()).is_ok(), "a new folder");
         std::fs::write(db_path(dir.path()), b"").unwrap();
@@ -774,9 +789,12 @@ mod tests {
         assert!(e.contains(&backup.display().to_string()), "{e}");
         let wal = dir.path().join("llmtodo.db-wal");
         std::fs::write(&wal, b"pages").unwrap();
-        assert!(refuse_empty(dir.path()).is_ok(), "the WAL holds the data");
+        assert!(refuse_empty(dir.path()).is_err(), "a WAL with a backup");
+        std::fs::remove_dir_all(&backups).unwrap();
+        let e = refuse_empty(dir.path()).unwrap_err().to_string();
+        assert!(e.contains("-wal file still holds pages"), "{e}");
         std::fs::write(&wal, b"").unwrap();
-        assert!(refuse_empty(dir.path()).is_err());
+        assert!(refuse_empty(dir.path()).is_ok(), "an empty WAL, no backups");
         std::fs::write(db_path(dir.path()), b"SQLite format 3").unwrap();
         assert!(refuse_empty(dir.path()).is_ok(), "a file with data");
     }
