@@ -8,7 +8,7 @@ use std::fmt;
 /// The longest issue or document title, in characters.
 pub const MAX_TITLE: usize = 500;
 /// The longest name of a label, project, status, team, milestone, view or
-/// actor part, in characters.
+/// human actor, in characters.
 pub const MAX_NAME: usize = 100;
 /// The longest git branch name, in characters.
 pub const MAX_BRANCH: usize = 255;
@@ -102,16 +102,10 @@ pub fn single_line<'a>(field: &str, value: &'a str, max: usize) -> Result<&'a st
 }
 
 /// [`single_line`] for a path that must also be absolute, such as a
-/// worktree. A path is not trimmed: a space at its end is part of a folder
-/// name. A blank value passes.
+/// worktree. Returns the trimmed path. An empty value passes.
 pub fn absolute_path<'a>(field: &str, value: &'a str) -> Result<&'a str, LineError> {
-    if value.chars().any(breaks_a_line) {
-        return Err(LineError::ControlCharacter {
-            field: field.to_string(),
-        });
-    }
-    single_line(field, value, MAX_PATH)?;
-    if !value.trim().is_empty() && !std::path::Path::new(value).is_absolute() {
+    let value = single_line(field, value, MAX_PATH)?;
+    if !value.is_empty() && !std::path::Path::new(value).is_absolute() {
         return Err(LineError::RelativePath {
             field: field.to_string(),
             value: value.to_string(),
@@ -166,10 +160,10 @@ mod tests {
     #[test]
     fn paths_must_be_absolute() {
         assert_eq!(
-            absolute_path("worktree", "/tmp/my disk "),
-            Ok("/tmp/my disk ")
+            absolute_path("worktree", " /tmp/my disk/x "),
+            Ok("/tmp/my disk/x")
         );
-        assert!(absolute_path("worktree", "/tmp/wt\n").is_err());
+        assert!(absolute_path("worktree", "/tmp/w\nt").is_err());
         assert_eq!(absolute_path("worktree", ""), Ok(""));
         let e = absolute_path("worktree", "rel/path").unwrap_err();
         assert_eq!(e.rule(), "absolute_path");

@@ -598,6 +598,18 @@ async fn single_line_fields_refuse_newlines_control_characters_and_length() {
         .await;
     assert_eq!(v["git"]["branch"], Value::Null, "{}", v["git"]);
     assert_eq!(v["git"]["worktree"], Value::Null, "{}", v["git"]);
+    // A worktree is not kept without its host.
+    let c = t.issue("Claimed 2", json!({})).await;
+    let mut bad = agent("bad-host");
+    bad.0.host = Some("h\nx".into());
+    bad.0.worktree = Some("/tmp/wt-host".into());
+    t.ok(&bad, "POST", &format!("/v1/issues/{c}/claim"), json!({}))
+        .await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{c}"), Value::Null)
+        .await;
+    assert_eq!(v["git"]["worktree"], Value::Null, "{}", v["git"]);
+    assert_eq!(v["git"]["branch"], "bad-host-branch", "{}", v["git"]);
     // A long model ID, such as a Bedrock ARN, fits.
     let mut arn = agent("arn");
     arn.0.actor.model = Some(format!("arn:aws:bedrock:{}", "x".repeat(130)));

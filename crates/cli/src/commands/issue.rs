@@ -588,11 +588,13 @@ fn preview_change(
 /// (LLM-847).
 fn worktree_change(path: Option<String>) -> Result<Change<String>, CliError> {
     Ok(match text_change(path) {
-        Change::Set(p) if !p.trim().is_empty() => {
-            // The real path when it exists, so `..` and links resolve as
-            // git reports them; else the path made absolute as typed.
-            let p = std::fs::canonicalize(&p)
-                .or_else(|_| std::path::absolute(&p))
+        Change::Set(p) if !p.trim().is_empty() && !p.trim().starts_with('/') => {
+            // A relative path: the real path when it exists, so `..`
+            // resolves; else the path made absolute as typed. An absolute
+            // path is sent as given.
+            let p = p.trim();
+            let p = std::fs::canonicalize(p)
+                .or_else(|_| std::path::absolute(p))
                 .map_err(|e| CliError::Usage(format!("--worktree: {e}")))?;
             Change::Set(p.to_string_lossy().into_owned())
         }

@@ -55,12 +55,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String>
     if let Some(s) = &req.slug {
         llmtodo_core::single_line("document slug", s, llmtodo_core::MAX_NAME)?;
     }
-    let mut slug = projects::slugify(req.slug.as_deref().unwrap_or(title));
-    // A slug made from a long title is cut to the name limit.
-    if let Some((cut, _)) = slug.char_indices().nth(llmtodo_core::MAX_NAME) {
-        slug.truncate(cut);
-        slug = slug.trim_end_matches('-').to_string();
-    }
+    let slug = projects::slugify(req.slug.as_deref().unwrap_or(title));
     if slug.is_empty() {
         return Err(ApiError::validation(
             "document slug is empty: give a title or --slug with letters or digits",

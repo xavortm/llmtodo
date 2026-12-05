@@ -18,6 +18,9 @@ pub async fn create(w: &mut Write<'_>, req: CreateTeam) -> ApiResult<String> {
     // Checked here, not in the store: the Linear import shares the store's
     // create and keeps Linear's names as they are.
     let name = llmtodo_core::single_line("team name", &req.name, llmtodo_core::MAX_NAME)?;
+    if name.is_empty() {
+        return Err(ApiError::validation("team name is empty"));
+    }
     let id = teams::create(w.c(), &key, name, None)
         .await
         .on_duplicate(&key, || format!("a team with key {key:?} already exists"))?;

@@ -246,14 +246,18 @@ pub fn clean_context(client: &mut ClientContext) {
     keep(&mut client.host, &|s| {
         single_line("host", s, MAX_NAME).is_ok()
     });
-    for v in [&mut client.branch, &mut client.host] {
+    for v in [&mut client.branch, &mut client.worktree, &mut client.host] {
         *v = v
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
     }
-    client.worktree = client.worktree.take().filter(|s| !s.trim().is_empty());
+    // A worktree names a folder on the host. Without the host the app
+    // would take it for a local folder.
+    if client.host.is_none() {
+        client.worktree = None;
+    }
 }
 
 /// True for a 7 to 64 character hex string, the only form a git commit
