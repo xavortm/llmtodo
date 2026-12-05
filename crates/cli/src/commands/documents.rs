@@ -80,9 +80,17 @@ pub enum DocCmd {
     },
 }
 
-/// Whether `r` is a document ID: a UUID, 36 hex digits and dashes.
+/// Whether `r` is a document ID: a UUID such as
+/// `01a245df-db3c-772f-9d94-e870270fd4ad`, dashes at 8, 13, 18 and 23.
 fn is_id(r: &str) -> bool {
-    r.len() == 36 && r.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    r.len() == 36
+        && r.char_indices().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == '-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// A bare slug, such as `spec`, is read in the default project from

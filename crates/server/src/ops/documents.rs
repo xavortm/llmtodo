@@ -47,7 +47,7 @@ pub async fn history(c: &mut Conn, r: &str, bodies: bool) -> ApiResult<History> 
 pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String> {
     let ctx = w.ctx;
 
-    let p = projects::resolve(w.c(), &req.project).await?;
+    let p = super::projects::live(w, &req.project).await?;
     let title = llmtodo_core::single_line("document title", &req.title, llmtodo_core::MAX_TITLE)?;
     if title.is_empty() {
         return Err(ApiError::validation("document title is empty"));
@@ -60,6 +60,22 @@ pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String>
         return Err(ApiError::validation(
             "document slug is empty: give a title or --slug with letters or digits",
         ));
+    }
+    // A trashed document keeps its slug. Checked before the insert, since
+    // Postgres reads nothing more in a transaction after a failed
+    // statement (LLM-859).
+    if documents::trashed_with_slug(w.c(), &p.id, &slug).await? {
+        let doc = format!("{}/{slug}", p.slug);
+        return Err(ApiError::conflict(format!(
+            "document {doc} is in the trash and holds its slug: restore it with `llmtodo doc restore {doc}`, or pick another slug"
+        ))
+        .with_details(serde_json::json!({
+            "reason": "duplicate",
+            "entity": "document",
+            "field": "slug",
+            "value": slug,
+            "trashed": true,
+        })));
     }
     let id = new_id();
     let t = now();
@@ -112,6 +128,7 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateDocument) -> ApiResul
             "document is in the trash; restore it first",
         ));
     }
+    super::projects::live(w, &d.project_id).await?;
     let mut changed = false;
     if let Some(title) = req.title.as_deref() {
         let title = llmtodo_core::single_line("document title", title, llmtodo_core::MAX_TITLE)?;
@@ -186,6 +203,8 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
     let ctx = w.ctx;
 
     let d = documents::resolve(w.c(), r).await?;
+    // A document comes back, or changes, only in a live project (LLM-859).
+    super::projects::live(w, &d.project_id).await?;
     match req.revision {
         None => {
             if d.deleted_at.is_none() {
