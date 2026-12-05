@@ -387,18 +387,30 @@ pub fn ask(
     validate_options(options)?;
     // Checked as written: the block holds the trimmed context.
     check_inner_text("the context", context.trim(), context_mark)?;
-    let (out, id) = add_question(src, text, context, options)?;
-    let mut expected = questions(src);
-    expected.push(Question {
-        id: id.clone(),
-        number: parse_id(&id).unwrap_or_default(),
-        text: text.to_string(),
-        context: String::new(),
-        options: options.to_vec(),
-        answer: None,
-    });
-    check_shapes("the context", (src, &expected), (&out, &questions(&out)))?;
-    Ok((out, id))
+    let checked = |context: &str| -> Result<(String, String), PatchError> {
+        let (out, id) = add_question(src, text, context, options)?;
+        let mut expected = questions(src);
+        expected.push(Question {
+            id: id.clone(),
+            number: parse_id(&id).unwrap_or_default(),
+            text: text.to_string(),
+            context: String::new(),
+            options: options.to_vec(),
+            answer: None,
+        });
+        check_shapes("the context", (src, &expected), (&out, &questions(&out)))?;
+        Ok((out, id))
+    };
+    match checked(context) {
+        // The same write with no context fails too, so the text already in
+        // the description is at fault, not the context.
+        Err(PatchError::Structure(_)) if checked("").is_err() => {
+            Err(PatchError::Structure(format!(
+                "the description cannot take a new question: its text leaves a code fence open, or its \"+++ {QUESTIONS_SECTION}\" section is broken. Fix the description first"
+            )))
+        }
+        r => r,
+    }
 }
 
 fn add_question(
@@ -810,5 +822,11 @@ mod tests {
             m.contains("line 1 `### Q5. phantom` would start a new question"),
             "{m}"
         );
+    }
+
+    #[test]
+    fn a_broken_description_is_blamed_not_the_context() {
+        let m = structure_err(ask("Notes:\n```\nsome code", "Ship?", "", &[]));
+        assert!(m.contains("leaves a code fence open"), "{m}");
     }
 }

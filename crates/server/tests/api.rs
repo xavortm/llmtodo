@@ -2114,8 +2114,6 @@ async fn answer_q1(t: &T, k: &str) -> Value {
     .await
 }
 
-/// Undo reopens the question and waits on the owner again, and the
-/// description is the same text as before the answer.
 /// LLM-845: an answer needs text. Only undo-answer opens a question again.
 #[tokio::test]
 async fn an_empty_answer_is_refused() {
@@ -2137,6 +2135,8 @@ async fn an_empty_answer_is_refused() {
     t.stop().await;
 }
 
+/// Undo reopens the question and waits on the owner again, and the
+/// description is the same text as before the answer.
 #[tokio::test]
 async fn undo_answer_reopens_the_question() {
     let t = T::new().await;

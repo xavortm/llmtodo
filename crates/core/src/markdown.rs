@@ -195,7 +195,8 @@ pub enum Patch {
     },
     /// Write the answer to one question, such as `Q1`. A single option
     /// letter expands to the option. An empty answer opens it again, but
-    /// the update route refuses one: only `undo-answer` opens a question.
+    /// the update route refuses one: `undo-answer` opens a question, with
+    /// its checks.
     AnswerQuestion { id: String, answer: String },
 }
 

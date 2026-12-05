@@ -103,8 +103,9 @@ pub enum IssueCmd {
         #[arg(long = "option", short = 'o')]
         options: Vec<String>,
         /// Background for the owner, in Markdown. Outside a code fence, no
-        /// line may be a `### Q<n>.` heading, an `**Answer:**` line, a `- a)`
-        /// option or a `+++` line.
+        /// line may be a `### Q<n>.` heading, an answer line (`**Answer:**` or
+        /// `Answer:`), an option line (`- a)`, `- a.`, `* a)` or `* a.`) or a
+        /// `+++` line.
         #[arg(long)]
         context: Option<String>,
     },
