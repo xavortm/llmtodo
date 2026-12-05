@@ -3,7 +3,7 @@
 use llmtodo_api_types::*;
 
 use super::j;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, OnDuplicate};
 use crate::state::Write;
 use crate::store::{self, projects, teams};
 
@@ -90,6 +90,14 @@ async fn set_color(w: &mut Write<'_>, id: &str, old: Option<&str>, color: &str) 
     .await
 }
 
+fn project_clash(slug: &str) -> String {
+    format!("a project with slug {slug:?} already exists")
+}
+
+fn milestone_clash(project: &str, name: &str) -> String {
+    format!("project {project} already has a milestone named {name:?}")
+}
+
 pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> {
     let name = req.name.trim();
     if name.is_empty() {
@@ -112,7 +120,8 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
         req.state.unwrap_or(ProjectState::Started).as_str(),
         &t,
     )
-    .await?;
+    .await
+    .on_duplicate(&slug, || project_clash(&slug))?;
     for team in &req.teams {
         let tid = teams::team_row(w.c(), team).await?.id;
         store::projects::add_team(w.c(), &id, tid).await?;
@@ -154,7 +163,9 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult
         if slug.is_empty() {
             return Err(ApiError::validation("project slug is empty"));
         }
-        store::projects::set_slug(w.c(), &slug, &p.id).await?;
+        store::projects::set_slug(w.c(), &slug, &p.id)
+            .await
+            .on_duplicate(&slug, || project_clash(&slug))?;
         w.event(
             EntityType::Project,
             &p.id,
@@ -343,7 +354,8 @@ pub async fn create_milestone(
         &req.target_date,
         pos,
     )
-    .await?;
+    .await
+    .on_duplicate(name, || milestone_clash(&p.slug, name))?;
     w.event(
         EntityType::Milestone,
         &id,
@@ -363,7 +375,9 @@ pub async fn update_milestone(w: &mut Write<'_>, id: &str, req: UpdateMilestone)
         if name.is_empty() {
             return Err(ApiError::validation("milestone name is empty"));
         }
-        store::projects::set_milestone_name(w.c(), name, id).await?;
+        store::projects::set_milestone_name(w.c(), name, id)
+            .await
+            .on_duplicate(name, || milestone_clash(&m.project_slug, name))?;
         w.event(
             EntityType::Milestone,
             id,
