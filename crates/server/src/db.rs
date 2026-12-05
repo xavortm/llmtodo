@@ -194,13 +194,14 @@ pub async fn create_test_database(admin_url: &str) -> anyhow::Result<String> {
 /// The file in a test's data folder that names its test database.
 pub const TEST_DATABASE_MARKER: &str = "test-postgres-url";
 
-/// How long a new test database of a data folder is safe from the sweep,
-/// while its test writes the marker into the folder.
+/// How long a new test database of a folder is safe from the sweep. Its
+/// marker is written before the database exists, so this is only a margin.
 const TEST_DATABASE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_secs(10);
 
 /// Creates a test database as [`create_test_database`] does. With `folder`,
-/// it belongs to that data folder instead of the process: a sweep drops it
-/// once the folder's marker is gone, which happens when the test's
+/// it belongs to that data folder instead of the process, and its URL is
+/// written to the folder's marker before the database exists. A sweep
+/// drops it once the marker is gone, which happens when the test's
 /// temporary folder is removed, even while the process runs on (LLM-873).
 pub async fn create_test_database_for(
     admin_url: &str,
@@ -225,16 +226,6 @@ pub async fn create_test_database_for(
     sweep_test_databases(&mut c, TEST_DATABASE_GRACE).await?;
     // Named after the sweep, so its age counts from its creation.
     let name = format!("llmtodo_test_{}", uuid::Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&mut c)
-        .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "COMMENT ON DATABASE {name} IS '{}'",
-        owner.to_comment().replace('\'', "''")
-    )))
-    .execute(&mut c)
-    .await?;
-    c.close().await?;
     let (base, query) = match admin_url.split_once('?') {
         Some((b, q)) => (b, format!("?{q}")),
         None => (admin_url, String::new()),
@@ -242,7 +233,22 @@ pub async fn create_test_database_for(
     let (prefix, _) = base
         .rsplit_once('/')
         .context("the test URL needs a database name")?;
-    Ok(format!("{prefix}/{name}{query}"))
+    let url = format!("{prefix}/{name}{query}");
+    if let TestOwner::Folder(dir) = &owner {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(TEST_DATABASE_MARKER), &url)?;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&mut c)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "COMMENT ON DATABASE {name} IS '{}'",
+        owner.to_comment(this_host()).replace('\'', "''")
+    )))
+    .execute(&mut c)
+    .await?;
+    c.close().await?;
+    Ok(url)
 }
 
 /// Who a test database belongs to, as its comment records it.
@@ -255,21 +261,41 @@ enum TestOwner {
 }
 
 impl TestOwner {
-    fn to_comment(&self) -> String {
+    /// `llmtodo-test host=<host> pid=<pid>` or `... dir=<folder>`.
+    fn to_comment(&self, host: &str) -> String {
         match self {
-            TestOwner::Process(pid) => format!("llmtodo-test pid={pid}"),
-            TestOwner::Folder(dir) => format!("llmtodo-test dir={}", dir.display()),
+            TestOwner::Process(pid) => format!("llmtodo-test host={host} pid={pid}"),
+            TestOwner::Folder(dir) => format!("llmtodo-test host={host} dir={}", dir.display()),
         }
     }
 
-    fn from_comment(comment: &str) -> Option<Self> {
-        let rest = comment.strip_prefix("llmtodo-test ")?;
-        if let Some(pid) = rest.strip_prefix("pid=") {
-            return pid.parse().ok().map(TestOwner::Process);
+    /// The owner and its host, which is `None` in a comment without one.
+    fn from_comment(comment: &str) -> Option<(Option<&str>, Self)> {
+        let mut rest = comment.strip_prefix("llmtodo-test ")?;
+        let mut host = None;
+        if let Some(after) = rest.strip_prefix("host=") {
+            let (h, tail) = after.split_once(' ')?;
+            host = Some(h);
+            rest = tail;
         }
-        rest.strip_prefix("dir=")
-            .map(|d| TestOwner::Folder(PathBuf::from(d)))
+        let owner = if let Some(pid) = rest.strip_prefix("pid=") {
+            TestOwner::Process(pid.parse().ok()?)
+        } else {
+            TestOwner::Folder(PathBuf::from(rest.strip_prefix("dir=")?))
+        };
+        Some((host, owner))
     }
+}
+
+/// This machine, as test database comments name it. A process id or a
+/// folder means something only on the machine, or container, that wrote it.
+fn this_host() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let host = crate::default_host();
+        // Kept free of spaces, which end the host in a comment.
+        host.replace(' ', "_")
+    })
 }
 
 /// The ids of the processes running on this machine, or `None` when `ps`
@@ -295,9 +321,9 @@ const TEST_DATABASE_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_h
 
 /// Drops the test databases whose test has ended, and returns their names:
 /// those of a process that no longer runs, and those of a data folder with
-/// no marker left. A folder's database younger than `grace` stays, as its
-/// test may not have written its marker yet. A database with no owner,
-/// from an older build, stays for 30 minutes, and any other for
+/// no marker left, both of this machine. A folder's database younger than
+/// `grace` stays. A database of another
+/// machine, or with no owner, stays for 30 minutes, and any other for
 /// [`TEST_DATABASE_MAX_AGE`] at most. A folder that cannot be read keeps
 /// its database.
 #[doc(hidden)]
@@ -312,7 +338,8 @@ pub async fn sweep_test_databases(
     .fetch_all(&mut *c)
     .await?;
     let now = Timestamp::now();
-    let live = live_processes();
+    let host = this_host();
+    let mut live: Option<Option<std::collections::HashSet<u32>>> = None;
     let mut dropped = Vec::new();
     for (db, comment) in found {
         let Some(made) = uuid::Uuid::try_parse(db.trim_start_matches("llmtodo_test_"))
@@ -326,14 +353,29 @@ pub async fn sweep_test_databases(
             continue;
         };
         let age = now.duration_since(made);
-        let ended = match comment.as_deref().and_then(TestOwner::from_comment) {
-            // The process ran when it made the database, so it needs no
-            // grace. When `ps` cannot tell, the 30-minute rule holds.
+        let owner = comment
+            .as_deref()
+            .and_then(TestOwner::from_comment)
+            .filter(|(h, _)| h.is_none_or(|h| h == host))
+            .map(|(_, owner)| owner);
+        let ended = match owner {
             Some(_) if age > TEST_DATABASE_MAX_AGE => true,
-            Some(TestOwner::Process(pid)) => match &live {
-                Some(live) => !live.contains(&pid),
-                None => age > jiff::SignedDuration::from_mins(30),
-            },
+            Some(TestOwner::Process(pid)) => {
+                // `ps` runs once a sweep, off the async thread, and only
+                // when a process owns a database.
+                if live.is_none() {
+                    live = Some(
+                        tokio::task::spawn_blocking(live_processes)
+                            .await
+                            .ok()
+                            .flatten(),
+                    );
+                }
+                match live.as_ref().and_then(Option::as_ref) {
+                    Some(live) => !live.contains(&pid),
+                    None => age > jiff::SignedDuration::from_mins(30),
+                }
+            }
             Some(TestOwner::Folder(dir)) => {
                 age > grace && matches!(dir.join(TEST_DATABASE_MARKER).try_exists(), Ok(false))
             }

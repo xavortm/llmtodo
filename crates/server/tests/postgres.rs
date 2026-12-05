@@ -624,17 +624,31 @@ async fn db_exists(c: &mut sqlx::PgConnection, name: String) -> bool {
 async fn the_sweep_drops_databases_of_ended_tests() {
     use sqlx::Connection as _;
     needs_postgres!(admin);
+    if !std::process::Command::new("ps")
+        .args(["-A", "-o", "pid="])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skipped: the sweep needs ps to tell which processes run");
+        return;
+    }
+    let marker = llmtodo_server::db::TEST_DATABASE_MARKER;
     let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
     let ended_pid = {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         child.wait().unwrap();
         child.id()
     };
-    // A fresh database of a folder with no marker yet stays for a moment.
-    let unmarked = tempfile::tempdir().unwrap();
-    let fresh = llmtodo_server::db::create_test_database_for(&admin, Some(unmarked.path()))
+    // A folder's database: its marker holds the URL before the database
+    // exists, so no sweep finds it without one.
+    let folder = tempfile::tempdir().unwrap();
+    let fresh = llmtodo_server::db::create_test_database_for(&admin, Some(folder.path()))
         .await
         .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join(marker)).unwrap(),
+        fresh
+    );
     let fresh = fresh.rsplit('/').next().unwrap().to_string();
 
     // Names from the past: five minutes is past the sweep's grace.
@@ -649,13 +663,16 @@ async fn the_sweep_drops_databases_of_ended_tests() {
     };
     let old = || aged(jiff::SignedDuration::from_mins(5));
     let running = tempfile::tempdir().unwrap();
-    std::fs::write(running.path().join("test-postgres-url"), "x").unwrap();
+    std::fs::write(running.path().join(marker), "x").unwrap();
     let removed = tempfile::tempdir().unwrap().path().to_path_buf();
     let cases = [
         (old(), format!("pid={}", std::process::id()), true),
         (old(), format!("pid={ended_pid}"), false),
         (old(), format!("dir={}", running.path().display()), true),
         (old(), format!("dir={}", removed.display()), false),
+        // Another machine's process: its ids mean nothing here, so only
+        // age counts.
+        (old(), format!("host=elsewhere pid={ended_pid}"), true),
         // Past three hours, even a running process's database goes.
         (
             aged(jiff::SignedDuration::from_hours(4)),
@@ -683,7 +700,10 @@ async fn the_sweep_drops_databases_of_ended_tests() {
     for (name, owner, kept) in &cases {
         assert_eq!(db_exists(&mut c, name.clone()).await, *kept, "{owner}");
     }
-    assert!(db_exists(&mut c, fresh.clone()).await, "a fresh one stays");
+    assert!(
+        db_exists(&mut c, fresh.clone()).await,
+        "a marked folder's stays"
+    );
     assert!(
         !db_exists(&mut c, gone).await,
         "an ended process needs no grace"
@@ -695,7 +715,7 @@ async fn the_sweep_drops_databases_of_ended_tests() {
         .await
         .unwrap();
     assert!(!db_exists(&mut c, cases[2].0.clone()).await);
-    for name in [&cases[0].0, &fresh] {
+    for name in [&cases[0].0, &cases[4].0, &fresh] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE IF EXISTS {name}"
         )))
@@ -725,9 +745,11 @@ async fn a_test_database_belongs_to_its_data_folder() {
     .fetch_one(&mut c)
     .await
     .unwrap();
-    assert_eq!(
-        comment,
-        Some(format!("llmtodo-test dir={}", dir.path().display()))
+    let comment = comment.unwrap();
+    assert!(
+        comment.starts_with("llmtodo-test host=")
+            && comment.ends_with(&format!(" dir={}", dir.path().display())),
+        "{comment}"
     );
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
         .execute(&mut c)

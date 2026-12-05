@@ -104,12 +104,11 @@ pub async fn test_database(data_dir: &Path) -> Database {
                 Err(_) => {
                     // The database goes with the folder: once the test
                     // removes it, the next sweep drops the database.
-                    let url = db::create_test_database_for(&admin, Some(data_dir))
+                    // It writes the marker itself, before the database
+                    // exists, so no sweep can find it without one.
+                    db::create_test_database_for(&admin, Some(data_dir))
                         .await
-                        .expect("create a test database on LLMTODO_TEST_POSTGRES_URL");
-                    std::fs::create_dir_all(data_dir).ok();
-                    std::fs::write(&marker, &url).expect("write the test database marker");
-                    url
+                        .expect("create a test database on LLMTODO_TEST_POSTGRES_URL")
                 }
             };
             Database::Postgres { url }
