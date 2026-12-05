@@ -435,8 +435,8 @@ List statuses of one team, or of every team
 - `--type <kind>` (required)
 - `--color <color>`
 - `--position <position>`
-- `--review` (one of: true, false): Mark it a review status: tickets here wait for a review, and a move here ends the agent's claim
-- `--review-role <review_role>`: Who reviews here: `agent` for a reviewer agent that passes tickets on to the owner, or `owner`. Implies `--review`. The owner when left out
+- `--review <review>` (one of: true, false): Mark it a review status: tickets here wait for a review, and a move here ends the agent's claim. Only a `started` status can be one. `--review` alone means `--review true`, as in `status update`. It may take a value, so put it after TEAM and NAME, or write `--review=true`
+- `--review-role <review_role>`: Who reviews here: `agent` for a reviewer agent that passes tickets on to the owner, or `owner`. Implies `--review`. The owner when left out. A team has at most one status with the `agent` role
 
 ### `llmtodo status update`
 
@@ -444,12 +444,12 @@ List statuses of one team, or of every team
 - `--name <name>`
 - `--color <color>`
 - `--position <position>`
-- `--review <review>` (one of: true, false): Set or clear the review flag. `true` also ends the claims on issues in this status
-- `--review-role <review_role>`: Who reviews here: `agent` or `owner`. Also sets the review flag
+- `--review <review>` (one of: true, false): Set or clear the review flag: `--review` or `--review true` sets it, `--review false` clears it. Setting it also ends the claims on issues in this status. Only a `started` status can be a review status
+- `--review-role <review_role>`: Who reviews here: `agent` or `owner`. Also sets the review flag. A team has at most one status with the `agent` role
 
 ### `llmtodo status delete`
 
-Delete a status no issue uses
+Delete a status no issue uses and that is not the team's PR-open or PR-merged status
 
 - `<id>`
 
@@ -553,7 +553,7 @@ List documents, or search their titles and bodies
 
 ### `llmtodo doc view`
 
-Read a document by ID or `project/slug`
+Read a document by ID, `project/slug`, or a bare slug in the default project from `.llmtodo.toml`
 
 - `<doc>`
 
@@ -567,7 +567,7 @@ Read a document by ID or `project/slug`
 
 ### `llmtodo doc update`
 
-Change a title, replace the body, or patch one section
+Change a title, replace the body, or patch one section. The document is named as for `view`
 
 - `<doc>`
 - `--title <title>`
@@ -583,14 +583,20 @@ Change a title, replace the body, or patch one section
 
 ### `llmtodo doc delete`
 
+Move a document to the trash. Named as for `view`
+
 - `<doc>`
 
 ### `llmtodo doc history`
+
+A document's revisions. Named as for `view`
 
 - `<doc>`
 - `--bodies` (one of: true, false): Include the full text of every revision
 
 ### `llmtodo doc restore`
+
+Restore a trashed document, or an older revision. Named as for `view`
 
 - `<doc>`
 - `--revision <revision>`
