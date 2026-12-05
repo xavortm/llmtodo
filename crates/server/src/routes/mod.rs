@@ -203,6 +203,8 @@ pub fn router(state: AppState) -> Router {
                 "no such endpoint; see `llmtodo schema`",
             )
         })
+        // Innermost, so the other layers still shape the 500.
+        .layer(middleware::from_fn(catch_panic))
         .layer(middleware::from_fn_with_state(state.clone(), record_route))
         .layer(middleware::from_fn_with_state(state.clone(), offline))
         .layer(middleware::from_fn_with_state(
@@ -211,6 +213,30 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn(guard))
         .with_state(state)
+}
+
+/// Turns a panic in a handler into a 500 with the JSON error shape, so a
+/// client sees the server's error instead of a dropped connection, which it
+/// would report as an unreachable server (LLM-840).
+async fn catch_panic(req: Request, next: Next) -> Response {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await
+    {
+        Ok(res) => res,
+        Err(panic) => {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            ApiError::internal(format!(
+                "the server hit a bug and dropped this request: {what}"
+            ))
+            .into_response()
+        }
+    }
 }
 
 /// Adds the request's route to `route_log` while a test records.
@@ -296,4 +322,37 @@ async fn guard(req: Request, next: Next) -> Response {
     res.headers_mut()
         .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    /// LLM-840: a handler that panics answers 500 with the JSON error shape.
+    #[tokio::test]
+    async fn a_panic_answers_with_a_json_error() {
+        let app: Router = Router::new()
+            .route(
+                "/boom",
+                get(|| async {
+                    let n: Vec<u64> = Vec::new();
+                    n[3].to_string()
+                }),
+            )
+            .layer(middleware::from_fn(catch_panic));
+        let req = Request::builder()
+            .uri("/boom")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 500);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "internal", "{v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("index out of bounds"), "{message}");
+    }
 }

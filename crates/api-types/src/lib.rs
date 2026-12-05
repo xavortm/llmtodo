@@ -1577,6 +1577,29 @@ pub struct ActorList {
 mod tests {
     use super::*;
 
+    /// LLM-840: sums saturate, and a count no request can use is caught.
+    #[test]
+    fn token_sums_saturate() {
+        let big = TokenUsage {
+            requests: 1,
+            input: u64::MAX,
+            output: u64::MAX,
+            ..TokenUsage::default()
+        };
+        let mut sum = big;
+        sum.add(&big);
+        assert_eq!((sum.requests, sum.input), (2, u64::MAX));
+        assert_eq!(sum.total(), u64::MAX);
+        assert!(!big.is_plausible());
+        let fine = TokenUsage {
+            requests: 2,
+            input: 2 * TokenUsage::MAX_PER_REQUEST,
+            ..TokenUsage::default()
+        };
+        assert!(fine.is_plausible());
+        assert!(TokenUsage::default().is_plausible());
+    }
+
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(ErrorCode::ClaimHeld.exit_code(), 4);
@@ -1733,17 +1756,41 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// The most tokens of one kind that one API request can use. A count
+    /// above it comes from a damaged or made-up transcript line (LLM-840).
+    pub const MAX_PER_REQUEST: u64 = 10_000_000;
+
+    /// The sums saturate, so a bad count can never overflow (LLM-840).
     pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_write_5m + self.cache_write_1h + self.cache_read
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+            .saturating_add(self.cache_read)
     }
 
     pub fn add(&mut self, o: &TokenUsage) {
-        self.requests += o.requests;
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_write_5m += o.cache_write_5m;
-        self.cache_write_1h += o.cache_write_1h;
-        self.cache_read += o.cache_read;
+        self.requests = self.requests.saturating_add(o.requests);
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(o.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+    }
+
+    /// Whether every count fits its requests: at most
+    /// [`Self::MAX_PER_REQUEST`] tokens of each kind per request.
+    pub fn is_plausible(&self) -> bool {
+        let max = self.requests.saturating_mul(Self::MAX_PER_REQUEST);
+        [
+            self.input,
+            self.output,
+            self.cache_write_5m,
+            self.cache_write_1h,
+            self.cache_read,
+        ]
+        .iter()
+        .all(|&n| n <= max)
     }
 
     /// `self - o`, or None when any count went down, such as after a new

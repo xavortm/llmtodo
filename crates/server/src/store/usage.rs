@@ -48,6 +48,10 @@ pub async fn prices(conn: &mut Conn) -> ApiResult<BTreeMap<String, ModelPrice>> 
 
 pub type WorkSessionRow = (String, String, String, i64);
 
+/// The most API requests one report can add. Far above any real session,
+/// and low enough that stored sums stay far from overflow.
+const MAX_REQUESTS_PER_REPORT: u64 = 10_000_000;
+
 type Row = (String, i64, i64, i64, i64, i64, i64);
 
 fn to_usage(r: &Row) -> TokenUsage {
@@ -93,7 +97,13 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
             None => *now,
             Some(s) => now.since(&to_usage(s)).unwrap_or(*now),
         };
-        if !delta.is_zero() {
+        // A damaged or made-up transcript reports counts that no request
+        // can use. They are marked seen but never counted (LLM-840).
+        let plausible = delta.is_plausible() && delta.requests <= MAX_REQUESTS_PER_REPORT;
+        if !plausible {
+            tracing::warn!(%transcript, %model, ?delta, "ignored implausible token usage");
+        }
+        if plausible && !delta.is_zero() {
             backend::query(
                 "INSERT INTO work_session_usage (work_session_id, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (work_session_id, model) DO UPDATE SET requests = work_session_usage.requests + excluded.requests, input = work_session_usage.input + excluded.input, output = work_session_usage.output + excluded.output,

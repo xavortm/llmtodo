@@ -2513,6 +2513,65 @@ async fn usage_goes_to_the_ticket_being_written() {
     t.stop().await;
 }
 
+/// LLM-840: usage that no request could use is never counted, so sums stay
+/// sane and the usage report still answers.
+#[tokio::test]
+async fn implausible_usage_is_not_counted() {
+    let t = T::new().await;
+    let a = t.issue("A", json!({})).await;
+    let b = t.issue("B", json!({})).await;
+    let with = |requests: u64, input: u64| {
+        let mut w = agent("u2");
+        w.0.transcript_path = Some("/tmp/transcript-u2.jsonl".into());
+        let u = TokenUsage {
+            requests,
+            input,
+            ..TokenUsage::default()
+        };
+        w.0.usage = Some([("claude-opus-5-5".to_string(), u)].into());
+        w
+    };
+    // One request with 2^63 input tokens: ignored, but seen.
+    let v = t
+        .ok(
+            &with(1, 1 << 63),
+            "PATCH",
+            &format!("/v1/issues/{a}"),
+            json!({ "priority": "low" }),
+        )
+        .await;
+    assert!(v.get("cost_usd").is_none(), "{v}");
+    // The next request adds 100 tokens on top of the bad count: counted.
+    let v = t
+        .ok(
+            &with(2, (1 << 63) + 100),
+            "PATCH",
+            &format!("/v1/issues/{b}"),
+            json!({ "priority": "low" }),
+        )
+        .await;
+    let ub = &v["usage"]["by_model"]["claude-opus-5-5"];
+    assert_eq!(
+        (ub["requests"].as_u64(), ub["input"].as_u64()),
+        (Some(1), Some(100))
+    );
+    // Counts at the top of the range on another transcript.
+    let mut w = with(1, u64::MAX);
+    w.0.transcript_path = Some("/tmp/transcript-u3.jsonl".into());
+    t.ok(
+        &w,
+        "PATCH",
+        &format!("/v1/issues/{a}"),
+        json!({ "priority": "high" }),
+    )
+    .await;
+
+    let r = t.ok(&owner(), "GET", "/v1/usage", Value::Null).await;
+    assert_eq!(r["total"]["total_tokens"], 100, "{r}");
+    assert_eq!(r["issues"].as_array().unwrap().len(), 1, "{r}");
+    t.stop().await;
+}
+
 #[tokio::test]
 async fn waiting_on_agent_or_owner() {
     let t = T::new().await;
