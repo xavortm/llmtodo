@@ -211,10 +211,15 @@ pub struct DayChart {
     drawn: Option<(SharedString, usize)>,
     /// The day under the pointer, by index. The readout shows it.
     hovered: Option<usize>,
-    /// The top of the hovered day's cell, and when its list opened. For a
-    /// moment the pointer may climb over the days above it to reach the
-    /// list, which opens on the strip's top edge.
-    aim: Option<(gpui_kit::Pixels, std::time::Instant)>,
+    /// The top of the hovered day's cell while its list shows. The list
+    /// opens on the strip's top edge, so the pointer climbs over the days
+    /// above to reach it, and they wait (LLM-657).
+    aim: Option<gpui_kit::Pixels>,
+    /// The day, or no day, the pointer reached while climbing, with the
+    /// pointer's x. It takes over once the pointer rests there for
+    /// [`AIM_FOR`].
+    pending: Option<(Option<usize>, gpui_kit::Pixels)>,
+    settle: Option<gpui_kit::Task<()>>,
     /// The strip's bounds at the last paint. The day list opens on its top
     /// edge.
     bounds: std::rc::Rc<std::cell::Cell<gpui_kit::Bounds<gpui_kit::Pixels>>>,
@@ -252,6 +257,8 @@ impl DayChart {
             drawn: None,
             hovered: None,
             aim: None,
+            pending: None,
+            settle: None,
             bounds: Default::default(),
             cache: Default::default(),
             #[cfg(test)]
@@ -289,6 +296,63 @@ impl DayChart {
             days: days.clone(),
         });
         days
+    }
+
+    /// The pointer moved onto day `next`, or off every day, at `x`. While
+    /// a day's list shows and the pointer is above that day's cell, it is
+    /// climbing to the list: the move waits, and takes over only once the
+    /// pointer rests for [`AIM_FOR`]. Each further move up starts the wait
+    /// again.
+    fn point_at(
+        &mut self,
+        next: Option<usize>,
+        pointer: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(top) = self.aim
+            && pointer.y < top
+        {
+            self.pending = Some((next, pointer.x));
+            self.settle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(AIM_FOR).await;
+                this.update(cx, |this, cx| {
+                    if let Some((next, x)) = this.pending.take() {
+                        this.aim = None;
+                        this.show(next, x, cx);
+                    }
+                })
+                .ok();
+            }));
+            return;
+        }
+        self.pending = None;
+        self.settle = None;
+        self.show(next, pointer.x, cx);
+    }
+
+    /// Makes day `next` the hovered one, and shows its list when it has
+    /// tasks.
+    fn show(&mut self, next: Option<usize>, x: gpui_kit::Pixels, cx: &mut Context<Self>) {
+        if next == self.hovered {
+            return;
+        }
+        self.hovered = next;
+        cx.notify();
+        let days = self.days(cx);
+        let day = next.and_then(|ix| days.get(ix));
+        let shown = day.filter(|d| !d.created.is_empty() || !d.completed.is_empty());
+        let strip = self.bounds.get();
+        self.aim = shown.and(next).map(|ix| {
+            let m = Metrics::now(cx);
+            let lead = days
+                .first()
+                .map_or(0, |d| d.date.weekday().to_monday_zero_offset() as usize);
+            let row = (lead + ix) % 7;
+            strip.top() + px(m.pad_top + row as f32 * (m.cell + m.gap))
+        });
+        // The list opens above the pointer, on the strip's top edge.
+        let at = point(x, strip.top() - px(1.));
+        cx.emit(DayChartEvent::Hover(shown.map(|d| (d.date, at))));
     }
 }
 
@@ -365,16 +429,14 @@ pub fn month_labels(days: &[Day], lead: usize) -> Vec<Option<civil::Date>> {
             (monday.date.day() <= 7).then_some(monday.date)
         })
         .collect();
-    if let Some(first) = out.first_mut()
-        && first.is_none()
-    {
+    if let Some(last) = out.last_mut() {
+        *last = None;
+    }
+    if out.len() > 1 && out[0].is_none() {
         let next = out.iter().skip(1).position(Option::is_some).map(|p| p + 1);
         if next.is_none_or(|n| n >= 3) {
             out[0] = days.first().map(|d| d.date);
         }
-    }
-    if let Some(last) = out.last_mut() {
-        *last = None;
     }
     out
 }
@@ -418,6 +480,8 @@ impl Render for DayChart {
             self.drawn = Some((slug, days.len()));
             self.hovered = None;
             self.aim = None;
+            self.pending = None;
+            self.settle = None;
             // The offset clamps at layout, so this lands on the newest week.
             self.scroll.set_offset(point(px(-1e6), px(0.)));
         }
@@ -462,19 +526,28 @@ impl Render for DayChart {
             let empty = day.created.is_empty() && day.completed.is_empty();
             let is_hovered = hovered == Some(ix);
             let this_level = level(day, most);
-            let row = (lead + ix) % 7;
-            let visual = cell(this_level, m, fill, line, cut)
-                // The hovered day gets a ring just outside its cell.
-                .when(is_hovered, |this| {
-                    this.rounded(px(1.)).shadow(vec![
-                        gpui_kit::BoxShadow::new(px(0.), px(0.), ring).spread_radius(px(1.)),
-                    ])
-                });
+            let visual = cell(this_level, m, fill, line, cut);
             div()
                 .id(SharedString::from(format!("day-{date}")))
                 .test_support()
+                .relative()
                 .flex_none()
                 .size(px(slot))
+                // The hovered day gets a ring just outside its cell, a
+                // border, so an empty cell stays an outline inside it.
+                .when(is_hovered, |this| {
+                    this.child(
+                        div()
+                            .id("day-ring")
+                            .test_support()
+                            .absolute()
+                            .top(px(-1.))
+                            .left(px(-1.))
+                            .size(px(m.cell + 2.))
+                            .border_1()
+                            .border_color(ring),
+                    )
+                })
                 .child(if this_level == Level::Busy {
                     visual
                         .id(SharedString::from(format!("day-busy-{date}")))
@@ -484,38 +557,17 @@ impl Render for DayChart {
                     visual.into_any_element()
                 })
                 .on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                    // Climbing over days, the target is the last one
+                    // entered, not the one being left.
+                    let current = this.pending.map_or(this.hovered, |(p, _)| p);
                     let next = if *over {
                         Some(ix)
-                    } else if this.hovered == Some(ix) {
+                    } else if current == Some(ix) {
                         None
                     } else {
-                        this.hovered
+                        return;
                     };
-                    if next == this.hovered {
-                        return;
-                    }
-                    // On its way up to the open list, the pointer passes
-                    // the days above the hovered one. They wait a moment.
-                    let y = window.mouse_position().y;
-                    let now = cx.background_executor().now();
-                    if let Some((top, at)) = this.aim
-                        && y < top
-                        && now < at + AIM_FOR
-                    {
-                        return;
-                    }
-                    this.hovered = next;
-                    cx.notify();
-                    // A day with tasks shows its list above the pointer;
-                    // anywhere else lets it go.
-                    let shown = next == Some(ix) && !empty;
-                    let strip = this.bounds.get();
-                    this.aim = shown.then(|| {
-                        let m = Metrics::now(cx);
-                        (strip.top() + px(m.pad_top + row as f32 * slot), now)
-                    });
-                    let at = point(window.mouse_position().x, strip.top() - px(1.));
-                    cx.emit(DayChartEvent::Hover(shown.then_some((date, at))));
+                    this.point_at(next, window.mouse_position(), cx);
                 }))
                 .when(!empty, |this| {
                     this.cursor_pointer().on_click(cx.listener(
@@ -603,12 +655,12 @@ impl Render for DayChart {
             .size_full()
             // Leaving the strip lets the day go, even one the pointer was
             // aiming past.
-            .on_hover(cx.listener(|this, over: &bool, _, cx| {
-                if !*over && this.hovered.is_some() {
-                    this.hovered = None;
+            .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                if !*over {
                     this.aim = None;
-                    cx.notify();
-                    cx.emit(DayChartEvent::Hover(None));
+                    this.pending = None;
+                    this.settle = None;
+                    this.show(None, window.mouse_position().x, cx);
                 }
             }))
             .border_t_1()

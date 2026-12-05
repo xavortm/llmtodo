@@ -205,6 +205,9 @@ fn the_grid_names_each_month_once() {
     // names, so it names no month.
     let days = span(date(2026, 10, 14), 55);
     assert_eq!(month_labels(&days, 2)[8], None);
+    // Two columns: the second, the last, names none, so the first does.
+    let days = span(date(2026, 10, 28), 12);
+    assert_eq!(month_labels(&days, 2), [Some(date(2026, 10, 28)), None]);
     // A project younger than a week has one column and no month name.
     assert_eq!(month_labels(&span(date(2026, 12, 1), 3), 1), [None]);
     // Starting Fri Oct 30, Nov 2 is the next column: the first stays blank.
@@ -487,9 +490,11 @@ fn hovering_a_day_shows_its_list(cx: &mut TestAppContext) {
 }
 
 /// The pointer can climb from a day to its list over the days above it:
-/// for a moment they do not take over. A move down or a pause lets them.
+/// they wait while it moves up, however long the list was read first, and
+/// a day it rests on takes over after a moment. A move down is at once.
 #[gpui_kit::test]
 fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
+    use crate::issues::day_chart::AIM_FOR;
     let (handle, view) = open(cx);
     let shown = |cx: &mut TestAppContext| {
         cx.read(|cx| {
@@ -501,32 +506,57 @@ fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         })
     };
+    let hover = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| window.hover(id, cx))
+            .unwrap();
+    };
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |this, cx| {
             this.set_scope(Scope::Project("app".into()), cx)
         });
         window.render_frame(cx);
-        // Wed Nov 4 holds LLM-107.
-        window.hover("day-2026-11-04", cx);
     })
     .unwrap();
+    // Wed Nov 4 holds LLM-107.
+    hover("day-2026-11-04", cx);
     assert_eq!(shown(cx), ["LLM-107"]);
-    cx.executor()
-        .advance_clock(std::time::Duration::from_millis(400));
     // Down the same week to Sun Nov 8 (LLM-103): it takes over at once.
-    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-08", cx))
-        .unwrap();
+    hover("day-2026-11-08", cx);
     assert_eq!(shown(cx), ["LLM-103"]);
-    // Up over Mon Nov 2 (LLM-109) toward the list: Nov 8 stays.
-    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-02", cx))
-        .unwrap();
+    // The owner reads the list, then climbs over Mon Nov 2 (LLM-109).
+    cx.executor().advance_clock(AIM_FOR * 3);
+    hover("day-2026-11-02", cx);
     assert_eq!(shown(cx), ["LLM-103"], "the climb keeps the list");
-    // After a pause, the day under the pointer takes over.
-    cx.executor()
-        .advance_clock(crate::issues::day_chart::AIM_FOR * 2);
-    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-04", cx))
-        .unwrap();
-    assert_eq!(shown(cx), ["LLM-107"]);
+    cx.executor().advance_clock(AIM_FOR / 2);
+    assert_eq!(shown(cx), ["LLM-103"]);
+    // The pointer rests on Nov 2, so it takes over.
+    cx.executor().advance_clock(AIM_FOR);
+    assert_eq!(shown(cx), ["LLM-109"]);
+}
+
+/// The hovered day's ring sits just outside its cell, empty days too.
+#[gpui_kit::test]
+fn the_hovered_day_has_a_ring(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |this, cx| {
+            this.set_scope(Scope::Project("app".into()), cx)
+        });
+        window.render_frame(cx);
+        // Thu Nov 5 has no task.
+        window.hover("day-2026-11-05", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ring = window.find("day-ring").bounds();
+        let slot = window.find("day-2026-11-05").bounds();
+        assert_eq!(
+            ring.origin,
+            slot.origin - gpui_kit::point(gpui_kit::px(1.), gpui_kit::px(1.))
+        );
+    })
+    .unwrap();
 }
 
 /// Moving to a day with more tasks keeps the card and glides its height
@@ -537,16 +567,16 @@ fn the_card_glides_to_the_next_days_height(cx: &mut TestAppContext) {
     cx.update(|cx| crate::shell::motion::set(true, cx));
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |this, cx| {
-            // LLM-103 moves to Nov 10, so that day holds two tasks.
+            // LLM-107 moves to Sun Nov 8, so that day holds two tasks.
             this.store().update(cx, |store, cx| {
-                store.modify(IssueId::from_u128(103), |i| i.added.day = 10);
+                store.modify(IssueId::from_u128(107), |i| i.added.day = 8);
                 cx.notify();
             });
             this.set_scope(Scope::Project("app".into()), cx)
         });
         window.render_frame(cx);
-        // LLM-107 alone, on Nov 4.
-        window.hover("day-2026-11-04", cx);
+        // LLM-109 alone, on Mon Nov 2.
+        window.hover("day-2026-11-02", cx);
     })
     .unwrap();
     let card = |cx: &mut TestAppContext| {
@@ -558,11 +588,8 @@ fn the_card_glides_to_the_next_days_height(cx: &mut TestAppContext) {
         .unwrap()
     };
     let one = card(cx);
-    // Nov 10 sits above Nov 4 in the grid: past the moment a climb to the
-    // list keeps the first day.
-    cx.executor()
-        .advance_clock(crate::issues::day_chart::AIM_FOR * 2);
-    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-10", cx))
+    // Down the same week, so the move is at once.
+    cx.update_window(handle, |_, window, cx| window.hover("day-2026-11-08", cx))
         .unwrap();
     let during = card(cx);
     cx.executor()
