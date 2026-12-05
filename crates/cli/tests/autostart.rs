@@ -74,10 +74,7 @@ fn a_server_that_lost_the_lock_keeps_the_wait() {
     );
     assert_eq!(out.status.code(), Some(7));
     let message = error_message(&out);
-    assert!(
-        message.contains("another process holds the data folder"),
-        "{message}"
-    );
+    assert!(message.contains("which another process held"), "{message}");
 }
 
 #[test]
@@ -138,7 +135,6 @@ fn the_lock_holders_start_error_ends_the_wait() {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(300));
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
             .create(true)

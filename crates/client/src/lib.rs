@@ -916,9 +916,8 @@ impl Connect {
         let mut spawned = spawn_server(bin, &self.data_dir)?;
         // The log's length when the current server was started.
         let mut spawned_at = log_start;
-        // Each started server gets 5 seconds to answer.
-        let wait = Duration::from_secs(5);
-        let mut deadline = tokio::time::Instant::now() + wait;
+        // 5 seconds for any server to answer, as before LLM-842.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         // Set when the started server stopped because another process holds
         // the data folder: another server, which should answer soon, or a
         // `db migrate` or a server that is stopping. It holds the log's
@@ -952,12 +951,11 @@ impl Connect {
                 // stopping server or `db migrate`. Each second, start a
                 // server again: it takes the free lock and serves, or
                 // loses it again and exits. It never stops another server.
-                if tick.is_multiple_of(20) && respawns < 3 {
+                if tick.is_multiple_of(20) && respawns < 2 {
                     respawns += 1;
                     lost_lock_at = None;
                     spawned_at = std::fs::metadata(&log).map_or(0, |m| m.len());
                     spawned = spawn_server(bin, &self.data_dir)?;
-                    deadline = tokio::time::Instant::now() + wait;
                 }
                 continue;
             }
@@ -965,10 +963,10 @@ impl Connect {
             // as the last line of its log (LLM-842). No status means it
             // still runs, or the reaper could not wait on it: either way,
             // keep waiting for an answer.
-            let Ok(status) = spawned.exited.try_recv() else {
+            if spawned.exited.try_recv().is_err() {
                 continue;
-            };
-            match stopped_at_start(&log, spawned_at, spawned.pid, status) {
+            }
+            match stopped_at_start(&log, spawned_at, spawned.pid) {
                 Stopped::LostLock { after } => lost_lock_at = Some(after),
                 Stopped::Failed(e) => return Err(e),
                 // Wait as before, for a server that another client starts.
@@ -977,7 +975,7 @@ impl Connect {
         }
         Err(ClientError::Unreachable(if lost_lock_at.is_some() {
             format!(
-                "another process holds the data folder, such as a server that does not answer, a stopping server or `llmtodo db migrate`, and no server answered in time; see {}",
+                "the server could not take the data folder, which another process held, such as a server that does not answer, a stopping server or `llmtodo db migrate`, and no server answered within 5 seconds; see {}",
                 log.display()
             )
         } else {
@@ -998,29 +996,24 @@ enum Stopped {
     /// so the caller keeps waiting. `after` is the log's offset after the
     /// server's own lost-lock line.
     LostLock { after: u64 },
-    /// It exited cleanly with no error, as when something stopped it on
-    /// purpose, such as `db migrate` or a newer client. The caller waits
-    /// for another client's server, as before LLM-842.
+    /// It logged no error of its own, as when something stopped it on
+    /// purpose, such as `db migrate` or a newer client, or it crashed. The
+    /// caller waits for a server, as before LLM-842.
     Unknown,
 }
 
 /// Reads why the started server `pid` exited before it answered, from the
-/// last error it logged after byte `from` (LLM-842).
-fn stopped_at_start(log: &Path, from: u64, pid: u32, status: std::process::ExitStatus) -> Stopped {
-    match own_error(log, from, pid, |_| true) {
+/// last error it logged after byte `from` with its pid (LLM-842). Lines
+/// of other processes, and lines with no pid, never count: they could
+/// name another server's cause.
+fn stopped_at_start(log: &Path, from: u64, pid: u32) -> Stopped {
+    let mine = logged_error(log, from, |d| {
+        d.details["pid"].as_u64() == Some(u64::from(pid))
+    });
+    match mine {
         Some((after, detail)) if detail.code == ErrorCode::Conflict => Stopped::LostLock { after },
-        // An older `llmtodo` logs a lost lock as `internal`, with no pid.
-        Some((after, detail))
-            if detail.details["pid"].is_null() && detail.message.contains("already runs") =>
-        {
-            Stopped::LostLock { after }
-        }
         Some((_, detail)) => Stopped::Failed(start_failure(detail)),
-        None if status.success() => Stopped::Unknown,
-        None => Stopped::Failed(ClientError::Unreachable(format!(
-            "the server stopped at start with {status}; see {}",
-            log.display()
-        ))),
+        None => Stopped::Unknown,
     }
 }
 
@@ -1045,7 +1038,7 @@ fn start_failure(detail: ErrorDetail) -> ClientError {
 /// after byte `from`, with the offset after its line. `server run` puts
 /// its pid in `details.pid`, because every server for a data folder logs
 /// to the same file. When no line has the pid, a line with no pid counts,
-/// as from an older `llmtodo`.
+/// as from an older `llmtodo`: a lost database was found that way before.
 fn own_error(
     log: &Path,
     from: u64,
@@ -1386,26 +1379,22 @@ mod tests {
     /// LLM-842: what a started server that exited at once logged decides
     /// the error, or whether to keep waiting. Lines of other servers on the
     /// same log do not count.
-    #[cfg(unix)]
     #[test]
     fn a_server_that_stopped_at_start_gives_its_own_error() {
-        use std::os::unix::process::ExitStatusExt as _;
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("server-stderr.log");
-        let status = std::process::ExitStatus::from_raw(1 << 8);
         let with = |lines: &[String]| {
             std::fs::write(&log, lines.join("\n") + "\n").unwrap();
-            match stopped_at_start(&log, 0, 7, status) {
-                Stopped::Failed(e) => Ok(e),
-                Stopped::LostLock { .. } => Err(()),
-                Stopped::Unknown => panic!("a failed exit is never unknown"),
-            }
+            stopped_at_start(&log, 0, 7)
         };
-        let e = with(&[
+        let failed = |s: Stopped| match s {
+            Stopped::Failed(e) => e,
+            other => panic!("not failed: {other:?}"),
+        };
+        let e = failed(with(&[
             line("internal", "file is not a database", 7),
             line("conflict", "another llmtodo server already runs", 8),
-        ])
-        .unwrap();
+        ]));
         assert_eq!(e.code(), ErrorCode::Unreachable);
         assert!(
             e.to_string()
@@ -1416,35 +1405,34 @@ mod tests {
         let lost = ClientError::database_unreachable(Some("db.example.com/llmtodo"), "refused");
         let mut body = serde_json::to_value(lost.to_body()).unwrap();
         body["error"]["details"]["pid"] = 7.into();
-        let e = with(&[body.to_string()]).unwrap();
+        let e = failed(with(&[body.to_string()]));
         assert_eq!(
             e.lost_database(),
             Some(Some("db.example.com/llmtodo".into()))
         );
-        // Another process holds the folder: keep waiting.
-        let other = with(&[
+        // Another process holds the folder: keep waiting, and read the
+        // holder's errors from after this server's own line.
+        let lines = [
             line("internal", "theirs", 8),
             line("conflict", "another llmtodo server already runs", 7),
-        ]);
-        assert!(other.is_err());
-        // So does an older `llmtodo`, which logs it with no pid.
+        ];
+        let Stopped::LostLock { after } = with(&lines) else {
+            panic!("not a lost lock");
+        };
+        let len = std::fs::metadata(&log).unwrap().len();
+        assert_eq!(after, len);
+        // No line of its own, or a line with no pid from an older
+        // `llmtodo`: no cause is known, so the wait goes on, as before.
         let old = serde_json::json!({ "error": { "code": "internal",
             "message": "another llmtodo server already runs on /x" } });
-        assert!(with(&[old.to_string()]).is_err());
-        // A server stopped with no error keeps the wait, as before.
-        let clean = std::process::ExitStatus::from_raw(0);
-        let stopped = stopped_at_start(&log, u64::MAX, 7, clean);
-        assert!(matches!(stopped, Stopped::Unknown));
-        let e = with(&[
-            "2026-12-05 INFO no JSON".into(),
-            line("internal", "theirs", 8),
-        ])
-        .unwrap();
-        assert!(
-            e.to_string()
-                .contains("stopped at start with exit status: 1"),
-            "{e}"
-        );
+        assert!(matches!(with(&[old.to_string()]), Stopped::Unknown));
+        assert!(matches!(
+            with(&[
+                "2026-12-05 INFO no JSON".into(),
+                line("internal", "theirs", 8)
+            ]),
+            Stopped::Unknown
+        ));
     }
 
     #[test]
