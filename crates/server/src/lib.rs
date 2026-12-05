@@ -225,7 +225,10 @@ pub async fn start(config: Config) -> anyhow::Result<Running> {
 /// The rest of [`start`], once the server holds the data folder's lock.
 async fn start_locked(config: Config, data_dir: PathBuf, lock: File) -> anyhow::Result<Running> {
     let (pool, shared) = match &config.database {
-        Database::Sqlite => (db::open(&data_dir).await?, None),
+        Database::Sqlite => {
+            db::refuse_empty(&data_dir)?;
+            (db::open(&data_dir).await?, None)
+        }
         Database::Postgres { url } if config.offline_copy => {
             let s = offline::start(url, &data_dir).await?;
             (s.pool, Some(Arc::new(s.shared)))

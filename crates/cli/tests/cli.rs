@@ -279,6 +279,65 @@ async fn repo_human_actor_does_not_hide_an_agent() {
     t.stop().await;
 }
 
+/// LLM-855: a detected agent harness may still act as a human through
+/// `LLMTODO_ACTOR`, but the issue's activity records the override. A call
+/// with no harness leaves no such mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_human_actor_inside_an_agent_harness_is_logged() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Work"]);
+    for (title, harness) in [
+        ("Owner edit", Some("ANTIGRAVITY_AGENT")),
+        ("Plain edit", None),
+    ] {
+        let mut c = t.cmd("s2", &["--json", "issue", "update", "ABC-1", "-t", title]);
+        c.env("LLMTODO_ACTOR", "human");
+        if let Some(var) = harness {
+            c.env(var, "1");
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // A change to something other than an issue is marked too.
+    let out = t
+        .cmd("s2", &["--json", "label", "create", "ops"])
+        .env("LLMTODO_ACTOR", "human")
+        .env("ANTIGRAVITY_AGENT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let all = t.json("s1", &["--json", "activity"]);
+    let label_marks = all["events"]
+        .as_array()
+        .or(all.as_array())
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override" && e["entity_type"] == "label")
+        .count();
+    assert_eq!(label_marks, 1, "{all}");
+    let v = t.json("s1", &["--json", "activity", "--issue", "ABC-1"]);
+    let marks: Vec<&Value> = v["events"]
+        .as_array()
+        .or(v.as_array())
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override")
+        .collect();
+    assert_eq!(marks.len(), 1, "{v}");
+    assert_eq!(marks[0]["new"], "antigravity", "{v}");
+    assert_eq!(marks[0]["actor"]["is_owner"], true, "{v}");
+    t.stop().await;
+}
+
 /// agy (Antigravity) sets `ANTIGRAVITY_*` for its shell commands. Started
 /// from a Claude Code shell, it also inherits Claude's variables. The call
 /// is still agy's: an agent with harness `antigravity`, whose session is
@@ -2154,6 +2213,46 @@ async fn non_utf8_text_is_a_bad_request() {
     let body: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(2), "{body}");
     assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
+    t.stop().await;
+}
+
+/// LLM-863: a status typo, a nested view and `--limit 0` are errors, not
+/// an empty or a surprising answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_filter_mistakes_are_errors() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "A"]);
+    let code = |args: &[&str]| t.code("s1", args);
+    assert_eq!(code(&["--json", "issue", "query", "--status", "Nope"]), 3);
+    assert_eq!(code(&["--json", "issue", "query", "--status", "Todo"]), 0);
+    assert_eq!(code(&["--json", "issue", "query", "--limit", "0"]), 2);
+    assert_eq!(
+        code(&["--json", "view", "create", "Bad", "--status", "Nope"]),
+        3
+    );
+    assert_eq!(
+        code(&["--json", "view", "create", "Mine", "--status", "Todo"]),
+        0
+    );
+    assert_eq!(
+        code(&["--json", "view", "create", "Nested", "--view", "Mine"]),
+        2
+    );
+    assert_eq!(
+        code(&[
+            "--json",
+            "view",
+            "update",
+            "Mine",
+            "--replace-query",
+            "--view",
+            "Mine"
+        ]),
+        2
+    );
+    let one = t.json("s1", &["--json", "issue", "query", "--limit", "1"]);
+    assert_eq!(one.as_array().unwrap().len(), 1);
     t.stop().await;
 }
 
