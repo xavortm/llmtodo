@@ -354,20 +354,24 @@ impl App {
         let Ok(p) = c.project(project).await else {
             return true;
         };
+        // A project with no teams is open to every team.
+        if p.teams.is_empty() {
+            return true;
+        }
         let has = |key: &str| p.teams.iter().any(|k| k.eq_ignore_ascii_case(key));
-        // The project scopes the query to its own teams, so it is kept only
-        // when every given team is in it. A team is looked up only when its
-        // key does not match; one that cannot be read keeps the project, so
-        // the command reports its own error.
+        // The project is kept only when every given team is one of its
+        // teams (the ticket's rule). A team is looked up only when its key
+        // does not match. One that cannot be read counts as fitting, so the
+        // command reports its own error.
         let mut outside = Vec::new();
         for t in teams {
             if has(t) {
                 continue;
             }
-            match c.team(t).await {
-                Ok(team) if has(&team.key) => {}
-                Ok(_) => outside.push(t.as_str()),
-                Err(_) => return true,
+            if let Ok(team) = c.team(t).await
+                && !has(&team.key)
+            {
+                outside.push(t.as_str());
             }
         }
         if outside.is_empty() {
