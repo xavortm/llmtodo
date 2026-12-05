@@ -112,7 +112,7 @@ llmtodo issue update ABC-12 --description-file desc.md --base-version 4
 
 `--body-file -` and `--description-file -` read stdin.
 
-A section body cannot change the sections around it. The server refuses, with exit code 6, a body with a `+++` line outside a code fence, or a body that leaves a code fence open. Put such lines in a fenced code block. A section name must be one line without `+++`.
+A section body cannot change the sections around it. The server refuses, with exit code 6, a body with a `+++` line outside a code fence, a body that leaves a code fence open, or a body that breaks a line with a lone `\r`. In a heading section such as `## Plan`, a heading of the same or a higher level is refused too. Put such lines in a fenced code block. A new section's name must be one line without `+++`. `--replace` and a full replace edit the raw text, so they skip this check.
 
 Other writes:
 

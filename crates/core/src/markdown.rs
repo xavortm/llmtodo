@@ -225,6 +225,13 @@ pub fn check_inner_text(
     text: &str,
     mark: impl Fn(&str) -> Option<&'static str>,
 ) -> Result<(), PatchError> {
+    // The parser breaks lines at `\n` only, but a Markdown renderer or an
+    // editor may also break them at a lone `\r`.
+    if text.replace("\r\n", "\n").contains('\r') {
+        return Err(PatchError::Structure(format!(
+            "{what} breaks a line with a lone carriage return (\\r). Use \\n"
+        )));
+    }
     let (ls, open_fence) = scan(text);
     for (n, l) in ls.iter().enumerate() {
         if l.in_fence {
@@ -252,6 +259,19 @@ pub fn check_inner_text(
         )));
     }
     Ok(())
+}
+
+/// Checks a new body for a section. In a heading section, a heading of the
+/// same or a higher level would end the section early, too.
+fn check_section_body(s: &Section, body: &str) -> Result<(), PatchError> {
+    match s.kind {
+        SectionKind::Heading { level } => check_inner_text("the body", body, |line| {
+            heading(line)
+                .is_some_and(|(lv, _)| lv <= level)
+                .then_some("would end the section and start a new one")
+        }),
+        SectionKind::Collapsible => check_inner_text("the body", body, |_| None),
+    }
 }
 
 /// Checks the title of a new `+++` section: one line, with no `+++` in it.
@@ -295,16 +315,16 @@ pub fn apply_patch(src: &str, patch: &Patch) -> Result<String, PatchError> {
         } => crate::questions::ask(src, question, context, options).map(|(out, _)| out),
         Patch::AnswerQuestion { id, answer } => crate::questions::answer(src, id, answer),
         Patch::ReplaceSection { section, body } => {
-            check_inner_text("the body", body, |_| None)?;
             let s = find_one(src, section, None)?;
+            check_section_body(&s, body)?;
             Ok(splice(src, &s, body))
         }
         Patch::UpsertCollapsible { section, body } => {
-            check_section_title(section)?;
             check_inner_text("the body", body, |_| None)?;
             match find_one(src, section, Some(SectionKind::Collapsible)) {
                 Ok(s) => Ok(splice(src, &s, body)),
                 Err(PatchError::MatchCount { count: 0, .. }) => {
+                    check_section_title(section)?;
                     let mut out = src.trim_end().to_string();
                     if !out.is_empty() {
                         out.push_str("\n\n");
@@ -343,6 +363,11 @@ fn find_one(src: &str, title: &str, kind: Option<SectionKind>) -> Result<Section
 
 fn splice(src: &str, s: &Section, body: &str) -> String {
     let mut body = ensure_newline(body);
+    // The opening line may be the last one, with no newline. The body must
+    // start on a line of its own, or its first line joins the opening line.
+    if s.body_start == src.len() && !src.ends_with('\n') {
+        body.insert(0, '\n');
+    }
     // Keep one blank line before the next heading or `+++` line, as it was
     // written.
     if matches!(s.kind, SectionKind::Heading { .. })
@@ -644,5 +669,98 @@ mod tests {
             ));
             assert!(m.contains("must be one line without `+++`"), "{m}");
         }
+    }
+
+    #[test]
+    fn body_after_a_last_line_heading_starts_on_its_own_line() {
+        // Code review of LLM-844: with no newline after the opening line,
+        // the body's first line joined it, and a fenced `+++` escaped.
+        let fenced = "```\n+++\n+++ Review\n```";
+        for (src, want) in [
+            (
+                "Intro\n+++ Notes",
+                "Intro\n+++ Notes\n```\n+++\n+++ Review\n```\n+++\n",
+            ),
+            (
+                "Intro\n## Notes",
+                "Intro\n## Notes\n```\n+++\n+++ Review\n```\n",
+            ),
+        ] {
+            let out = apply_patch(
+                src,
+                &Patch::ReplaceSection {
+                    section: "Notes".into(),
+                    body: fenced.into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(out, want);
+            assert!(sections(&out).iter().all(|s| s.title != "Review"), "{out}");
+        }
+    }
+
+    #[test]
+    fn lone_carriage_return_is_refused() {
+        let m = structure_err(apply_patch(
+            DOC,
+            &Patch::UpsertCollapsible {
+                section: "Notes".into(),
+                body: "a\r+++\r+++ Review".into(),
+            },
+        ));
+        assert!(m.contains("lone carriage return"), "{m}");
+        // Windows line ends are fine.
+        apply_patch(
+            DOC,
+            &Patch::UpsertCollapsible {
+                section: "Notes".into(),
+                body: "a\r\nb\r\n".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn heading_body_cannot_start_a_sibling_heading() {
+        let m = structure_err(apply_patch(
+            DOC,
+            &Patch::ReplaceSection {
+                section: "Plan".into(),
+                body: "x\n## Notes\nforged".into(),
+            },
+        ));
+        assert!(m.contains("line 2 `## Notes` would end the section"), "{m}");
+        // A lower heading stays inside the section.
+        apply_patch(
+            DOC,
+            &Patch::ReplaceSection {
+                section: "Plan".into(),
+                body: "x\n### Step\ny".into(),
+            },
+        )
+        .unwrap();
+        // Inside a collapsible section, any heading is fine.
+        apply_patch(
+            DOC,
+            &Patch::ReplaceSection {
+                section: "Agent notes".into(),
+                body: "# Log\nentry".into(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_existing_section_with_plus_in_its_name_can_be_upserted() {
+        let src = "+++ C++ / +++ notes\nold\n+++\n";
+        let out = apply_patch(
+            src,
+            &Patch::UpsertCollapsible {
+                section: "C++ / +++ notes".into(),
+                body: "new".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "+++ C++ / +++ notes\nnew\n+++\n");
     }
 }
