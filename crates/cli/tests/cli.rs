@@ -453,6 +453,38 @@ async fn upsert_section_cannot_break_out() {
     t.stop().await;
 }
 
+/// LLM-846: `review set` refuses blank or multi-line steps and checks at
+/// once, not at the later move to a review status.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_set_refuses_blank_items() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Work"]);
+    let set = |step: &str, check: &str| {
+        t.cmd(
+            "s1",
+            &[
+                "issue", "review", "set", "ABC-1", "--step", step, "--check", check,
+            ],
+        )
+        .output()
+        .unwrap()
+    };
+    let out = set("", "");
+    assert_eq!(out.status.code(), Some(6));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("step 1 is empty"), "{err}");
+    assert_eq!(set("Open it.", "  ").status.code(), Some(6));
+    assert_eq!(set("a\nb", "ok").status.code(), Some(6));
+    let v = t.json(
+        "s1",
+        &["issue", "view", "ABC-1", "--fields", "description_version"],
+    );
+    assert_eq!(v["description_version"], 1);
+    assert!(set("Open it.", "It opens.").status.success());
+    t.stop().await;
+}
+
 /// Every error prints the JSON error body with a code that matches the
 /// exit code, including errors that do not come from the server's handlers.
 #[tokio::test(flavor = "multi_thread")]
@@ -1690,6 +1722,54 @@ async fn list_commands_print_tables_for_people() {
     assert!(
         picked.contains("\"key\": \"LLM\""),
         "--fields keeps JSON: {picked}"
+    );
+    t.stop().await;
+}
+
+/// `--fields` that matches no field of the output warns on stderr and
+/// names the fields (LLM-852).
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_fields_warn() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["issue", "create", "-t", "One"]);
+    let run = |args: &[&str]| {
+        let out = t.cmd("s1", args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "version"]);
+    assert_eq!(stdout.trim(), "{}");
+    assert!(
+        stderr.contains("warning: no item of this output has --fields version."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("description_version"),
+        "lists the fields: {stderr}"
+    );
+
+    // A typo next to a good name is named too.
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "key,titel,status.nme"]);
+    assert!(stdout.contains("LLM-1"), "{stdout}");
+    assert!(stderr.contains("--fields titel, status.nme."), "{stderr}");
+
+    // Known fields and nested ones stay quiet.
+    let (_, stderr) = run(&["issue", "query", "--fields", "key,status.name"]);
+    assert!(!stderr.contains("--fields"), "{stderr}");
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", ","]);
+    assert!(
+        stdout.contains("\"key\""),
+        "an empty --fields filters nothing: {stdout}"
+    );
+    assert!(!stderr.contains("--fields"), "{stderr}");
+    let (_, stderr) = run(&["issue", "query", "--status", "Done", "--fields", "nope"]);
+    assert!(
+        !stderr.contains("--fields"),
+        "an empty list has no fields: {stderr}"
     );
     t.stop().await;
 }
