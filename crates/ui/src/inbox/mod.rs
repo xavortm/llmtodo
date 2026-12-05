@@ -141,10 +141,13 @@ pub struct AnswerInputs {
     /// Why a question's last answer was refused, shown under its card until
     /// the owner edits the field or answers again.
     errors: HashMap<(IssueId, u32), SharedString>,
-    /// Issues with a refused answer whose server copy has not come yet.
-    /// Until it comes, the app's copy still shows the answer, so the
-    /// question looks answered though the server kept it open.
-    awaiting: std::collections::HashSet<IssueId>,
+    /// The text version of each issue with a refused answer, when it was
+    /// refused. The app's copy still shows the answer until the server's
+    /// copy comes, so the question looks answered though the server kept
+    /// it open. A newer text without the question open means someone else
+    /// answered it meanwhile.
+    refused_at: HashMap<IssueId, i64>,
+    store: Entity<IssueStore>,
     /// Drops fields the app no longer shows whenever the store changes.
     _store: Subscription,
 }
@@ -168,7 +171,7 @@ impl AnswerInputs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let store = cx.observe_in(store, window, |this, store, window, cx| {
+        let observe = cx.observe_in(store, window, |this, store, window, cx| {
             this.prune(store.read(cx), window, cx);
         });
         Self {
@@ -179,8 +182,9 @@ impl AnswerInputs {
             sent: VecDeque::new(),
             restore: HashMap::new(),
             errors: HashMap::new(),
-            awaiting: Default::default(),
-            _store: store,
+            refused_at: HashMap::new(),
+            store: store.clone(),
+            _store: observe,
         }
     }
 
@@ -208,40 +212,19 @@ impl AnswerInputs {
         let feedback = &self.feedback;
         self.clear_feedback
             .retain(|issue| feedback.contains_key(issue));
-        self.awaiting
-            .retain(|&issue| store.get(issue).is_some_and(|i| !i.deleted));
-        let awaiting = &self.awaiting;
+        // A refusal waits while the store holds the text it was refused
+        // at, or no text. A newer text settles it.
+        self.refused_at.retain(|&issue, at| {
+            store
+                .get(issue)
+                .is_some_and(|i| !i.deleted && (i.version == *at || !i.description_loaded))
+        });
+        let refused_at = &self.refused_at;
         let kept = |&(issue, number): &(IssueId, u32)| {
-            awaiting.contains(&issue) || is_open(store, issue, number)
+            refused_at.contains_key(&issue) || is_open(store, issue, number)
         };
         self.restore.retain(|k, _| kept(k));
         self.errors.retain(|k, _| kept(k));
-    }
-
-    /// Whether a refused answer to `issue` waits for the server's copy.
-    pub fn awaits(&self, issue: IssueId) -> bool {
-        self.awaiting.contains(&issue)
-    }
-
-    /// The server's copy of `issue` came, with `open` its open question
-    /// numbers. A refused answer's question is open in it again, unless
-    /// someone else answered it meanwhile: then its text and reason go. A
-    /// copy without the text (`loaded` false) cannot tell, so they wait for
-    /// one that has it.
-    pub fn copy_came(
-        &mut self,
-        issue: IssueId,
-        loaded: bool,
-        open: &[u32],
-        cx: &mut Context<Self>,
-    ) {
-        if !loaded || !self.awaiting.remove(&issue) {
-            return;
-        }
-        let kept = |&(id, number): &(IssueId, u32)| id != issue || open.contains(&number);
-        self.restore.retain(|k, _| kept(k));
-        self.errors.retain(|k, _| kept(k));
-        cx.notify();
     }
 
     /// How many answer fields and feedback fields it holds, for tests.
@@ -302,8 +285,9 @@ impl AnswerInputs {
         input
     }
 
-    /// Puts a refused answer's text back in its field, unless the owner
-    /// typed something new there meanwhile.
+    /// Puts a refused answer's text back in its field once its question
+    /// is open again, unless the owner typed something new there
+    /// meanwhile. The task view draws fields of answered questions too.
     fn put_back(
         &mut self,
         issue: IssueId,
@@ -312,6 +296,9 @@ impl AnswerInputs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !is_open(self.store.read(cx), issue, number) {
+            return;
+        }
         let Some(text) = self.restore.remove(&(issue, number)) else {
             return;
         };
@@ -355,7 +342,9 @@ impl AnswerInputs {
             self.restore.insert(at, text);
         }
         self.errors.insert(at, error);
-        self.awaiting.insert(sent.issue);
+        if let Some(version) = self.store.read(cx).get(sent.issue).map(|i| i.version) {
+            self.refused_at.insert(sent.issue, version);
+        }
         cx.notify();
     }
 

@@ -1136,9 +1136,10 @@ fn a_refusal_for_a_question_answered_meanwhile_leaves_no_reason(cx: &mut TestApp
         );
     });
     assert!(error(cx).is_some());
-    // The server's copy has Q1 answered, by an agent.
-    let server = cx.read(|cx| view.read(cx).issue_by_key("LLM-103", cx).clone());
+    // The server's copy has Q1 answered, by an agent, in a newer text.
+    let mut server = cx.read(|cx| view.read(cx).issue_by_key("LLM-103", cx).clone());
     assert!(server.description_loaded);
+    server.version += 1;
     view.update(cx, |this, cx| this.receive_issue(server, cx));
     assert_eq!(error(cx), None);
 }
