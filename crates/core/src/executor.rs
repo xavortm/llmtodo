@@ -35,9 +35,22 @@ impl ActorFields {
 #[serde(transparent)]
 pub struct WantedExecutor(pub BTreeMap<String, String>);
 
+/// The kinds a `kind=` filter takes. A client cannot act as a system actor.
+pub const EXECUTOR_KINDS: &[&str] = &["agent", "human"];
+
 impl WantedExecutor {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Checks each filter: a known field, a value that is one short line,
+    /// and a `kind` of agent or human (LLM-854). The server runs it on
+    /// every write, since an API client can skip the CLI's parse.
+    pub fn validate(&self) -> Result<(), String> {
+        for (k, v) in &self.0 {
+            check_filter(k, v)?;
+        }
+        Ok(())
     }
 
     pub fn matches(&self, actor: &ActorFields) -> bool {
@@ -74,16 +87,39 @@ impl FromStr for WantedExecutor {
                 .split_once('=')
                 .ok_or_else(|| format!("expected key=value, got {part:?}"))?;
             let k = k.trim().to_ascii_lowercase();
-            if !EXECUTOR_FIELDS.contains(&k.as_str()) {
-                return Err(format!(
-                    "unknown executor field {k:?}; expected one of: {}",
-                    EXECUTOR_FIELDS.join(", ")
-                ));
+            let mut v = v.trim().to_string();
+            if k == "kind" {
+                v = v.to_ascii_lowercase();
             }
-            map.insert(k, v.trim().to_string());
+            check_filter(&k, &v)?;
+            if map.insert(k.clone(), v).is_some() {
+                return Err(format!("executor field {k:?} is given twice"));
+            }
         }
         Ok(Self(map))
     }
+}
+
+fn check_filter(k: &str, v: &str) -> Result<(), String> {
+    if !EXECUTOR_FIELDS.contains(&k) {
+        return Err(format!(
+            "unknown executor field {k:?}; expected one of: {}",
+            EXECUTOR_FIELDS.join(", ")
+        ));
+    }
+    if v.is_empty() {
+        return Err(format!("executor field {k:?} has no value"));
+    }
+    crate::single_line(&format!("executor {k}"), v, crate::MAX_ACTOR_PART)
+        .map_err(|e| e.to_string())?;
+    // Matching ignores case, so the kind check does too.
+    if k == "kind" && !EXECUTOR_KINDS.contains(&v.to_ascii_lowercase().as_str()) {
+        return Err(format!(
+            "executor kind must be one of: {}, got {v:?}",
+            EXECUTOR_KINDS.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -122,5 +158,18 @@ mod tests {
     #[test]
     fn rejects_unknown_field() {
         assert!("color=red".parse::<WantedExecutor>().is_err());
+    }
+
+    #[test]
+    fn rejects_bad_kind_repeats_and_empty_values() {
+        assert!("kind=alien".parse::<WantedExecutor>().is_err());
+        assert!("kind=system".parse::<WantedExecutor>().is_err());
+        assert!("kind=agent,kind=human".parse::<WantedExecutor>().is_err());
+        assert!("model=".parse::<WantedExecutor>().is_err());
+        let w: WantedExecutor = "kind=Agent,effort=ultra".parse().unwrap();
+        assert_eq!(w.to_string(), "effort=ultra,kind=agent");
+        let mut bad = WantedExecutor::default();
+        bad.0.insert("kind".into(), "alien".into());
+        assert!(bad.validate().is_err());
     }
 }

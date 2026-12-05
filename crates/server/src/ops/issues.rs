@@ -202,7 +202,9 @@ pub async fn create(
     let t = now();
     let completed = (!status.kind().is_open()).then(|| t.clone());
     let priority = req.priority.unwrap_or(Priority::None).as_number() as i64;
-    let wanted_executor = serde_json::to_string(&req.wanted_executor.clone().unwrap_or_default())?;
+    let wanted = req.wanted_executor.clone().unwrap_or_default();
+    wanted.validate().map_err(ApiError::validation)?;
+    let wanted_executor = serde_json::to_string(&wanted)?;
     store::issues::insert(
         w.c(),
         &id,
@@ -864,6 +866,7 @@ pub(crate) async fn wait_on_review(
 }
 
 async fn apply_executor(w: &mut Write<'_>, row: &IssueRow, we: &WantedExecutor) -> ApiResult<bool> {
+    we.validate().map_err(ApiError::validation)?;
     let old = row.executor();
     if *we != old {
         store::issues::set_executor(w.c(), serde_json::to_string(we)?, &row.id).await?;

@@ -251,17 +251,25 @@ pub fn detect(
     })
 }
 
-/// Parses `human`, `owner`, `human:Name`, or
-/// `agent:harness/model/effort` (any part may be empty).
+/// Parses `owner`, `human`, `human:Name`, or
+/// `agent:harness/model/effort` (any part may be empty, at most three).
+/// `owner` and `human` both mean the human owner.
 pub fn parse_actor(s: &str) -> Result<ActorInput, String> {
     let s = s.trim();
+    let bad = || {
+        format!(
+            "actor must be `owner`, `human`, `human:<name>` or `agent:<harness>/<model>/<effort>`, got {s:?}"
+        )
+    };
     let (kind, rest) = s.split_once(':').unwrap_or((s, ""));
     match kind.to_ascii_lowercase().as_str() {
+        "owner" if !rest.is_empty() => Err(bad()),
         "human" | "owner" => Ok(ActorInput {
             kind: ActorKind::Human,
             name: (!rest.is_empty()).then(|| rest.to_string()),
             ..ActorInput::default()
         }),
+        "agent" if rest.split('/').count() > 3 => Err(bad()),
         "agent" => {
             let mut parts = rest
                 .split('/')
@@ -274,9 +282,7 @@ pub fn parse_actor(s: &str) -> Result<ActorInput, String> {
                 effort: parts.next().flatten(),
             })
         }
-        _ => Err(format!(
-            "actor must be `human`, `human:<name>` or `agent:<harness>/<model>/<effort>`, got {s:?}"
-        )),
+        _ => Err(bad()),
     }
 }
 
@@ -297,6 +303,11 @@ mod tests {
             Some("Sam")
         );
         assert!(parse_actor("robot").is_err());
+        // LLM-854: at most three agent parts; `owner` stands alone.
+        assert!(parse_actor("agent:a/b/c/d").is_err());
+        assert!(parse_actor("agent:a/b/c").is_ok());
+        assert_eq!(parse_actor("owner").unwrap().kind, ActorKind::Human);
+        assert!(parse_actor("owner:Sam").is_err());
     }
 
     #[test]

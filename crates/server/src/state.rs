@@ -98,12 +98,21 @@ impl Inner {
     }
 
     /// The actor a request names, from the cache when it was seen before.
-    async fn resolve_actor(&self, input: &llmtodo_api_types::ActorInput) -> ApiResult<Actor> {
+    /// The actor a request names. A read (`store` false) does not store a
+    /// new one (LLM-854), and an actor not stored yet is not cached.
+    async fn resolve_actor(
+        &self,
+        input: &llmtodo_api_types::ActorInput,
+        store: bool,
+    ) -> ApiResult<Actor> {
         let key = format!("{input:?}");
         if let Some(a) = self.actor_cache.lock().expect("actor cache lock").get(&key) {
             return Ok(a.clone());
         }
-        let actor = store::actors::resolve_input(&self.pool(), input).await?;
+        let actor = store::actors::resolve_input(&self.pool(), input, store).await?;
+        if actor.id.as_uuid().is_nil() {
+            return Ok(actor);
+        }
         self.actor_cache
             .lock()
             .expect("actor cache lock")
@@ -218,7 +227,11 @@ where
         let mut client = client;
         clean_context(&mut client);
         state.note_request();
-        let actor = state.resolve_actor(&client.actor).await?;
+        let read = matches!(
+            parts.method,
+            axum::http::Method::GET | axum::http::Method::HEAD
+        );
+        let actor = state.resolve_actor(&client.actor, !read).await?;
         Ok(Ctx { client, actor })
     }
 }
