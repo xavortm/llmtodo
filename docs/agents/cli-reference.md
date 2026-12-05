@@ -316,7 +316,7 @@ Ask the owner a question. It goes into the `+++ Owner questions` section, and th
 - `<key>`
 - `<question>`: The question, on one line
 - `-o, --option <options>` (repeatable): `a=Fork` or just `Fork`. Letters go a, b, c ... when left out
-- `--context <context>`: Background for the owner, in Markdown. Outside a code fence, no line may be a `### Q<n>.` heading, an `**Answer:**` line, a `- a)` option or a `+++` line
+- `--context <context>`: Background for the owner, in Markdown. Outside a code fence, no line may be a `### Q<n>.` heading, an answer line (`**Answer:**` or `Answer:`), an option line (`- a)`, `- a.`, `* a)` or `* a.`) or a `+++` line
 
 ### `llmtodo issue answer`
 
