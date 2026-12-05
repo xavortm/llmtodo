@@ -5673,3 +5673,89 @@ async fn search_finds_words_inside_unspaced_text() {
     let encoded: String = "メモ".bytes().map(|b| format!("%{b:02X}")).collect();
     assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
 }
+
+/// LLM-854: a read does not store a new actor, and a wanted executor names
+/// known fields once, with a `kind` of agent or human.
+#[tokio::test]
+async fn reads_store_no_actor_and_executors_are_checked() {
+    let t = T::new().await;
+    let o = owner();
+    let names = |v: Value| -> Vec<String> {
+        v["actors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut fresh = agent("fresh");
+    fresh.0.actor.model = Some("brand-new".into());
+    let me = t.ok(&fresh, "GET", "/v1/actors/me", Value::Null).await;
+    assert_eq!(me["name"], "claude-code/brand-new/high", "{me}");
+    assert_eq!(me["id"], "00000000-0000-0000-0000-000000000000", "{me}");
+    // A read sent as a POST, such as a query, stores none either.
+    t.ok(&fresh, "POST", "/v1/issues/query", json!({})).await;
+    t.ok(&fresh, "POST", "/v1/issues/query/ids", json!({}))
+        .await;
+    let list = t.ok(&o, "GET", "/v1/actors", Value::Null).await;
+    assert!(!names(list).contains(&"claude-code/brand-new/high".to_string()));
+
+    // Its first write stores it.
+    let k = t.issue("Work", json!({})).await;
+    t.ok(&fresh, "POST", &format!("/v1/issues/{k}/claim"), json!({}))
+        .await;
+    let list = t.ok(&o, "GET", "/v1/actors", Value::Null).await;
+    assert!(names(list).contains(&"claude-code/brand-new/high".to_string()));
+    let me = t.ok(&fresh, "GET", "/v1/actors/me", Value::Null).await;
+    assert_ne!(me["id"], "00000000-0000-0000-0000-000000000000", "{me}");
+
+    for bad in [
+        json!({ "kind": "alien" }),
+        json!({ "kind": "system" }),
+        json!({ "model": "" }),
+        json!({ "model": "   " }),
+        json!({ "color": "red" }),
+        json!({ "model": "a\nb" }),
+    ] {
+        let (s, v) = t
+            .call(
+                &o,
+                "PATCH",
+                &format!("/v1/issues/{k}"),
+                json!({ "wanted_executor": bad }),
+            )
+            .await;
+        assert_eq!(s, 422, "{bad}: {v}");
+        let (s, v) = t
+            .call(
+                &o,
+                "POST",
+                "/v1/issues",
+                json!({ "title": "x", "wanted_executor": bad }),
+            )
+            .await;
+        assert_eq!(s, 422, "{bad}: {v}");
+    }
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{k}"),
+        json!({ "wanted_executor": { "kind": "agent", "effort": "ultra" } }),
+    )
+    .await;
+    // A value sent over the API is stored trimmed, with the kind in
+    // lowercase, so it matches as the CLI's would.
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "wanted_executor": { "kind": "Agent", "model": " opus " } }),
+        )
+        .await;
+    assert_eq!(
+        v["wanted_executor"],
+        json!({ "kind": "agent", "model": "opus" })
+    );
+    t.stop().await;
+}
