@@ -278,6 +278,29 @@ fn options(path: &Path) -> SqliteConnectOptions {
         .pragma("mmap_size", "268435456")
 }
 
+/// Refuses to open an empty `llmtodo.db` when `backups/` holds a backup
+/// (LLM-843). SQLite takes a 0-byte file for a new database, so a file
+/// truncated by a full disk or a bad copy would start as an empty tracker
+/// and hide the loss. A file whose WAL still holds pages is a database
+/// that was never checkpointed, and a folder with no backups is new.
+pub fn refuse_empty(data_dir: &Path) -> anyhow::Result<()> {
+    let path = db_path(data_dir);
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    if len(&path) != Some(0) || len(Path::new(&wal)).is_some_and(|l| l > 0) {
+        return Ok(());
+    }
+    let Some(backup) = newest_backup(data_dir) else {
+        return Ok(());
+    };
+    anyhow::bail!(
+        "{} is empty (0 bytes) while backups exist, so its data is lost; copy the newest backup, {}, in its place. To start an empty tracker instead, move the empty file aside",
+        path.display(),
+        backup.display(),
+    )
+}
+
 /// SQLite's primary result codes for a file that is not a database (26)
 /// or whose pages are damaged (11). sqlx reports extended codes, such as
 /// 779 for a damaged index, whose low byte is the primary code.
@@ -733,6 +756,29 @@ const LISTEN_GRACE: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests {
+    /// LLM-843: only an empty file with a backup beside it and no WAL is
+    /// refused.
+    #[test]
+    fn an_empty_database_is_refused_only_with_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(refuse_empty(dir.path()).is_ok(), "a new folder");
+        std::fs::write(db_path(dir.path()), b"").unwrap();
+        assert!(refuse_empty(dir.path()).is_ok(), "no backups yet");
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let backup = backups.join("llmtodo-daily-20261201T000000.000Z.db");
+        std::fs::write(&backup, b"x").unwrap();
+        let e = refuse_empty(dir.path()).unwrap_err().to_string();
+        assert!(e.contains(&backup.display().to_string()), "{e}");
+        let wal = dir.path().join("llmtodo.db-wal");
+        std::fs::write(&wal, b"pages").unwrap();
+        assert!(refuse_empty(dir.path()).is_ok(), "the WAL holds the data");
+        std::fs::write(&wal, b"").unwrap();
+        assert!(refuse_empty(dir.path()).is_err());
+        std::fs::write(db_path(dir.path()), b"SQLite format 3").unwrap();
+        assert!(refuse_empty(dir.path()).is_ok(), "a file with data");
+    }
+
     use super::*;
 
     /// LLM-842: extended codes, such as 779 for a damaged index, count.
