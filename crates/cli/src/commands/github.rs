@@ -2,7 +2,7 @@
 
 use clap::Subcommand;
 
-use crate::output::errln;
+use crate::output::ehprintln;
 use crate::{App, CliResult};
 
 #[derive(Subcommand)]
@@ -20,7 +20,7 @@ pub async fn run(app: &App, cmd: GithubCmd) -> CliResult {
         GithubCmd::Status => c.github_status().await?,
     };
     if let Some(p) = &r.paused {
-        errln!("warning: GitHub sync is paused: {p}");
+        ehprintln!("warning: GitHub sync is paused: {p}");
     }
     app.out.ser(&r);
     Ok(())
