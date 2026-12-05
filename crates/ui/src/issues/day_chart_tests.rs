@@ -544,6 +544,21 @@ fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+    // A dip of a px is jitter, and the climb goes on.
+    cx.update_window(handle, |_, window, cx| {
+        let mut at = window.find("day-2026-11-02").bounds().center();
+        at.y -= gpui_kit::px(1.);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: at,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    assert_eq!(shown(cx), ["LLM-103"], "a dip is jitter");
     cx.executor().advance_clock(AIM_FOR * 3 / 4);
     assert_eq!(shown(cx), ["LLM-103"], "still rising");
     // The pointer rests on Nov 2, so it takes over.

@@ -364,7 +364,9 @@ impl DayChart {
             // The day's list opens where the pointer is now.
             *x = pointer.x;
         }
-        if aim.climbing(pointer) && pointer.y <= aim.y {
+        // A dip of a px or two is the hand's jitter, not a move down.
+        let slack = px((2. * crate::shell::theme::zoom(cx)).round());
+        if aim.climbing(pointer) && pointer.y <= aim.y + slack {
             if pointer.y < aim.y {
                 aim.y = pointer.y;
                 self.wait(cx);
@@ -385,6 +387,7 @@ impl DayChart {
 
     /// The day the climbing pointer is on takes over.
     fn take_pending(&mut self, cx: &mut Context<Self>) {
+        self.settle = None;
         if let Some((next, x)) = self.pending.take() {
             self.aim = None;
             self.show(next, x, cx);
