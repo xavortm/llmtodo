@@ -187,8 +187,11 @@ fn git(r: GitRow, attachments: &[Attachment], sessions: &[WorkSession]) -> Issue
         .filter(|a| a.kind == AttachmentKind::PullRequest)
         .collect();
     let pr = match &r.git_pr {
+        // `--pr` on another host, such as GitHub Enterprise, is attached
+        // as a link (LLM-856), so look among all attachments.
         Some(url) => Some(
-            prs.iter()
+            attachments
+                .iter()
                 .find(|a| &a.url == url)
                 .map(|a| git_pr(a))
                 .unwrap_or_else(|| GitPr {

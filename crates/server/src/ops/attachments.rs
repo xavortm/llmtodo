@@ -47,7 +47,8 @@ pub fn check_url(url: &str) -> ApiResult<()> {
 
 pub async fn add(w: &mut Write<'_>, r: &str, req: CreateAttachment) -> ApiResult<String> {
     let row = issues::resolve_live(w.c(), r).await?;
-    let url = req.url.trim().to_string();
+    // The form `--pr` and the GitHub sync store, so the same PR matches.
+    let url = store::attachments::canonical_web(req.url.trim());
     check_url(&url)?;
     // A URL is attached once per issue by hand. Attaching one that `--pr`
     // or the GitHub sync attached makes it the person's; the same URL with

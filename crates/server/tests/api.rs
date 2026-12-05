@@ -5950,6 +5950,20 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
         urls.contains(&"https://github.com/o/r/pull/20".to_string()),
         "{urls:?}"
     );
+    // Attaching the --pr URL in another case finds the same attachment.
+    t.ok(
+        &o,
+        "POST",
+        &attach,
+        json!({ "url": "HTTPS://www.github.com/o/r/pull/20" }),
+    )
+    .await;
+    let v = t.ok(&o, "GET", &path, json!({})).await;
+    let n = kinds(&v)
+        .into_iter()
+        .filter(|(_, u)| u.ends_with("/pull/20"))
+        .count();
+    assert_eq!(n, 1, "{v}");
     t.stop().await;
 }
 

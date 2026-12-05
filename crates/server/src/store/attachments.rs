@@ -53,8 +53,6 @@ pub async fn attachment_by_id(conn: &mut Conn, id: &str) -> ApiResult<(String, A
     Ok((issue_id, attachment(r)))
 }
 
-/// The number of a GitHub pull request URL, such as
-/// `https://github.com/o/r/pull/12`, or None for any other URL (LLM-856).
 /// A web URL with its scheme and host in lowercase, and `www.github.com`
 /// as `https://github.com`, the form the GitHub sync attaches. The path
 /// keeps its case. Any other URL comes back as it is.
@@ -77,6 +75,8 @@ pub fn canonical_web(url: &str) -> String {
     format!("{scheme}://{host}{path}")
 }
 
+/// The number of a GitHub pull request URL, such as
+/// `https://github.com/o/r/pull/12`, or None for any other URL (LLM-856).
 pub fn pr_number(url: &str) -> Option<u64> {
     // Scheme and host ignore case; the number is digits either way.
     let u = url.trim().to_ascii_lowercase();
