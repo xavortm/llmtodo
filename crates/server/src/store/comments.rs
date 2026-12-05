@@ -117,19 +117,13 @@ pub async fn live_issue_of(conn: &mut Conn, id: &str) -> ApiResult<Option<String
     )
 }
 
-/// Moves the replies of a comment to the top level. Returns their IDs.
-pub async fn detach_replies(c: &mut Conn, parent_id: &str) -> ApiResult<Vec<String>> {
-    let ids: Vec<String> = backend::query_scalar(
-        "SELECT id FROM comments WHERE parent_id = ? AND deleted_at IS NULL ORDER BY created_at",
-    )
-    .bind(parent_id)
-    .fetch_all(&mut *c)
-    .await?;
+/// Moves the replies of a comment to the top level.
+pub async fn detach_replies(c: &mut Conn, parent_id: &str) -> ApiResult<()> {
     backend::query("UPDATE comments SET parent_id = NULL WHERE parent_id = ?")
         .bind(parent_id)
         .execute(&mut *c)
         .await?;
-    Ok(ids)
+    Ok(())
 }
 
 pub async fn soft_delete(c: &mut Conn, id: &str) -> ApiResult<()> {

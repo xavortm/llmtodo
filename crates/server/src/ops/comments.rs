@@ -59,7 +59,7 @@ async fn check_parent(
     match comments::live_issue_of(w.c(), &parent).await? {
         Some(issue) if issue == row.id => Ok(Some(parent)),
         Some(_) => Err(ApiError::validation(format!(
-            "comment {parent} is on another issue; a reply must be on its parent's issue, {}",
+            "comment {parent} is on another issue, not {}; a reply goes on its parent's issue",
             row.key
         ))
         .with_details(serde_json::json!({ "field": "parent_id", "reason": "other_issue" }))),
