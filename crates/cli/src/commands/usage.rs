@@ -3,6 +3,7 @@
 use clap::Args;
 use llmtodo_api_types::*;
 
+use crate::output::hprintln;
 use crate::{App, CliResult};
 
 #[derive(Args)]
@@ -80,12 +81,12 @@ pub async fn run(app: &App, a: UsageArgs) -> CliResult {
         })
         .collect();
     crate::output::table(&["KEY", "COST", "TIME", "TOKENS", "TITLE"], &rows);
-    println!("\nTotal: {}", fmt_usage(&r.total));
+    hprintln!("\nTotal: {}", fmt_usage(&r.total));
     if let Some(s) = r.total_active_seconds {
-        println!("Active time: {}", format_active_time(s));
+        hprintln!("Active time: {}", format_active_time(s));
     }
     if !r.total.unpriced_models.is_empty() {
-        println!(
+        hprintln!(
             "No price for: {}. Set one with `llmtodo settings set --model-price`.",
             r.total.unpriced_models.join(", ")
         );

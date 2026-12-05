@@ -1,9 +1,169 @@
 //! JSON or table output, with `--fields` filtering.
+//!
+//! Every `--human` printer sends stored text through [`safe`] or
+//! [`safe_text`], or prints with [`hprintln!`] and [`ehprintln!`], so a title
+//! with terminal escapes cannot change the terminal (LLM-848). Pretty JSON
+//! for a person goes through [`safe_text`] too, since serde escapes only
+//! U+0000 to U+001F. JSON for a program keeps the text as it is.
 
+use std::borrow::Cow;
 use std::io::IsTerminal;
 
 use llmtodo_api_types::{DepNode, Issue, IssueDetail, RelationSource, format_active_time};
 use serde_json::{Map, Value};
+
+/// Whether errors print as JSON bodies. `main` sets it once the flags are
+/// read, so a failed stdout write can report its error in the same shape.
+static JSON_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the shape of the error that [`write_stdout`] prints.
+pub fn set_json_errors(json: bool) {
+    JSON_ERRORS.store(json, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Writes text to stdout. Every text write of the CLI goes through here, by
+/// [`outln!`] and [`out!`] (LLM-839), and clippy refuses `println!`. Only
+/// `file get` writes its bytes itself, because a file cut short by a closed
+/// pipe is a failure.
+///
+/// `println!` panics when the reader closed the pipe early, as `| head`
+/// does. Here a closed pipe ends the run quietly with exit code 0: the
+/// reader took what it wanted. Any other write error, such as a full disk,
+/// ends the run with exit code 1 and the error on stderr.
+pub fn write_stdout(bytes: &[u8]) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let message = format!("cannot write to stdout: {e}");
+        if JSON_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
+            write_stderr(
+                format!(
+                    "{}\n",
+                    crate::error_body(llmtodo_api_types::ErrorCode::Internal, &message)
+                )
+                .as_bytes(),
+            );
+        } else {
+            write_stderr(format!("error: {message}\n").as_bytes());
+        }
+        std::process::exit(llmtodo_api_types::ErrorCode::Internal.exit_code());
+    }
+}
+
+/// Writes to stderr, and ignores a failure. `eprintln!` panics when stderr
+/// is a closed pipe, as in `2>&1 | head`, and stderr has no better place to
+/// report its own failure.
+pub fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(bytes).and_then(|()| stderr.flush());
+}
+
+/// `print!` that ends the run quietly on a closed pipe. See [`write_stdout`].
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::output::write_stdout(format!($($arg)*).as_bytes())
+    };
+}
+
+/// `println!` that ends the run quietly on a closed pipe. See
+/// [`write_stdout`].
+macro_rules! outln {
+    () => {
+        $crate::output::write_stdout(b"\n")
+    };
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::output::write_stdout(line.as_bytes())
+    }};
+}
+
+/// `eprint!` that never panics. See [`write_stderr`].
+macro_rules! err {
+    ($($arg:tt)*) => {
+        $crate::output::write_stderr(format!($($arg)*).as_bytes())
+    };
+}
+
+/// `eprintln!` that never panics. See [`write_stderr`].
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::output::write_stderr(line.as_bytes())
+    }};
+}
+
+pub(crate) use {err, errln, out, outln};
+
+/// [`outln!`] for `--human` output: escapes control characters in the line,
+/// but keeps newlines and tabs.
+macro_rules! hprintln {
+    ($($arg:tt)*) => {
+        $crate::output::outln!("{}", $crate::output::safe_text(&format!($($arg)*)))
+    };
+}
+
+/// [`errln!`] with the same escaping as [`hprintln!`], for notes and
+/// warnings that name stored text.
+macro_rules! ehprintln {
+    ($($arg:tt)*) => {
+        $crate::output::errln!("{}", $crate::output::safe_text(&format!($($arg)*)))
+    };
+}
+
+/// Escapes every control character, newlines included, so the text stays on
+/// one line: ESC prints as `\u{1b}` and a newline as `\n`. Bidi overrides
+/// and line separators are escaped too. The result is for display only: a
+/// stored backslash is not escaped.
+pub fn safe(s: &str) -> Cow<'_, str> {
+    escape(s, false)
+}
+
+/// Escapes like [`safe`], but keeps newlines, tabs and the CR of a CRLF,
+/// for text that spans lines, such as a description.
+pub fn safe_text(s: &str) -> Cow<'_, str> {
+    escape(s, true)
+}
+
+/// Characters a terminal acts on, or that reorder or break the shown text:
+/// controls, bidi overrides and isolates, and line separators. The plain
+/// direction marks (LRM, RLM, ALM) stay: RTL text uses them, and they
+/// cannot reorder text against the writer's intent.
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
+
+fn escape(s: &str, multiline: bool) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        let kept_break = c == '\n' || c == '\t' || (c == '\r' && next == Some('\n'));
+        if !unsafe_char(c) || (multiline && kept_break) {
+            if let Some(o) = &mut out {
+                o.push(c);
+            }
+            continue;
+        }
+        let o = out.get_or_insert_with(|| s[..i].to_string());
+        o.extend(c.escape_default());
+    }
+    out.map_or(Cow::Borrowed(s), Cow::Owned)
+}
+
+pub(crate) use {ehprintln, hprintln};
 
 #[derive(Debug, Clone)]
 pub struct Out {
@@ -12,13 +172,13 @@ pub struct Out {
 }
 
 fn print_dep(n: &DepNode, indent: usize) {
-    println!(
+    hprintln!(
         "{}{}  {}  depth {}  {}{}",
         "  ".repeat(indent),
         n.issue.key,
         n.issue.status.name,
         n.depth,
-        n.issue.title,
+        safe(&n.issue.title),
         if n.truncated { "  ..." } else { "" }
     );
 }
@@ -52,9 +212,9 @@ impl Out {
     pub fn value(&self, v: Value) {
         let v = self.filter(v);
         if self.json {
-            println!("{}", serde_json::to_string(&v).unwrap_or_default());
+            outln!("{}", serde_json::to_string(&v).unwrap_or_default());
         } else {
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            hprintln!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
         }
     }
 
@@ -67,7 +227,7 @@ impl Out {
             return self.ser(&items);
         }
         if items.is_empty() {
-            println!("No issues.");
+            hprintln!("No issues.");
             return;
         }
         let rows: Vec<[String; 5]> = items
@@ -100,7 +260,7 @@ impl Out {
         print_dep(root, 0);
         for (title, list) in [("Depends on", &root.depends_on), ("Blocks", &root.blocks)] {
             if !list.is_empty() {
-                println!("{title}:");
+                hprintln!("{title}:");
                 for node in list {
                     print_dep_tree(node, 1);
                 }
@@ -113,7 +273,7 @@ impl Out {
             return self.ser(d);
         }
         let i = &d.issue;
-        println!("{}  {}", i.key, i.title);
+        hprintln!("{}  {}", i.key, safe(&i.title));
         let mut meta = vec![
             format!("status: {}", i.status.name),
             format!("priority: {}", i.priority),
@@ -139,17 +299,17 @@ impl Out {
         if !i.wanted_executor.is_empty() {
             meta.push(format!("for: {}", i.wanted_executor));
         }
-        println!(
+        hprintln!(
             "{}  ·  version {}",
             meta.join("  ·  "),
             i.description_version
         );
         if !i.open_blockers.is_empty() {
             let keys: Vec<String> = i.open_blockers.iter().map(|b| b.key.to_string()).collect();
-            println!("depth {}  ·  waits for {}", i.depth, keys.join(", "));
+            hprintln!("depth {}  ·  waits for {}", i.depth, keys.join(", "));
         }
         if let Some(c) = &i.claim {
-            println!(
+            hprintln!(
                 "claimed by {} in session {}{}",
                 c.actor.name,
                 c.session_id,
@@ -160,31 +320,33 @@ impl Out {
             );
         }
         if let Some(a) = &i.analyzing {
-            println!(
+            hprintln!(
                 "analyzed by {} in session {} until {}",
-                a.actor.name, a.session_id, a.expires_at
+                a.actor.name,
+                a.session_id,
+                a.expires_at
             );
         }
         if let Some(desc) = &i.description
             && !desc.trim().is_empty()
         {
-            println!("\n{}", desc.trim_end());
+            hprintln!("\n{}", desc.trim_end());
         }
         if !d.children.is_empty() {
-            println!("\nSub-issues:");
+            hprintln!("\nSub-issues:");
             for c in &d.children {
-                println!("  {}  [{}]  {}", c.key, c.status.name, c.title);
+                hprintln!("  {}  [{}]  {}", c.key, c.status.name, safe(&c.title));
             }
         }
         if !d.relations.is_empty() {
-            println!("\nRelations:");
+            hprintln!("\nRelations:");
             for r in &d.relations {
-                println!(
+                hprintln!(
                     "  {} {}  [{}]  {}{}",
                     r.direction,
                     r.issue.key,
                     r.issue.status.name,
-                    r.issue.title,
+                    safe(&r.issue.title),
                     if r.source == RelationSource::Order {
                         "  (order)"
                     } else {
@@ -195,14 +357,14 @@ impl Out {
         }
         let g = &d.git;
         if g.branch.is_some() || g.worktree.is_some() || g.pr.is_some() || !g.commits.is_empty() {
-            println!("\nGit:");
+            hprintln!("\nGit:");
             if let Some(b) = &g.branch {
-                println!("  branch: {b}");
+                hprintln!("  branch: {b}");
             }
             if let Some(w) = &g.worktree {
                 match &g.host {
-                    Some(h) => println!("  worktree: {w} (on {h})"),
-                    None => println!("  worktree: {w}"),
+                    Some(h) => hprintln!("  worktree: {w} (on {h})"),
+                    None => hprintln!("  worktree: {w}"),
                 }
             }
             if let Some(pr) = &g.pr {
@@ -211,17 +373,17 @@ impl Out {
                     .as_deref()
                     .map(|s| format!(" [{s}]"))
                     .unwrap_or_default();
-                println!("  pr: {}{state}", pr.url);
+                hprintln!("  pr: {}{state}", pr.url);
             }
             for c in &g.commits {
-                println!("  {c}");
+                hprintln!("  {c}");
             }
         }
         if let Some(b) = &d.preview_build {
-            println!("\nPreview build:");
+            hprintln!("\nPreview build:");
             match &b.host {
-                Some(h) => println!("  path: {} (on {h})", b.path),
-                None => println!("  path: {}", b.path),
+                Some(h) => hprintln!("  path: {} (on {h})", b.path),
+                None => hprintln!("  path: {}", b.path),
             }
             let short = b.commit.get(..7).unwrap_or(&b.commit);
             let stale = if b.stale {
@@ -229,26 +391,26 @@ impl Out {
             } else {
                 ""
             };
-            println!("  commit: {short}{stale}");
-            println!("  built: {}", b.built_at);
+            hprintln!("  commit: {short}{stale}");
+            hprintln!("  built: {}", b.built_at);
         }
         if !d.attachments.is_empty() {
-            println!("\nAttachments:");
+            hprintln!("\nAttachments:");
             for a in &d.attachments {
-                println!(
+                hprintln!(
                     "  {}  {}",
                     a.kind,
                     a.title
                         .as_deref()
-                        .map(|t| format!("{t} — {}", a.url))
+                        .map(|t| format!("{} — {}", safe(t), a.url))
                         .unwrap_or_else(|| a.url.clone())
                 );
             }
         }
         if !d.comments.is_empty() {
-            println!("\nComments:");
+            hprintln!("\nComments:");
             for c in &d.comments {
-                println!(
+                hprintln!(
                     "  {} ({}):\n    {}",
                     c.author.as_ref().map(|a| a.name.as_str()).unwrap_or("?"),
                     c.created_at,
@@ -257,9 +419,9 @@ impl Out {
             }
         }
         if !d.sessions.is_empty() {
-            println!("\nWork log:");
+            hprintln!("\nWork log:");
             for s in &d.sessions {
-                println!(
+                hprintln!(
                     "  {}  {}  {}{}",
                     s.session_id,
                     s.actor.name,
@@ -270,28 +432,28 @@ impl Out {
                         .unwrap_or_default()
                 );
                 if s.usage.total_tokens > 0 {
-                    println!("    usage: {}", crate::commands::usage::fmt_usage(&s.usage));
+                    hprintln!("    usage: {}", crate::commands::usage::fmt_usage(&s.usage));
                 }
                 if let Some(t) = s.active_seconds {
-                    println!("    active time: {}", format_active_time(t));
+                    hprintln!("    active time: {}", format_active_time(t));
                 }
                 for c in &s.commits {
-                    println!("    {c}");
+                    hprintln!("    {c}");
                 }
                 for n in &s.notes {
-                    println!("    note: {}", n.body.trim());
+                    hprintln!("    note: {}", n.body.trim());
                 }
             }
         }
         if d.usage.total_tokens > 0 {
-            println!("\nUsage: {}", crate::commands::usage::fmt_usage(&d.usage));
+            hprintln!("\nUsage: {}", crate::commands::usage::fmt_usage(&d.usage));
         }
         if let Some(t) = d.issue.active_seconds {
-            println!("Active time: {}", format_active_time(t));
+            hprintln!("Active time: {}", format_active_time(t));
         }
         let minutes = d.issue.estimate_minutes.map(|m| format!("{m} minutes"));
         let cost = d.issue.estimate_cost_usd.map(|c| format!("${c:.2}"));
-        println!(
+        hprintln!(
             "Estimate: {} · {}",
             minutes.as_deref().unwrap_or("no time"),
             cost.as_deref().unwrap_or("no cost")
@@ -348,9 +510,14 @@ pub fn pick(v: Value, fields: &[String]) -> Value {
     Value::Object(out)
 }
 
+/// Prints a table. Cells go through [`safe`], so each row stays one line.
 pub fn table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
+    let rows: Vec<Vec<Cow<'_, str>>> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| safe(c)).collect())
+        .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for r in rows {
+    for r in &rows {
         for (i, c) in r.iter().enumerate() {
             widths[i] = widths[i].max(c.chars().count());
         }
@@ -364,11 +531,11 @@ pub fn table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
                 s.push_str(&format!("{c:<w$}  ", w = widths[i]));
             }
         }
-        println!("{}", s.trim_end());
+        outln!("{}", s.trim_end());
     };
     line(headers.to_vec());
-    for r in rows {
-        line(r.iter().map(String::as_str).collect());
+    for r in &rows {
+        line(r.iter().map(AsRef::as_ref).collect());
     }
 }
 
@@ -388,5 +555,21 @@ mod tests {
             pick(v, &f),
             json!({ "key": "ABC-1", "status": { "name": "Todo" } })
         );
+    }
+
+    #[test]
+    fn escapes_control_characters() {
+        assert_eq!(safe("plain"), "plain");
+        assert!(matches!(safe("plain"), Cow::Borrowed(_)));
+        assert_eq!(
+            safe("a\x01\x07\x1b[31mred\nb\x7f\u{9b}"),
+            "a\\u{1}\\u{7}\\u{1b}[31mred\\nb\\u{7f}\\u{9b}"
+        );
+        assert_eq!(safe_text("one\n\ttwo\x1b\r"), "one\n\ttwo\\u{1b}\\r");
+        assert_eq!(safe("é ✓ 日本"), "é ✓ 日本");
+        assert_eq!(safe_text("a\r\nb\rc"), "a\r\nb\\rc", "CRLF stays");
+        assert_eq!(safe("a\r\n"), "a\\r\\n");
+        assert_eq!(safe("x\u{202e}y\u{2028}"), "x\\u{202e}y\\u{2028}");
+        assert_eq!(safe("a\u{200f}b"), "a\u{200f}b", "RLM stays");
     }
 }

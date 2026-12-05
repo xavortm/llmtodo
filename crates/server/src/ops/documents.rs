@@ -3,7 +3,7 @@
 use llmtodo_api_types::*;
 
 use super::j;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, OnDuplicate};
 use crate::state::Write;
 use crate::store::{self, activity, documents, projects, revisions};
 
@@ -65,7 +65,13 @@ pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String>
         ctx.actor_id(),
         &t,
     )
-    .await?;
+    .await
+    .on_duplicate(&slug, || {
+        format!(
+            "project {} already has a document with slug {slug:?}",
+            p.slug
+        )
+    })?;
     add_revision(
         w.c(),
         "document",

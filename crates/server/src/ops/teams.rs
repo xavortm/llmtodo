@@ -3,7 +3,7 @@
 use llmtodo_api_types::*;
 
 use super::j;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, OnDuplicate};
 use crate::state::Write;
 use crate::store::{self, teams};
 
@@ -13,14 +13,18 @@ use crate::db::new_id;
 pub async fn create(w: &mut Write<'_>, req: CreateTeam) -> ApiResult<String> {
     // Statuses, teams and the default team are cached per write.
     w.catalog_changed();
-    let id = teams::create(w.c(), &req.key, &req.name, None).await?;
+    let key = llmtodo_core::normalize_team_key(&req.key)
+        .map_err(|e| ApiError::validation(e.to_string()))?;
+    let id = teams::create(w.c(), &key, &req.name, None)
+        .await
+        .on_duplicate(&key, || format!("a team with key {key:?} already exists"))?;
     w.event(
         EntityType::Team,
         &id,
         None,
         ActivityField::Created,
         None,
-        j(&req.key),
+        j(&key),
     )
     .await?;
 
@@ -102,7 +106,8 @@ pub async fn create_status(w: &mut Write<'_>, r: &str, req: CreateStatus) -> Api
         review,
         review_role,
     )
-    .await?;
+    .await
+    .on_duplicate(name, || status_clash(&t.key, name))?;
     w.event(
         EntityType::Status,
         &id,
@@ -114,6 +119,10 @@ pub async fn create_status(w: &mut Write<'_>, r: &str, req: CreateStatus) -> Api
     .await?;
 
     Ok(id)
+}
+
+fn status_clash(team: &str, name: &str) -> String {
+    format!("team {team} already has a status named {name:?}")
 }
 
 /// A role makes a status a review status, so `review: false` with a role
@@ -137,7 +146,9 @@ pub async fn update_status(w: &mut Write<'_>, id: &str, req: UpdateStatus) -> Ap
         if name.is_empty() {
             return Err(ApiError::validation("status name is empty"));
         }
-        store::teams::set_status_name(w.c(), name, id).await?;
+        store::teams::set_status_name(w.c(), name, id)
+            .await
+            .on_duplicate(name, || status_clash(&s.team_key, name))?;
         w.event(
             EntityType::Status,
             id,
