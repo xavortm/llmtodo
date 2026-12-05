@@ -101,6 +101,9 @@ pub async fn create_status(w: &mut Write<'_>, r: &str, req: CreateStatus) -> Api
     check_review_flags(req.review, req.review_role)?;
     let review = req.review.unwrap_or(false) || req.review_role.is_some();
     let review_role = review.then(|| req.review_role.unwrap_or(ReviewRole::Owner));
+    if let Some(role) = review_role {
+        check_review_status(w, &t.id, None, name, req.kind, role).await?;
+    }
     store::teams::insert_status(
         w.c(),
         &id,
@@ -129,6 +132,43 @@ pub async fn create_status(w: &mut Write<'_>, r: &str, req: CreateStatus) -> Api
 
 fn status_clash(team: &str, name: &str) -> String {
     format!("team {team} already has a status named {name:?}")
+}
+
+/// A review status must be a started status, and a team has at most one
+/// status with the agent review role, so a move to the reviewer has one
+/// place to go (LLM-861). Several owner statuses stay allowed: a pass goes
+/// to the first one, and a new team's In Review is an owner status until
+/// the owner adds User review and gives In Review the agent role. `id` is
+/// the status being changed, which may keep its own role.
+async fn check_review_status(
+    w: &mut Write<'_>,
+    team_id: &str,
+    id: Option<&str>,
+    name: &str,
+    kind: StatusType,
+    role: ReviewRole,
+) -> ApiResult<()> {
+    if kind != StatusType::Started {
+        return Err(ApiError::validation(format!(
+            "status {name:?} is {}: only a started status can be a review status",
+            kind.as_str()
+        ))
+        .with_details(serde_json::json!({ "reason": "review_needs_started" })));
+    }
+    let taken = teams::statuses(w.c(), Some(team_id))
+        .await?
+        .into_iter()
+        .find(|s| role == ReviewRole::Agent && Some(s.id.as_str()) != id && s.role() == Some(role));
+    if let Some(other) = taken {
+        return Err(ApiError::validation(
+            format!(
+                "status {:?} already has the agent review role, and a team has one reviewer-agent status. Give that status the owner role, or clear its review flag, first",
+                other.name
+            ),
+        )
+        .with_details(serde_json::json!({ "reason": "review_role_taken", "status": other.name })));
+    }
+    Ok(())
 }
 
 /// A role makes a status a review status, so `review: false` with a role
@@ -181,6 +221,13 @@ pub async fn update_status(w: &mut Write<'_>, id: &str, req: UpdateStatus) -> Ap
         req.review.unwrap_or(s.review)
     };
     let role = review.then(|| req.review_role.or(s.role()).unwrap_or(ReviewRole::Owner));
+    // Only a change to the review flag or role is checked, so a status
+    // stored before LLM-861 can still be renamed or recolored.
+    if let Some(r) = role
+        && (role != s.role() || !s.review)
+    {
+        check_review_status(w, &s.team_id, Some(id), &s.name, s.kind(), r).await?;
+    }
     if role != s.role() || (review && s.review_role.is_none()) {
         store::teams::set_status_review_role(w.c(), role, id).await?;
     }
@@ -224,6 +271,23 @@ pub async fn delete_status(w: &mut Write<'_>, id: &str) -> ApiResult<()> {
             "status {:?} is used by {used} issues (trash included); move them first",
             s.name
         )));
+    }
+    // A team's PR statuses point at a status by ID. Deleting one would
+    // quietly turn off the PR move (LLM-861).
+    let t = teams::team_row(w.c(), &s.team_id).await?;
+    for (sid, what, flag) in [
+        (&t.pr_open_status_id, "PR-open", "--pr-open-status"),
+        (&t.pr_merged_status_id, "PR-merged", "--pr-merged-status"),
+    ] {
+        if sid.as_deref() == Some(id) {
+            return Err(ApiError::validation(
+                format!(
+                    "status {:?} is team {}'s {what} status; pick another with `llmtodo team update {} {flag} <STATUS>`, or turn it off with `{flag} none`, first",
+                    s.name, t.key, t.key
+                ),
+            )
+            .with_details(serde_json::json!({ "reason": "pr_status_in_use" })));
+        }
     }
     store::teams::delete_status(w.c(), id).await?;
     w.event(

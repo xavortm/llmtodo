@@ -23,12 +23,15 @@ pub enum StatusCmd {
         #[arg(long)]
         position: Option<i64>,
         /// Mark it a review status: tickets here wait for a review, and a
-        /// move here ends the agent's claim.
-        #[arg(long)]
-        review: bool,
+        /// move here ends the agent's claim. Only a `started` status can
+        /// be one. `--review` alone means `--review true`, as in `status
+        /// update`.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        review: Option<bool>,
         /// Who reviews here: `agent` for a reviewer agent that passes
         /// tickets on to the owner, or `owner`. Implies `--review`. The
-        /// owner when left out.
+        /// owner when left out. A team has one status with the `agent`
+        /// role.
         #[arg(long)]
         review_role: Option<ReviewRole>,
     },
@@ -40,15 +43,19 @@ pub enum StatusCmd {
         color: Option<String>,
         #[arg(long)]
         position: Option<i64>,
-        /// Set or clear the review flag. `true` also ends the claims on
-        /// issues in this status.
-        #[arg(long)]
+        /// Set or clear the review flag: `--review` or `--review true` sets
+        /// it, `--review false` clears it. Setting it also ends the claims
+        /// on issues in this status. Only a `started` status can be a
+        /// review status.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         review: Option<bool>,
         /// Who reviews here: `agent` or `owner`. Also sets the review flag.
+        /// A team has one status with the `agent` role.
         #[arg(long)]
         review_role: Option<ReviewRole>,
     },
-    /// Delete a status no issue uses.
+    /// Delete a status no issue uses and that is not the team's PR-open
+    /// or PR-merged status.
     Delete { id: String },
 }
 
@@ -98,9 +105,8 @@ pub async fn run(app: &App, cmd: StatusCmd) -> CliResult {
                     kind,
                     color,
                     position,
-                    // `--review-role` implies the flag, so send no false
-                    // beside a role.
-                    review: Some(review || review_role.is_some()),
+                    // `--review-role` implies the flag on the server.
+                    review,
                     review_role,
                 },
             )

@@ -127,7 +127,7 @@ When a ticket has UI work the owner can review, do not mark it Done after it lan
 
 ## Send a ticket to a review status
 
-A review status is any status with the review flag, such as User review or In Review. `llmtodo status list` shows `review: true` on it, and `llmtodo status update <ID> --review true` sets the flag. A ticket moves to a review status only with a `+++ Review` section in its description. The section has two headings, and each needs at least one line. The server refuses the move with exit code 6 otherwise, and the error shows the format. `details.reason` is `review_section_missing`, and `details.missing` names the empty headings.
+A review status is any status with the review flag, such as User review or In Review. `llmtodo status list` shows `review: true` on it, and `llmtodo status update <ID> --review` sets the flag. Only a `started` status can be a review status, and a team has one status with the `agent` review role. The server refuses others with exit code 6. A ticket moves to a review status only with a `+++ Review` section in its description. The section has two headings, and each needs at least one line. The server refuses the move with exit code 6 otherwise, and the error shows the format. `details.reason` is `review_section_missing`, and `details.missing` names the empty headings.
 
 ```sh
 llmtodo issue review set ABC-12 --step "Open the inbox." --step "Hover an option button." \
