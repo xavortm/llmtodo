@@ -193,7 +193,7 @@ fn git(r: GitRow, attachments: &[Attachment], sessions: &[WorkSession]) -> Issue
             attachments
                 .iter()
                 .find(|a| &a.url == url)
-                .map(|a| git_pr(a))
+                .map(git_pr)
                 .unwrap_or_else(|| GitPr {
                     url: url.clone(),
                     title: None,
