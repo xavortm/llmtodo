@@ -1037,7 +1037,7 @@ fn push_key_filter(b: &mut QueryBuilder, q: &IssueQuery) -> ApiResult<()> {
     Ok(())
 }
 
-/// The team, project and label IDs a query names. Each list resolves in
+/// The team, project, label and status IDs a query names. Each list resolves in
 /// one statement, and on Postgres the lists resolve at once on their own
 /// connections (LLM-651).
 struct Refs {
