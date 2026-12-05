@@ -232,9 +232,19 @@ pub fn check_inner_text(
             "{what} breaks a line with a lone carriage return (\\r). Use \\n"
         )));
     }
-    let (ls, open_fence) = scan(text);
+    let (ls, strict_open) = scan(text);
+    // Other readers find fences with looser rules: the app's section finder
+    // closes a fence on any line that starts with the same three marks, and
+    // the owner questions parser on any fence line at all. A line counts as
+    // fenced only when every reader agrees.
+    let (app, app_open) = loose_fences(&ls, true);
+    let (toggle, toggle_open) = loose_fences(&ls, false);
+    let open_fence = [strict_open, app_open, toggle_open]
+        .into_iter()
+        .flatten()
+        .min();
     for (n, l) in ls.iter().enumerate() {
-        if l.in_fence {
+        if l.in_fence && app[n] && toggle[n] {
             continue;
         }
         let why = if is_collapsible_close(l.text) {
@@ -259,6 +269,27 @@ pub fn check_inner_text(
         )));
     }
     Ok(())
+}
+
+/// Which lines sit in a code fence under a loose rule: any line that starts
+/// with three backticks or tildes, after any indent, is a fence line. With
+/// `same_marker`, only the opening marks close a fence. Without it, every
+/// fence line opens or closes one. Also returns the line that opens a fence
+/// still open at the end.
+fn loose_fences(ls: &[Line<'_>], same_marker: bool) -> (Vec<bool>, Option<usize>) {
+    let mut out = Vec::with_capacity(ls.len());
+    let mut fence: Option<(&str, usize)> = None;
+    for (n, l) in ls.iter().enumerate() {
+        let t = l.text.trim_start();
+        let marker = ["```", "~~~"].into_iter().find(|m| t.starts_with(m));
+        match (fence, marker) {
+            (Some((open, _)), Some(m)) if !same_marker || open == m => fence = None,
+            (None, Some(m)) => fence = Some((m, n)),
+            _ => {}
+        }
+        out.push(fence.is_some() || marker.is_some());
+    }
+    (out, fence.map(|(_, n)| n))
 }
 
 /// Checks a new body for a section. In a heading section, a heading of the
@@ -762,5 +793,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "+++ C++ / +++ notes\nnew\n+++\n");
+    }
+
+    #[test]
+    fn a_fence_another_reader_closes_early_is_refused() {
+        // Code review of LLM-844: core sees one fence here, but the app's
+        // section finder closes it at ```js, and the questions parser at the
+        // `~~~` line.
+        for body in [
+            "```\n```js\n+++\n+++ Review\n```",
+            "````\n```\n+++\n````",
+            "```\n~~~\n+++\n~~~\n```",
+        ] {
+            let m = structure_err(apply_patch(
+                DOC,
+                &Patch::UpsertCollapsible {
+                    section: "Notes".into(),
+                    body: body.into(),
+                },
+            ));
+            assert!(
+                m.contains("`+++`") || m.contains("code fence"),
+                "{body:?}: {m}"
+            );
+        }
     }
 }
