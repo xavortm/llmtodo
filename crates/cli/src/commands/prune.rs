@@ -3,6 +3,7 @@
 use clap::Args;
 use llmtodo_api_types::*;
 
+use crate::output::errln;
 use crate::{App, CliError, CliResult};
 
 #[derive(Args)]
@@ -53,7 +54,7 @@ pub async fn run(app: &App, a: PruneArgs) -> CliResult {
         .iter()
         .map(std::string::ToString::to_string)
         .collect();
-    eprintln!(
+    errln!(
         "This deletes for good: {} trashed issues ({}) and {} revisions.",
         keys.len(),
         keys.join(", "),
