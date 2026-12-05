@@ -47,12 +47,28 @@ pub async fn history(c: &mut Conn, r: &str, bodies: bool) -> ApiResult<History> 
 pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String> {
     let ctx = w.ctx;
 
-    let p = projects::resolve(w.c(), &req.project).await?;
+    let p = projects::resolve_live(w.c(), &req.project).await?;
     let title = req.title.trim();
     if title.is_empty() {
         return Err(ApiError::validation("document title is empty"));
     }
     let slug = projects::slugify(req.slug.as_deref().unwrap_or(title));
+    // A trashed document keeps its slug. Checked before the insert, since
+    // Postgres reads nothing more in a transaction after a failed
+    // statement (LLM-859).
+    if documents::trashed_with_slug(w.c(), &p.id, &slug).await? {
+        let doc = format!("{}/{slug}", p.slug);
+        return Err(ApiError::conflict(format!(
+            "document {doc} is in the trash and holds its slug: restore it with `llmtodo doc restore {doc}`, or pick another slug"
+        ))
+        .with_details(serde_json::json!({
+            "reason": "duplicate",
+            "entity": "document",
+            "field": "slug",
+            "value": slug,
+            "trashed": true,
+        })));
+    }
     let id = new_id();
     let t = now();
     store::documents::insert(

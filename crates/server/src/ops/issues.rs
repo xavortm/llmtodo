@@ -847,7 +847,7 @@ async fn apply_project(
     creating: bool,
 ) -> ApiResult<bool> {
     let new = match p {
-        Some(p) => Some(projects::resolve(w.c(), p).await?),
+        Some(p) => Some(projects::resolve_live(w.c(), p).await?),
         None => None,
     };
     if new.as_ref().map(|p| &p.id) != row.project_id.as_ref() {

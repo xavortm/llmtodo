@@ -8,6 +8,7 @@ use crate::{App, CliError, CliResult};
 #[derive(Subcommand)]
 pub enum ProjectCmd {
     List {
+        /// List the projects in the trash instead of the live ones.
         #[arg(long)]
         trashed: bool,
     },
@@ -74,6 +75,10 @@ pub enum ProjectCmd {
     },
     /// Move a project to the trash.
     Delete {
+        project: String,
+    },
+    /// Take a project out of the trash.
+    Restore {
         project: String,
     },
     /// Link a GitHub repo (`owner/name`) to a project.
@@ -162,6 +167,7 @@ pub async fn run(app: &App, cmd: ProjectCmd) -> CliResult {
             app.confirm(&format!("Move project {project} to the trash?"))?;
             app.out.ser(&c.delete_project(&project).await?)
         }
+        ProjectCmd::Restore { project } => app.out.ser(&c.restore_project(&project).await?),
         ProjectCmd::LinkRepo { repo, project } => {
             app.out.ser(&c.link_repo(&need(project)?, &repo).await?)
         }

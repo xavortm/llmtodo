@@ -90,6 +90,26 @@ async fn set_color(w: &mut Write<'_>, id: &str, old: Option<&str>, color: &str) 
     .await
 }
 
+/// A trashed project keeps its slug, so a new one cannot take it. The
+/// error says how to get it back (LLM-859). Checked before the write, since
+/// Postgres reads nothing more in a transaction after a failed statement.
+async fn slug_not_in_trash(w: &mut Write<'_>, slug: &str) -> ApiResult<()> {
+    match projects::trashed_with_slug(w.c(), slug).await? {
+        Some(p) => Err(ApiError::conflict(format!(
+            "project {} is in the trash and holds the slug {slug:?}: restore it with `llmtodo project restore {}`, or pick another slug",
+            p.slug, p.slug
+        ))
+        .with_details(serde_json::json!({
+            "reason": "duplicate",
+            "entity": "project",
+            "field": "slug",
+            "value": slug,
+            "trashed": true,
+        }))),
+        None => Ok(()),
+    }
+}
+
 fn project_clash(slug: &str) -> String {
     format!("a project with slug {slug:?} already exists")
 }
@@ -109,6 +129,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
     }
     let icon = req.icon.as_deref().map(check_icon).transpose()?.flatten();
     let color = req.color.as_deref().map(check_color).transpose()?.flatten();
+    slug_not_in_trash(w, &slug).await?;
     let id = new_id();
     let t = now();
     store::projects::insert(
@@ -142,7 +163,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateProject) -> ApiResult<String> 
 }
 
 pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult<String> {
-    let p = projects::resolve(w.c(), r).await?;
+    let p = projects::resolve_live(w.c(), r).await?;
     if let Some(name) = req.name.as_deref().map(str::trim) {
         if name.is_empty() {
             return Err(ApiError::validation("project name is empty"));
@@ -163,6 +184,7 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateProject) -> ApiResult
         if slug.is_empty() {
             return Err(ApiError::validation("project slug is empty"));
         }
+        slug_not_in_trash(w, &slug).await?;
         store::projects::set_slug(w.c(), &slug, &p.id)
             .await
             .on_duplicate(&slug, || project_clash(&slug))?;
@@ -276,7 +298,7 @@ pub async fn set_order(w: &mut Write<'_>, req: ProjectOrder) -> ApiResult<()> {
 }
 
 pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
-    let p = projects::resolve(w.c(), r).await?;
+    let p = projects::resolve_live(w.c(), r).await?;
     store::projects::trash(w.c(), &p.id).await?;
     w.event(
         EntityType::Project,
@@ -291,8 +313,30 @@ pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
     Ok(p.id)
 }
 
+pub async fn restore(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
+    let p = projects::resolve_trashed(w.c(), r).await?;
+    if p.deleted_at.is_none() {
+        return Err(ApiError::validation(format!(
+            "project {} is not in the trash",
+            p.slug
+        )));
+    }
+    store::projects::untrash(w.c(), &p.id).await?;
+    w.event(
+        EntityType::Project,
+        &p.id,
+        None,
+        ActivityField::Restored,
+        None,
+        None,
+    )
+    .await?;
+
+    Ok(p.id)
+}
+
 pub async fn link_repo(w: &mut Write<'_>, r: &str, req: RepoLink) -> ApiResult<String> {
-    let p = projects::resolve(w.c(), r).await?;
+    let p = projects::resolve_live(w.c(), r).await?;
     let repo = check_repo(&req.repo)?;
     store::projects::link_repo(w.c(), &p.id, &repo).await?;
     w.event(
@@ -309,7 +353,7 @@ pub async fn link_repo(w: &mut Write<'_>, r: &str, req: RepoLink) -> ApiResult<S
 }
 
 pub async fn unlink_repo(w: &mut Write<'_>, r: &str, owner: &str, name: &str) -> ApiResult<String> {
-    let p = projects::resolve(w.c(), r).await?;
+    let p = projects::resolve_live(w.c(), r).await?;
     let repo = check_repo(&format!("{owner}/{name}"))?;
     let n = store::projects::unlink_repo(w.c(), &p.id, &repo)
         .await?
@@ -335,7 +379,7 @@ pub async fn create_milestone(
     r: &str,
     req: CreateMilestone,
 ) -> ApiResult<String> {
-    let p = projects::resolve(w.c(), r).await?;
+    let p = projects::resolve_live(w.c(), r).await?;
     let name = req.name.trim();
     if name.is_empty() {
         return Err(ApiError::validation("milestone name is empty"));
@@ -371,6 +415,7 @@ pub async fn create_milestone(
 
 pub async fn update_milestone(w: &mut Write<'_>, id: &str, req: UpdateMilestone) -> ApiResult<()> {
     let m = projects::milestone_by_id(w.c(), id).await?;
+    projects::resolve_live(w.c(), &m.project_id).await?;
     if let Some(name) = req.name.as_deref().map(str::trim) {
         if name.is_empty() {
             return Err(ApiError::validation("milestone name is empty"));
@@ -407,6 +452,7 @@ pub async fn update_milestone(w: &mut Write<'_>, id: &str, req: UpdateMilestone)
 
 pub async fn delete_milestone(w: &mut Write<'_>, id: &str) -> ApiResult<()> {
     let m = projects::milestone_by_id(w.c(), id).await?;
+    projects::resolve_live(w.c(), &m.project_id).await?;
     store::projects::delete_milestone(w.c(), id).await?;
     w.event(
         EntityType::Milestone,
