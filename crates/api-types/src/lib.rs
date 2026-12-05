@@ -1692,6 +1692,10 @@ pub struct SyncPushRequest {
     /// machine becomes read-only.
     #[serde(default)]
     pub release: bool,
+    /// Replace the folder's copy even when its manifest cannot be read,
+    /// holds a newer generation or names another machine's lock.
+    #[serde(default)]
+    pub force: bool,
     /// Overrides the `sync_folder` setting.
     pub folder: Option<String>,
 }
@@ -1716,6 +1720,10 @@ pub struct SyncStatus {
     /// Writes since the last push or pull.
     pub unpushed_writes: bool,
     pub remote: Option<SyncManifest>,
+    /// Problems that block sync or strand writes, with what to do, such as
+    /// a damaged manifest or another machine that took the lock.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
