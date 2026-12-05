@@ -135,8 +135,8 @@ impl ApiError {
 }
 
 /// The tables with a unique index: the entity, the field the index guards,
-/// and the message for a clash. Checked in order, by the table that starts
-/// the index name.
+/// and the message for a clash. The longest table that starts the index
+/// name wins.
 const UNIQUE_TABLES: &[(&str, &str, &str, &str)] = &[
     (
         "saved_views",
@@ -198,6 +198,13 @@ const UNIQUE_TABLES: &[(&str, &str, &str, &str)] = &[
         "key",
         "an issue with that key already exists",
     ),
+    // The trigram search table on Postgres.
+    (
+        "issues_trgm",
+        "search row",
+        "id",
+        "a search row with that id already exists",
+    ),
     (
         "issue_keys",
         "issue",
@@ -244,11 +251,16 @@ fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> Duplicate {
                 .to_string()
         }
     };
-    let found = UNIQUE_TABLES.iter().find(|(table, ..)| {
-        index
-            .strip_prefix(table)
-            .is_some_and(|r| r.is_empty() || r.starts_with(['_', '.']))
-    });
+    // The longest table that starts the name, so `issues_trgm_pkey` is
+    // not taken for `issues`.
+    let found = UNIQUE_TABLES
+        .iter()
+        .filter(|(table, ..)| {
+            index
+                .strip_prefix(table)
+                .is_some_and(|r| r.is_empty() || r.starts_with(['_', '.']))
+        })
+        .max_by_key(|(table, ..)| table.len());
     let Some((table, entity, field, message)) = found else {
         return Duplicate {
             entity: "record",
@@ -258,9 +270,11 @@ fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> Duplicate {
         };
     };
     // A clash on the ID or the Linear ID is not the field a person typed.
+    // `issue_keys` and `files` have their guarded field as primary key.
+    let pk_is_id = !matches!(*table, "issue_keys" | "files");
     let other = if index.contains("linear_id") {
         Some("linear_id")
-    } else if index.ends_with("_pkey") || index == format!("{table}.id") {
+    } else if (pk_is_id && index.ends_with("_pkey")) || index == format!("{table}.id") {
         Some("id")
     } else {
         None
@@ -270,7 +284,12 @@ fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> Duplicate {
             entity,
             field: f,
             message: format!(
-                "a {entity} with that {} already exists",
+                "{} {entity} with that {} already exists",
+                if entity.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                    "an"
+                } else {
+                    "a"
+                },
                 f.replace('_', " ")
             ),
             index,
@@ -286,8 +305,9 @@ fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> Duplicate {
 
 impl ApiError {
     /// A write that a unique index refused. The message names the entity and
-    /// the field, never the database's own text, so it reads the same on
-    /// both backends. [`OnDuplicate::on_duplicate`] names the value too.
+    /// the field, never the database's own text. The index name at its end
+    /// is each backend's own. [`OnDuplicate::on_duplicate`] replaces the
+    /// message with one that names the value, the same on both backends.
     fn duplicate(d: Duplicate) -> Self {
         // The index name, not the database's text, so a clash outside an
         // entity endpoint, such as in `db migrate`, can still be traced.
@@ -481,6 +501,20 @@ mod tests {
             ),
             ("UNIQUE constraint failed: labels.id", None, "label", "id"),
             ("x", Some("labels_pkey"), "label", "id"),
+            ("x", Some("issue_keys_pkey"), "issue", "key"),
+            (
+                "UNIQUE constraint failed: issue_keys.key",
+                None,
+                "issue",
+                "key",
+            ),
+            ("x", Some("issues_trgm_pkey"), "search row", "id"),
+            (
+                "UNIQUE constraint failed: attachments.linear_id",
+                None,
+                "attachment",
+                "linear_id",
+            ),
             (
                 "UNIQUE constraint failed: relations.type, relations.from_id, relations.to_id",
                 None,
@@ -513,6 +547,12 @@ mod tests {
         assert_eq!(
             e.message,
             "that relation between those issues already exists (unique index relations.type, relations.from_id, relations.to_id)"
+        );
+        let e = clash("UNIQUE constraint failed: attachments.linear_id", None);
+        assert!(
+            e.message.starts_with("an attachment with that linear id"),
+            "{}",
+            e.message
         );
         let e = clash("UNIQUE constraint failed: mystery.thing", None);
         assert!(e.message.contains("mystery.thing"), "{}", e.message);
