@@ -168,7 +168,12 @@ pub fn detect(
     let mut actor = if let Some(a) = env("LLMTODO_ACTOR") {
         let a = parse_actor(&a)?;
         if detected_agent && a.kind == ActorKind::Human {
-            actor_override = Some(harness_name.clone().unwrap_or_else(|| "agent".to_string()));
+            actor_override = Some(
+                harness_name
+                    .clone()
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| "agent".to_string()),
+            );
         }
         a
     } else if let Some(a) = repo_actor.filter(|a| !detected_agent || a.kind == ActorKind::Agent) {

@@ -1504,3 +1504,40 @@ async fn review_statuses_are_started_and_one_agent() {
     t.ok(&owner(), "DELETE", &in_review, json!({})).await;
     t.stop().await;
 }
+
+/// LLM-855: a write that records no event of its own, such as a prune of
+/// old revisions, still leaves one override mark.
+#[tokio::test]
+async fn a_prune_by_an_overriding_agent_is_marked() {
+    let t = T::new().await;
+    let k = t.issue(SECTION).await;
+    for text in ["one", "two"] {
+        t.ok(
+            &owner(),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "body": text, "force": true }),
+        )
+        .await;
+    }
+    let overridden = ClientContext {
+        actor_override: Some("claude-code".into()),
+        ..owner()
+    };
+    t.ok(
+        &overridden,
+        "POST",
+        "/v1/prune",
+        json!({ "revisions_before": "2100-01-01T00:00:00Z" }),
+    )
+    .await;
+    let page = t.ok(&owner(), "GET", "/v1/activity", json!(null)).await;
+    let marks = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override")
+        .count();
+    assert_eq!(marks, 1, "{page}");
+    t.stop().await;
+}

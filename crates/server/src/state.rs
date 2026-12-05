@@ -246,7 +246,11 @@ pub fn clean_context(client: &mut ClientContext) {
     // The harness name goes into activity events: one short line.
     if let Some(h) = &client.actor_override {
         let clean = llmtodo_core::clean_line(h, llmtodo_core::MAX_ACTOR_PART);
-        client.actor_override = (!clean.is_empty()).then_some(clean);
+        client.actor_override = Some(if clean.is_empty() {
+            "agent".into()
+        } else {
+            clean
+        });
     }
     // The host is cleaned, never dropped: a worktree or preview build with
     // no host would look like a local folder to the app.
@@ -457,6 +461,9 @@ impl<'a> Write<'a> {
         if self.ctx.client.actor_override.is_some()
             && self.ctx.actor.kind == ActorKind::Human
             && field != ActivityField::ActorOverride
+            // The server's own conflict record, made while it replays
+            // an offline write, is not the caller's change.
+            && field != ActivityField::SyncConflict
         {
             let mark = match issue_id {
                 Some(i) => (EntityType::Issue, i.to_string(), Some(i.to_string())),
@@ -713,7 +720,14 @@ impl<'a> Write<'a> {
         // A detected agent that acts as a human leaves a mark on each
         // thing it changed, an issue or anything else (LLM-855).
         if let Some(harness) = self.ctx.client.actor_override.clone() {
-            for (kind, id, issue) in std::mem::take(&mut self.overridden) {
+            let mut marks = std::mem::take(&mut self.overridden);
+            // A write that changed rows but recorded no event, such as a
+            // prune of old revisions, still leaves one mark.
+            if marks.is_empty() && self.ctx.actor.kind == ActorKind::Human && self.tx.changes() > 0
+            {
+                marks.push((EntityType::Settings, "actor_override".to_string(), None));
+            }
+            for (kind, id, issue) in marks {
                 self.event(
                     kind,
                     &id,
