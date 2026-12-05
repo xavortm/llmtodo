@@ -181,6 +181,19 @@ pub async fn create(
         )
         .with_details(json!({ "reason": "duplicate_original_missing" })));
     }
+    // LLM-865: the parent and the related issues are found before the
+    // insert, so the key the new issue is about to take is not found, not
+    // read as the new issue itself. Later steps get the IDs.
+    let parent = match Change::text(req.parent.clone()) {
+        Change::Set(p) => Some(issues::resolve_live(w.c(), &p).await?.id),
+        _ => req.parent.clone(),
+    };
+    let mut relations = Vec::new();
+    for (kind, others) in &req.relations {
+        for other in others {
+            relations.push((*kind, issues::resolve_live(w.c(), other).await?.id));
+        }
+    }
     let number: i64 = match forced_number {
         Some(n) => {
             store::teams::reserve_number(w.c(), n, &team.id).await?;
@@ -297,7 +310,7 @@ pub async fn create(
         labels: (!req.labels.is_empty()).then_some(req.labels),
         project: Change::text(req.project),
         milestone: Change::text(req.milestone),
-        parent: Change::text(req.parent),
+        parent: Change::text(parent),
         // A finished issue waits on no one, as on a status change.
         waiting_on: match req.waiting_on {
             Some(_) if !status.kind().is_open() => Change::Keep,
@@ -308,11 +321,17 @@ pub async fn create(
         estimate_cost_usd: req.estimate_cost_usd,
         ..Default::default()
     };
+    let wait_given = req.waiting_on.is_some();
     apply_fields(w, &row, update, true).await?;
-    for (kind, others) in req.relations {
-        for other in others {
-            relations::add(w, &id, kind, &other).await?;
-        }
+    // A new issue in a review status waits on its reviewer, as a move
+    // there does, unless the create names a `waiting_on` (LLM-882). Then
+    // `apply_fields` left it unset, so the row as the insert wrote it is
+    // current for this, with no read. A finished issue waits on no one.
+    if status.review && status.kind().is_open() && !wait_given {
+        wait_on_review(w, &row, &status).await?;
+    }
+    for (kind, other) in relations {
+        relations::add(w, &id, kind, &other).await?;
     }
     Ok(id)
 }
@@ -508,21 +527,51 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         }
     }
     if let Some(p) = req.pr.as_deref() {
-        let new = p.map(str::to_string);
+        let new = match p {
+            None => None,
+            Some(url) => {
+                let url = llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
+                Some(store::attachments::canonical_web(url))
+            }
+        };
         if let Some(url) = &new {
-            llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
+            let web = url
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                || url
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+            if !web {
                 return Err(ApiError::validation(format!(
                     "the PR must be a web URL, got {url:?}"
                 )));
             }
+            super::attachments::check_url(url)?;
+        }
+        if new != pr {
+            // The new PR replaces the attachment the old `--pr` made, so
+            // the issue no longer lists it (LLM-856). One a person or the
+            // GitHub sync attached stays, and so does one the sync saw
+            // merged: it records the work that landed.
+            if let Some(old) = &pr
+                && let Some(old_id) = store::attachments::pr_attachment(w.c(), id, old).await?
+            {
+                let (_, a) = store::attachments::attachment_by_id(w.c(), &old_id).await?;
+                if a.metadata["state"] != "merged" {
+                    super::attachments::detach(w, &old_id).await?;
+                }
+            }
+        }
+        if let Some(url) = &new {
+            // Only a real GitHub PR URL is a pull request; any other web
+            // URL is a link.
             attach(
                 w,
                 id,
                 url,
                 None,
-                Some(AttachmentKind::PullRequest),
-                "manual",
+                Some(store::attachments::guess_kind(url)),
+                "pr",
                 serde_json::Value::Object(Default::default()),
             )
             .await?;

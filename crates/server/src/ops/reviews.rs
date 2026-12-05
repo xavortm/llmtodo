@@ -86,12 +86,17 @@ pub async fn state(c: &mut Conn, r: &str) -> ApiResult<ReviewState> {
 }
 
 /// Whether the issue has a PR that is still open. A PR the GitHub sync never
-/// saw counts as open, so an agent checks it.
+/// saw counts as open, so an agent checks it. The issue's `--pr` counts as
+/// a PR on any host, such as GitHub Enterprise, though only a github.com
+/// URL is attached as one (LLM-856).
 async fn has_open_pr(w: &mut Write<'_>, row: &IssueRow) -> ApiResult<bool> {
     let attachments = store::attachments::attachments(w.c(), &row.id).await?;
+    let (_, _, _, git_pr) = store::issues::git_fields(w.c(), &row.id).await?;
     Ok(attachments
         .iter()
-        .filter(|a| a.kind == AttachmentKind::PullRequest)
+        .filter(|a| {
+            a.kind == AttachmentKind::PullRequest || git_pr.as_deref() == Some(a.url.as_str())
+        })
         .any(|a| matches!(a.metadata["state"].as_str(), None | Some("open"))))
 }
 

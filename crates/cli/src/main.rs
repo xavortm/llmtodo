@@ -618,7 +618,39 @@ fn main() -> ExitCode {
     }
 }
 
+/// Stdin can be read once, so two file flags given `-` would leave the
+/// second with empty text and no error (LLM-878). Refuses that from the raw
+/// arguments, which still name the flags as typed.
+fn check_stdin_once(args: &[std::ffi::OsString]) -> CliResult<()> {
+    let mut readers: Vec<String> = Vec::new();
+    let mut it = args.iter().skip(1).map(|a| a.to_string_lossy());
+    while let Some(a) = it.next() {
+        if a == "--" {
+            break;
+        }
+        let Some(flag) = a.strip_prefix("--") else {
+            continue;
+        };
+        match flag.split_once('=') {
+            Some((name, "-")) if name.ends_with("-file") => readers.push(format!("--{name}")),
+            // A `*-file` flag takes the next word as its value.
+            None if flag.ends_with("-file") && it.next().is_some_and(|v| v == "-") => {
+                readers.push(a.to_string());
+            }
+            _ => {}
+        }
+    }
+    if readers.len() > 1 {
+        return Err(CliError::Usage(format!(
+            "stdin can be read only once, but {} all name -: give a file for all but one",
+            readers.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli, out: Out) -> CliResult {
+    check_stdin_once(&std::env::args_os().collect::<Vec<_>>())?;
     let cwd = std::env::current_dir()?;
     let detected = context::detect(&cwd).map_err(CliError::Usage)?;
     let dir = data_dir(&cli.global);
@@ -658,5 +690,61 @@ async fn run(cli: Cli, out: Out) -> CliResult {
             Ok(())
         }
         Cmd::Api(a) => commands::api::run(&app, a).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(args: &[&str]) -> CliResult<()> {
+        let args: Vec<std::ffi::OsString> = std::iter::once("llmtodo")
+            .chain(args.iter().copied())
+            .map(Into::into)
+            .collect();
+        check_stdin_once(&args)
+    }
+
+    #[test]
+    fn stdin_is_read_by_one_flag_only() {
+        assert!(check(&["issue", "comment", "A-1", "--body-file", "-"]).is_ok());
+        assert!(
+            check(&[
+                "doc",
+                "update",
+                "x",
+                "--body-file",
+                "a.md",
+                "--section-body-file",
+                "-"
+            ])
+            .is_ok()
+        );
+        for args in [
+            &[
+                "doc",
+                "update",
+                "x",
+                "--section-body-file",
+                "-",
+                "--body-file",
+                "-",
+            ][..],
+            &[
+                "issue",
+                "update",
+                "A-1",
+                "--description-file=-",
+                "--body-file",
+                "-",
+            ][..],
+        ] {
+            let Err(CliError::Usage(m)) = check(args) else {
+                panic!("{args:?} passed");
+            };
+            assert!(m.contains("stdin"), "{m}");
+        }
+        // After `--`, words are values, not flags.
+        assert!(check(&["api", "--body-file", "-", "--", "--x-file", "-"]).is_ok());
     }
 }

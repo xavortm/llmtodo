@@ -2413,6 +2413,44 @@ async fn repo_config_problems_warn() {
     t.stop().await;
 }
 
+/// Two file flags that both name `-` are refused before anything is sent,
+/// and the error names both flags (LLM-878).
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_is_read_once() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["--json", "issue", "create", "-t", "x"]);
+    let out = t
+        .bare_cmd(
+            "s1",
+            &[
+                "--json",
+                "issue",
+                "update",
+                "ABC-1",
+                "--description-file",
+                "-",
+                "--upsert-section",
+                "Notes",
+                "--body-file=-",
+                "--force",
+            ],
+        )
+        .write_stdin("hello\n")
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    let m = body["error"]["message"].as_str().unwrap();
+    assert!(
+        m.contains("--description-file") && m.contains("--body-file"),
+        "{m}"
+    );
+    let v = t.json("s1", &["--json", "issue", "view", "ABC-1"]);
+    assert_eq!(v["description"], "", "{v}");
+    t.stop().await;
+}
+
 /// `file get` refuses a terminal (LLM-876), but a pipe and `-o` still get
 /// the raw bytes, escapes included. Tests run with stdout piped.
 #[tokio::test(flavor = "multi_thread")]
