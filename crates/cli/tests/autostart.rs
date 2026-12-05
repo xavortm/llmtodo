@@ -130,7 +130,12 @@ fn the_lock_holders_start_error_ends_the_wait() {
     let log = dir.path().join("server-stderr.log");
     let holder = std::thread::spawn(move || {
         // After the CLI's own server lost the lock and said so.
+        let give_up = Instant::now() + Duration::from_secs(10);
         while !std::fs::read_to_string(&log).is_ok_and(|t| t.contains("\"conflict\"")) {
+            assert!(
+                Instant::now() < give_up,
+                "the CLI's server never lost the lock"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(Duration::from_millis(300));
