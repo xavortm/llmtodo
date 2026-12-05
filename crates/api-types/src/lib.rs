@@ -1117,9 +1117,12 @@ pub struct CreateIssue {
     pub milestone: Option<String>,
     pub parent: Option<String>,
     pub wanted_executor: Option<WantedExecutor>,
+    /// Ignored when the issue starts in a closed status, such as Done or
+    /// Duplicate: a finished issue waits on no one.
     #[serde(default)]
     pub waiting_on: Option<WaitingOn>,
-    /// Relations to add at once, such as `{"blocked-by": ["ABC-1"]}`.
+    /// Relations to add at once, such as `{"blocked-by": ["ABC-1"]}`. A new
+    /// issue in the Duplicate status needs `{"duplicate": ["ABC-1"]}`.
     #[serde(default)]
     pub relations: BTreeMap<RelationInput, Vec<String>>,
     /// Estimated agent working time. A claim needs this and the cost estimate.

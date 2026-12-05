@@ -232,6 +232,7 @@ endpoints! {
     Project: Get "/v1/projects/{project}", "Read one project", -, (t::Project), "project view";
     UpdateProject: Patch "/v1/projects/{project}", "Change a project", (t::UpdateProject), (t::Project), "project update";
     DeleteProject: Delete "/v1/projects/{project}", "Move a project to the trash", -, (t::Project), "project delete";
+    RestoreProject: Post "/v1/projects/{project}/restore", "Take a project out of the trash", -, (t::Project), "project restore";
     LinkRepo: Post "/v1/projects/{project}/repos", "Link a GitHub repo to a project", (t::RepoLink), (t::Project), "project link-repo";
     UnlinkRepo: Delete "/v1/projects/{project}/repos/{owner}/{name}", "Unlink a GitHub repo", -, (t::Project), "project unlink-repo";
     Milestones: Get "/v1/projects/{project}/milestones", "List a project's milestones", -, (Vec<t::Milestone>), "milestone list";

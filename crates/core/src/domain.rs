@@ -166,6 +166,13 @@ string_enum!(
     }
 );
 
+/// Whether a status is the Duplicate status, by name. Such a status needs a
+/// duplicate relation to the original (LLM-862). The server and the app
+/// share this rule.
+pub fn is_duplicate_status_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("duplicate")
+}
+
 impl RelationInput {
     /// Returns the stored type and whether the two issues swap places.
     pub fn normalize(self) -> (RelationType, bool) {
