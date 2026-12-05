@@ -597,3 +597,122 @@ async fn a_round_trip_through_postgres_keeps_every_row() {
     }
     back.close().await;
 }
+
+async fn comment_db(c: &mut sqlx::PgConnection, name: String, owner: String) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "COMMENT ON DATABASE {name} IS 'llmtodo-test {owner}'"
+    )))
+    .execute(c)
+    .await
+    .unwrap();
+}
+
+async fn db_exists(c: &mut sqlx::PgConnection, name: String) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+        .bind(name)
+        .fetch_one(c)
+        .await
+        .unwrap()
+}
+
+/// LLM-873: a test database goes once its test has ended: a process that no
+/// longer runs, or a data folder with no marker left. A database of a
+/// running test stays, and so does any database under a minute old. Other
+/// test processes sweep too, so the test looks at which databases are left.
+#[tokio::test]
+async fn the_sweep_drops_databases_of_ended_tests() {
+    use sqlx::Connection as _;
+    needs_postgres!(admin);
+    let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+    let ended_pid = {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    };
+    // A fresh database of an ended process stays for its first minute.
+    let fresh = llmtodo_server::db::create_test_database(&admin)
+        .await
+        .unwrap();
+    let fresh = fresh.rsplit('/').next().unwrap().to_string();
+    comment_db(&mut c, fresh.clone(), format!("pid={ended_pid}")).await;
+
+    // Names from five minutes ago, past the sweep's minute of grace.
+    let old = || {
+        let t = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(5);
+        let ts = uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            t.as_second() as u64,
+            t.subsec_nanosecond() as u32,
+        );
+        format!("llmtodo_test_{}", uuid::Uuid::new_v7(ts).simple())
+    };
+    let running = tempfile::tempdir().unwrap();
+    std::fs::write(running.path().join("test-postgres-url"), "x").unwrap();
+    let removed = tempfile::tempdir().unwrap().path().to_path_buf();
+    let cases = [
+        (old(), format!("pid={}", std::process::id()), true),
+        (old(), format!("pid={ended_pid}"), false),
+        (old(), format!("dir={}", running.path().display()), true),
+        (old(), format!("dir={}", removed.display()), false),
+    ];
+    for (name, owner, _) in &cases {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut c)
+            .await
+            .unwrap();
+        comment_db(&mut c, name.clone(), owner.clone()).await;
+    }
+    let grace = jiff::SignedDuration::from_mins(1);
+    llmtodo_server::db::sweep_test_databases(&mut c, grace)
+        .await
+        .unwrap();
+    for (name, owner, kept) in &cases {
+        assert_eq!(db_exists(&mut c, name.clone()).await, *kept, "{owner}");
+    }
+    assert!(db_exists(&mut c, fresh.clone()).await, "a fresh one stays");
+
+    // The running test's folder goes, and its database with it.
+    drop(running);
+    llmtodo_server::db::sweep_test_databases(&mut c, grace)
+        .await
+        .unwrap();
+    assert!(!db_exists(&mut c, cases[2].0.clone()).await);
+    for name in [&cases[0].0, &fresh] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name}"
+        )))
+        .execute(&mut c)
+        .await
+        .unwrap();
+    }
+}
+
+/// LLM-873: a test's database goes with its data folder.
+#[tokio::test]
+async fn a_test_database_belongs_to_its_data_folder() {
+    use sqlx::Connection as _;
+    needs_postgres!(admin);
+    let dir = tempfile::tempdir().unwrap();
+    let llmtodo_server::Database::Postgres { url } =
+        llmtodo_server::test_database(dir.path()).await
+    else {
+        panic!("a Postgres test database");
+    };
+    let name = url.rsplit('/').next().unwrap().to_string();
+    let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+    let comment: Option<String> = sqlx::query_scalar(
+        "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(
+        comment,
+        Some(format!("llmtodo-test dir={}", dir.path().display()))
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&mut c)
+        .await
+        .unwrap();
+}

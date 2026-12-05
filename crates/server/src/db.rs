@@ -185,39 +185,46 @@ fn pg_error(e: &sqlx::Error) -> String {
 }
 
 /// Creates a fresh database next to the one in `admin_url`, and returns
-/// its URL. For tests.
+/// its URL. For tests. The database belongs to this test process, and a
+/// later sweep drops it once the process has ended.
 pub async fn create_test_database(admin_url: &str) -> anyhow::Result<String> {
+    create_test_database_for(admin_url, None).await
+}
+
+/// The file in a test's data folder that names its test database.
+pub const TEST_DATABASE_MARKER: &str = "test-postgres-url";
+
+/// How long a new test database is safe from the sweep, while its test
+/// writes the marker into its data folder.
+const TEST_DATABASE_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
+
+/// Creates a test database as [`create_test_database`] does. With `folder`,
+/// it belongs to that data folder instead of the process: a sweep drops it
+/// once the folder's marker is gone, which happens when the test's
+/// temporary folder is removed, even while the process runs on (LLM-873).
+pub async fn create_test_database_for(
+    admin_url: &str,
+    folder: Option<&Path>,
+) -> anyhow::Result<String> {
     use sqlx::Connection as _;
     let name = format!("llmtodo_test_{}", uuid::Uuid::now_v7().simple());
     let mut c = sqlx::PgConnection::connect(admin_url).await?;
-    // Test databases are never dropped by their tests, which may panic. The
-    // name holds a UUIDv7, so each run drops the ones over 30 minutes old.
-    let old: Vec<String> = sqlx::query_scalar(
-        "SELECT datname::text FROM pg_database WHERE datname LIKE 'llmtodo\\_test\\_%'",
-    )
-    .fetch_all(&mut c)
-    .await?;
-    let cutoff = Timestamp::now() - jiff::SignedDuration::from_mins(30);
-    for db in old {
-        let made = uuid::Uuid::try_parse(db.trim_start_matches("llmtodo_test_"))
-            .ok()
-            .and_then(|u| u.get_timestamp())
-            .and_then(|t| {
-                let (secs, nanos) = t.to_unix();
-                Timestamp::new(secs as i64, nanos as i32).ok()
-            });
-        if made.is_some_and(|m| m < cutoff) {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP DATABASE IF EXISTS {db} WITH (FORCE)"
-            )))
-            .execute(&mut c)
-            .await
-            .ok();
-        }
-    }
+    // Tests never drop their databases, as they may panic. Each new one
+    // first drops those whose test has ended.
+    sweep_test_databases(&mut c, TEST_DATABASE_GRACE).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&mut c)
         .await?;
+    let owner = match folder {
+        Some(dir) => TestOwner::Folder(dir.to_path_buf()),
+        None => TestOwner::Process(std::process::id()),
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "COMMENT ON DATABASE {name} IS '{}'",
+        owner.to_comment().replace('\'', "''")
+    )))
+    .execute(&mut c)
+    .await?;
     c.close().await?;
     let (base, query) = match admin_url.split_once('?') {
         Some((b, q)) => (b, format!("?{q}")),
@@ -227,6 +234,101 @@ pub async fn create_test_database(admin_url: &str) -> anyhow::Result<String> {
         .rsplit_once('/')
         .context("the test URL needs a database name")?;
     Ok(format!("{prefix}/{name}{query}"))
+}
+
+/// Who a test database belongs to, as its comment records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TestOwner {
+    /// A test process, by its id.
+    Process(u32),
+    /// A test's data folder, which holds the marker while the test runs.
+    Folder(PathBuf),
+}
+
+impl TestOwner {
+    fn to_comment(&self) -> String {
+        match self {
+            TestOwner::Process(pid) => format!("llmtodo-test pid={pid}"),
+            TestOwner::Folder(dir) => format!("llmtodo-test dir={}", dir.display()),
+        }
+    }
+
+    fn from_comment(comment: &str) -> Option<Self> {
+        let rest = comment.strip_prefix("llmtodo-test ")?;
+        if let Some(pid) = rest.strip_prefix("pid=") {
+            return pid.parse().ok().map(TestOwner::Process);
+        }
+        rest.strip_prefix("dir=")
+            .map(|d| TestOwner::Folder(PathBuf::from(d)))
+    }
+}
+
+/// The ids of the processes running on this machine, or `None` when `ps`
+/// cannot tell, so no process counts as ended.
+fn live_processes() -> Option<std::collections::HashSet<u32>> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect(),
+    )
+}
+
+/// Drops the test databases whose test has ended, and returns their names:
+/// those of a process that no longer runs, and those of a data folder with
+/// no marker left. A database younger than `grace` stays, as its test may
+/// not have written its marker yet. A database with no owner, from an
+/// older build, stays for 30 minutes.
+#[doc(hidden)]
+pub async fn sweep_test_databases(
+    c: &mut sqlx::PgConnection,
+    grace: jiff::SignedDuration,
+) -> anyhow::Result<Vec<String>> {
+    let found: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT datname::text, shobj_description(oid, 'pg_database') FROM pg_database \
+         WHERE datname LIKE 'llmtodo\\_test\\_%'",
+    )
+    .fetch_all(&mut *c)
+    .await?;
+    let now = Timestamp::now();
+    let live = live_processes();
+    let mut dropped = Vec::new();
+    for (db, comment) in found {
+        let Some(made) = uuid::Uuid::try_parse(db.trim_start_matches("llmtodo_test_"))
+            .ok()
+            .and_then(|u| u.get_timestamp())
+            .and_then(|t| {
+                let (secs, nanos) = t.to_unix();
+                Timestamp::new(secs as i64, nanos as i32).ok()
+            })
+        else {
+            continue;
+        };
+        let age = now.duration_since(made);
+        let ended = match comment.as_deref().and_then(TestOwner::from_comment) {
+            Some(TestOwner::Process(pid)) => {
+                age > grace && live.as_ref().is_some_and(|l| !l.contains(&pid))
+            }
+            Some(TestOwner::Folder(dir)) => age > grace && !dir.join(TEST_DATABASE_MARKER).exists(),
+            None => age > jiff::SignedDuration::from_mins(30),
+        };
+        if ended
+            && sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS {db} WITH (FORCE)"
+            )))
+            .execute(&mut *c)
+            .await
+            .is_ok()
+        {
+            dropped.push(db);
+        }
+    }
+    Ok(dropped)
 }
 
 /// Days of daily backups to keep, and copies of each event backup kind.

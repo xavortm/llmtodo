@@ -98,11 +98,13 @@ impl std::fmt::Debug for Database {
 pub async fn test_database(data_dir: &Path) -> Database {
     match std::env::var("LLMTODO_TEST_POSTGRES_URL") {
         Ok(admin) if !admin.is_empty() => {
-            let marker = data_dir.join("test-postgres-url");
+            let marker = data_dir.join(db::TEST_DATABASE_MARKER);
             let url = match std::fs::read_to_string(&marker) {
                 Ok(url) => url,
                 Err(_) => {
-                    let url = db::create_test_database(&admin)
+                    // The database goes with the folder: once the test
+                    // removes it, the next sweep drops the database.
+                    let url = db::create_test_database_for(&admin, Some(data_dir))
                         .await
                         .expect("create a test database on LLMTODO_TEST_POSTGRES_URL");
                     std::fs::create_dir_all(data_dir).ok();
