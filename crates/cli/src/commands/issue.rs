@@ -365,7 +365,10 @@ pub struct CreateArgs {
 pub fn usd(s: &str) -> Result<f64, String> {
     match s.trim().parse::<f64>() {
         Ok(n) if n.is_finite() => Ok(n),
-        Ok(_) => Err(format!("{s:?} is not a finite number")),
+        Ok(n) if n.is_nan() || s.trim().to_ascii_lowercase().contains("inf") => {
+            Err(format!("{s:?} is not a finite number"))
+        }
+        Ok(_) => Err(format!("{s:?} is too large")),
         Err(_) => Err(format!("{s:?} is not a number")),
     }
 }

@@ -46,9 +46,7 @@ pub async fn run(app: &App, cmd: SettingsCmd) -> CliResult {
                     .split(',')
                     .map(super::issue::usd)
                     .collect::<Result<_, _>>()
-                    .map_err(|e| {
-                        CliError::Usage(format!("prices must be finite numbers: {e} in {p:?}"))
-                    })?;
+                    .map_err(|e| CliError::Usage(format!("bad price: {e} in {p:?}")))?;
                 if n.len() < 2 || n.len() > 5 {
                     return Err(CliError::Usage(format!(
                         "expected 2 to 5 prices, got {}: {p:?}",
