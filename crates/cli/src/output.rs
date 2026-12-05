@@ -1,9 +1,60 @@
 //! JSON or table output, with `--fields` filtering.
+//!
+//! Every `--human` printer sends stored text through [`safe`] or
+//! [`safe_text`], or prints with [`hprintln!`] and [`ehprintln!`], so a title
+//! with terminal escapes cannot change the terminal (LLM-848). JSON output
+//! keeps the text as it is: serde escapes control characters there.
 
+use std::borrow::Cow;
 use std::io::IsTerminal;
 
 use llmtodo_api_types::{DepNode, Issue, IssueDetail, RelationSource, format_active_time};
 use serde_json::{Map, Value};
+
+/// `println!` for `--human` output: escapes control characters in the line,
+/// but keeps newlines and tabs.
+macro_rules! hprintln {
+    ($($arg:tt)*) => {
+        println!("{}", $crate::output::safe_text(&format!($($arg)*)))
+    };
+}
+
+/// `eprintln!` with the same escaping as [`hprintln!`], for notes and
+/// warnings that name stored text.
+macro_rules! ehprintln {
+    ($($arg:tt)*) => {
+        eprintln!("{}", $crate::output::safe_text(&format!($($arg)*)))
+    };
+}
+
+pub(crate) use {ehprintln, hprintln};
+
+/// Escapes every control character, newlines included, so the text stays on
+/// one line: ESC prints as `\u{1b}` and a newline as `\n`.
+pub fn safe(s: &str) -> Cow<'_, str> {
+    escape(s, |_| false)
+}
+
+/// Escapes every control character but newlines and tabs, for text that
+/// spans lines, such as a description.
+pub fn safe_text(s: &str) -> Cow<'_, str> {
+    escape(s, |c| c == '\n' || c == '\t')
+}
+
+fn escape(s: &str, keep: impl Fn(char) -> bool) -> Cow<'_, str> {
+    if !s.chars().any(|c| c.is_control() && !keep(c)) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if c.is_control() && !keep(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
 
 #[derive(Debug, Clone)]
 pub struct Out {
@@ -12,13 +63,13 @@ pub struct Out {
 }
 
 fn print_dep(n: &DepNode, indent: usize) {
-    println!(
+    hprintln!(
         "{}{}  {}  depth {}  {}{}",
         "  ".repeat(indent),
         n.issue.key,
         n.issue.status.name,
         n.depth,
-        n.issue.title,
+        safe(&n.issue.title),
         if n.truncated { "  ..." } else { "" }
     );
 }
@@ -67,7 +118,7 @@ impl Out {
             return self.ser(&items);
         }
         if items.is_empty() {
-            println!("No issues.");
+            hprintln!("No issues.");
             return;
         }
         let rows: Vec<[String; 5]> = items
@@ -100,7 +151,7 @@ impl Out {
         print_dep(root, 0);
         for (title, list) in [("Depends on", &root.depends_on), ("Blocks", &root.blocks)] {
             if !list.is_empty() {
-                println!("{title}:");
+                hprintln!("{title}:");
                 for node in list {
                     print_dep_tree(node, 1);
                 }
@@ -113,7 +164,7 @@ impl Out {
             return self.ser(d);
         }
         let i = &d.issue;
-        println!("{}  {}", i.key, i.title);
+        hprintln!("{}  {}", i.key, safe(&i.title));
         let mut meta = vec![
             format!("status: {}", i.status.name),
             format!("priority: {}", i.priority),
@@ -139,17 +190,17 @@ impl Out {
         if !i.wanted_executor.is_empty() {
             meta.push(format!("for: {}", i.wanted_executor));
         }
-        println!(
+        hprintln!(
             "{}  ·  version {}",
             meta.join("  ·  "),
             i.description_version
         );
         if !i.open_blockers.is_empty() {
             let keys: Vec<String> = i.open_blockers.iter().map(|b| b.key.to_string()).collect();
-            println!("depth {}  ·  waits for {}", i.depth, keys.join(", "));
+            hprintln!("depth {}  ·  waits for {}", i.depth, keys.join(", "));
         }
         if let Some(c) = &i.claim {
-            println!(
+            hprintln!(
                 "claimed by {} in session {}{}",
                 c.actor.name,
                 c.session_id,
@@ -160,31 +211,33 @@ impl Out {
             );
         }
         if let Some(a) = &i.analyzing {
-            println!(
+            hprintln!(
                 "analyzed by {} in session {} until {}",
-                a.actor.name, a.session_id, a.expires_at
+                a.actor.name,
+                a.session_id,
+                a.expires_at
             );
         }
         if let Some(desc) = &i.description
             && !desc.trim().is_empty()
         {
-            println!("\n{}", desc.trim_end());
+            hprintln!("\n{}", desc.trim_end());
         }
         if !d.children.is_empty() {
-            println!("\nSub-issues:");
+            hprintln!("\nSub-issues:");
             for c in &d.children {
-                println!("  {}  [{}]  {}", c.key, c.status.name, c.title);
+                hprintln!("  {}  [{}]  {}", c.key, c.status.name, safe(&c.title));
             }
         }
         if !d.relations.is_empty() {
-            println!("\nRelations:");
+            hprintln!("\nRelations:");
             for r in &d.relations {
-                println!(
+                hprintln!(
                     "  {} {}  [{}]  {}{}",
                     r.direction,
                     r.issue.key,
                     r.issue.status.name,
-                    r.issue.title,
+                    safe(&r.issue.title),
                     if r.source == RelationSource::Order {
                         "  (order)"
                     } else {
@@ -195,14 +248,14 @@ impl Out {
         }
         let g = &d.git;
         if g.branch.is_some() || g.worktree.is_some() || g.pr.is_some() || !g.commits.is_empty() {
-            println!("\nGit:");
+            hprintln!("\nGit:");
             if let Some(b) = &g.branch {
-                println!("  branch: {b}");
+                hprintln!("  branch: {b}");
             }
             if let Some(w) = &g.worktree {
                 match &g.host {
-                    Some(h) => println!("  worktree: {w} (on {h})"),
-                    None => println!("  worktree: {w}"),
+                    Some(h) => hprintln!("  worktree: {w} (on {h})"),
+                    None => hprintln!("  worktree: {w}"),
                 }
             }
             if let Some(pr) = &g.pr {
@@ -211,17 +264,17 @@ impl Out {
                     .as_deref()
                     .map(|s| format!(" [{s}]"))
                     .unwrap_or_default();
-                println!("  pr: {}{state}", pr.url);
+                hprintln!("  pr: {}{state}", pr.url);
             }
             for c in &g.commits {
-                println!("  {c}");
+                hprintln!("  {c}");
             }
         }
         if let Some(b) = &d.preview_build {
-            println!("\nPreview build:");
+            hprintln!("\nPreview build:");
             match &b.host {
-                Some(h) => println!("  path: {} (on {h})", b.path),
-                None => println!("  path: {}", b.path),
+                Some(h) => hprintln!("  path: {} (on {h})", b.path),
+                None => hprintln!("  path: {}", b.path),
             }
             let short = b.commit.get(..7).unwrap_or(&b.commit);
             let stale = if b.stale {
@@ -229,13 +282,13 @@ impl Out {
             } else {
                 ""
             };
-            println!("  commit: {short}{stale}");
-            println!("  built: {}", b.built_at);
+            hprintln!("  commit: {short}{stale}");
+            hprintln!("  built: {}", b.built_at);
         }
         if !d.attachments.is_empty() {
-            println!("\nAttachments:");
+            hprintln!("\nAttachments:");
             for a in &d.attachments {
-                println!(
+                hprintln!(
                     "  {}  {}",
                     a.kind,
                     a.title
@@ -246,9 +299,9 @@ impl Out {
             }
         }
         if !d.comments.is_empty() {
-            println!("\nComments:");
+            hprintln!("\nComments:");
             for c in &d.comments {
-                println!(
+                hprintln!(
                     "  {} ({}):\n    {}",
                     c.author.as_ref().map(|a| a.name.as_str()).unwrap_or("?"),
                     c.created_at,
@@ -257,9 +310,9 @@ impl Out {
             }
         }
         if !d.sessions.is_empty() {
-            println!("\nWork log:");
+            hprintln!("\nWork log:");
             for s in &d.sessions {
-                println!(
+                hprintln!(
                     "  {}  {}  {}{}",
                     s.session_id,
                     s.actor.name,
@@ -270,28 +323,28 @@ impl Out {
                         .unwrap_or_default()
                 );
                 if s.usage.total_tokens > 0 {
-                    println!("    usage: {}", crate::commands::usage::fmt_usage(&s.usage));
+                    hprintln!("    usage: {}", crate::commands::usage::fmt_usage(&s.usage));
                 }
                 if let Some(t) = s.active_seconds {
-                    println!("    active time: {}", format_active_time(t));
+                    hprintln!("    active time: {}", format_active_time(t));
                 }
                 for c in &s.commits {
-                    println!("    {c}");
+                    hprintln!("    {c}");
                 }
                 for n in &s.notes {
-                    println!("    note: {}", n.body.trim());
+                    hprintln!("    note: {}", n.body.trim());
                 }
             }
         }
         if d.usage.total_tokens > 0 {
-            println!("\nUsage: {}", crate::commands::usage::fmt_usage(&d.usage));
+            hprintln!("\nUsage: {}", crate::commands::usage::fmt_usage(&d.usage));
         }
         if let Some(t) = d.issue.active_seconds {
-            println!("Active time: {}", format_active_time(t));
+            hprintln!("Active time: {}", format_active_time(t));
         }
         let minutes = d.issue.estimate_minutes.map(|m| format!("{m} minutes"));
         let cost = d.issue.estimate_cost_usd.map(|c| format!("${c:.2}"));
-        println!(
+        hprintln!(
             "Estimate: {} · {}",
             minutes.as_deref().unwrap_or("no time"),
             cost.as_deref().unwrap_or("no cost")
@@ -348,9 +401,14 @@ pub fn pick(v: Value, fields: &[String]) -> Value {
     Value::Object(out)
 }
 
+/// Prints a table. Cells go through [`safe`], so each row stays one line.
 pub fn table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
+    let rows: Vec<Vec<Cow<'_, str>>> = rows
+        .iter()
+        .map(|r| r.iter().map(|c| safe(c)).collect())
+        .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for r in rows {
+    for r in &rows {
         for (i, c) in r.iter().enumerate() {
             widths[i] = widths[i].max(c.chars().count());
         }
@@ -367,8 +425,8 @@ pub fn table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) {
         println!("{}", s.trim_end());
     };
     line(headers.to_vec());
-    for r in rows {
-        line(r.iter().map(String::as_str).collect());
+    for r in &rows {
+        line(r.iter().map(AsRef::as_ref).collect());
     }
 }
 
@@ -388,5 +446,17 @@ mod tests {
             pick(v, &f),
             json!({ "key": "ABC-1", "status": { "name": "Todo" } })
         );
+    }
+
+    #[test]
+    fn escapes_control_characters() {
+        assert_eq!(safe("plain"), "plain");
+        assert!(matches!(safe("plain"), Cow::Borrowed(_)));
+        assert_eq!(
+            safe("a\x01\x07\x1b[31mred\nb\x7f\u{9b}"),
+            "a\\u{1}\\u{7}\\u{1b}[31mred\\nb\\u{7f}\\u{9b}"
+        );
+        assert_eq!(safe_text("one\n\ttwo\x1b\r"), "one\n\ttwo\\u{1b}\\r");
+        assert_eq!(safe("é ✓ 日本"), "é ✓ 日本");
     }
 }

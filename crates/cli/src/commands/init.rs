@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::commands::skill;
 use crate::context::{RepoConfig, git_root};
+use crate::output::ehprintln;
 use crate::{App, CliError, CliResult};
 use llmtodo_client::git::main_checkout_root;
 
@@ -70,9 +71,9 @@ fn yes(question: &str) -> CliResult<bool> {
 
 /// A choice from a numbered list, or free text. Empty means `default`.
 fn pick(title: &str, items: &[String], default: Option<&str>) -> CliResult<Option<String>> {
-    eprintln!("{title}");
+    ehprintln!("{title}");
     for (i, item) in items.iter().enumerate() {
-        eprintln!("  {}. {item}", i + 1);
+        ehprintln!("  {}. {item}", i + 1);
     }
     let hint = match default {
         Some(d) => format!("Number or new value [{d}]:"),
@@ -326,7 +327,7 @@ fn install_skill(a: &InitArgs) -> CliResult<serde_json::Value> {
     let dir: PathBuf = skill::skill_dir()?;
     let report = skill::install(&dir, false)?;
     if report.kept() > 0 {
-        eprintln!(
+        ehprintln!(
             "note: {}. Run `llmtodo skill install --force`.",
             report.kept_message()
         );

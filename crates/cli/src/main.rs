@@ -13,6 +13,7 @@ use llmtodo_client::ClientError;
 use llmtodo_client::types::ErrorCode;
 
 use crate::output::Out;
+use crate::output::ehprintln;
 
 #[derive(Parser)]
 #[command(
@@ -417,7 +418,7 @@ fn main() -> ExitCode {
                     .as_str()
                     .unwrap_or("error")
                     .to_string();
-                eprintln!("error: {msg}");
+                ehprintln!("error: {msg}");
             }
             ExitCode::from(e.exit_code() as u8)
         }
