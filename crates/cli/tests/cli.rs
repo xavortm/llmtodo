@@ -690,6 +690,10 @@ async fn json_error_contract() {
     assert_eq!(schema["error_codes"]["input_needed"], 8);
     assert_eq!(schema["error_codes"]["unreachable"], 7);
     assert_eq!(schema["error_codes"]["bad_request"], 2);
+    // Every exit code an error code uses is described (LLM-871).
+    for code in schema["error_codes"].as_object().unwrap().values() {
+        assert!(schema["exit_codes"][code.to_string()].is_string(), "{code}");
+    }
     t.stop().await;
 }
 
