@@ -1657,3 +1657,39 @@ async fn human_output_escapes_control_characters() {
     assert!(text.contains("x\\u{9b}31m"), "{text}");
     t.stop().await;
 }
+
+/// List commands print a table with `--human`, not JSON (LLM-849).
+#[tokio::test(flavor = "multi_thread")]
+async fn list_commands_print_tables_for_people() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["project", "create", "Tracker", "--team", "LLM"]);
+    t.json("s1", &["label", "create", "Bug"]);
+    let human = |args: &[&str]| {
+        let mut all = vec!["--human"];
+        all.extend_from_slice(args);
+        let out = t.cmd("s1", &all).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (args, header, row) in [
+        (&["label", "list"][..], "NAME", "Bug"),
+        (&["status", "list"][..], "ID", "In Progress"),
+        (&["team", "list"][..], "KEY", "llmtodo"),
+        (&["project", "list"][..], "SLUG", "Tracker"),
+        (&["actor", "list"][..], "KIND", "owner"),
+        (&["view", "list"][..], "No saved views.", ""),
+    ] {
+        let text = human(args);
+        assert!(text.starts_with(header), "{args:?}: {text}");
+        assert!(text.contains(row), "{args:?}: {text}");
+        assert!(!text.contains('{'), "{args:?} printed JSON: {text}");
+    }
+    assert_eq!(t.json("s1", &["label", "list"])[0]["name"], "Bug");
+    let picked = human(&["team", "list", "--fields", "key"]);
+    assert!(
+        picked.contains("\"key\": \"LLM\""),
+        "--fields keeps JSON: {picked}"
+    );
+    t.stop().await;
+}

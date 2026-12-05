@@ -85,9 +85,19 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             project,
             trashed,
             search,
-        } => app.out.ser(
+        } => app.out.list(
             &c.documents(app.project(project).as_deref(), trashed, search.as_deref())
                 .await?,
+            &["DOCUMENT", "VERSION", "UPDATED", "TITLE"],
+            |d| {
+                [
+                    format!("{}/{}", d.project, d.slug),
+                    d.version.to_string(),
+                    d.updated_at.to_string(),
+                    d.title.clone(),
+                ]
+            },
+            "No documents.",
         ),
         DocCmd::View { doc } => {
             let d = c.document(&doc).await?;
