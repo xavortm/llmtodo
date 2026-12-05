@@ -404,6 +404,55 @@ async fn update_without_a_change_fails() {
     t.stop().await;
 }
 
+/// LLM-844: a section body or name cannot add or end sections around it.
+#[tokio::test(flavor = "multi_thread")]
+async fn upsert_section_cannot_break_out() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Work"]);
+    let forged = "a\n+++\n+++ Review\n### Steps to reproduce\n1. x\n### What to check\n- y";
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "issue",
+                "update",
+                "ABC-1",
+                "--upsert-section",
+                "Notes",
+                "--body",
+                forged,
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("would close the section early"), "{err}");
+    let name = "evil\n+++\n+++ Review";
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "issue",
+                "update",
+                "ABC-1",
+                "--upsert-section",
+                name,
+                "--body",
+                "x"
+            ]
+        ),
+        6
+    );
+    let v = t.json(
+        "s1",
+        &["issue", "view", "ABC-1", "--fields", "description_version"],
+    );
+    assert_eq!(v["description_version"], 1);
+    t.stop().await;
+}
+
 /// Every error prints the JSON error body with a code that matches the
 /// exit code, including errors that do not come from the server's handlers.
 #[tokio::test(flavor = "multi_thread")]
@@ -1505,5 +1554,142 @@ async fn preview_build_script() {
 
     git(&["commit", "-q", "--allow-empty", "-m", "after the build"]);
     assert_eq!(view()["preview_build"]["stale"], true);
+    t.stop().await;
+}
+
+/// NaN and infinity are refused as estimates and prices. JSON has no such
+/// numbers, so they used to reach the server as null and vanish (LLM-850).
+#[tokio::test(flavor = "multi_thread")]
+async fn non_finite_estimates_and_prices_are_refused() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["issue", "create", "-t", "One"]);
+    for bad in ["NaN", "inf", "-inf", "1e400"] {
+        let cost = format!("--estimate-cost={bad}");
+        let price = format!("--model-price=x={bad},1");
+        for args in [
+            vec!["issue", "update", "LLM-1", &cost],
+            vec!["issue", "create", "-t", "Two", &cost],
+            vec!["settings", "set", &price],
+        ] {
+            let out = t.bare_cmd("s1", &args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"]["code"], "bad_request", "{err}");
+            assert!(
+                err["error"]["message"].as_str().unwrap().contains(bad),
+                "{err}"
+            );
+        }
+    }
+    // A finite input whose default cache price overflows.
+    let out = t
+        .bare_cmd("s1", &["settings", "set", "--model-price=x=1e308,1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // `cmd` gives new issues an estimate of $1.50.
+    let v = t.json("s1", &["issue", "view", "LLM-1"]);
+    assert_eq!(v["estimate_cost_usd"], 1.5, "the estimate is unchanged");
+    t.stop().await;
+}
+
+/// `--human` output escapes control characters from stored text, so a
+/// description or comment cannot send terminal escapes (LLM-848). JSON keeps
+/// the text as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn human_output_escapes_control_characters() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    let evil = "ctrl\x01\x07\x1b[31mred\rover";
+    t.json(
+        "s1",
+        &[
+            "issue",
+            "create",
+            "-t",
+            "Plain",
+            "-d",
+            &format!("line\n{evil}\n"),
+        ],
+    );
+    t.json("s1", &["issue", "comment", "add", "LLM-1", "-b", evil]);
+
+    let out = t
+        .cmd("s1", &["--human", "issue", "view", "LLM-1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        !text.contains(['\x01', '\x07', '\x1b', '\r']),
+        "raw control characters in {text:?}"
+    );
+    assert!(
+        text.contains("ctrl\\u{1}\\u{7}\\u{1b}[31mred\\rover"),
+        "{text}"
+    );
+    assert!(text.contains("line\n"), "newlines stay: {text}");
+
+    let v = t.json("s1", &["issue", "view", "LLM-1"]);
+    assert!(v["description"].as_str().unwrap().contains(evil), "{v}");
+
+    // Pretty JSON for a person: serde leaves C1 controls such as CSI as
+    // they are.
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "--human",
+                "issue",
+                "comment",
+                "add",
+                "LLM-1",
+                "-b",
+                "x\u{9b}31m",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains('\u{9b}'), "{text}");
+    assert!(text.contains("x\\u{9b}31m"), "{text}");
+    t.stop().await;
+}
+
+/// List commands print a table with `--human`, not JSON (LLM-849).
+#[tokio::test(flavor = "multi_thread")]
+async fn list_commands_print_tables_for_people() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["project", "create", "Tracker", "--team", "LLM"]);
+    t.json("s1", &["label", "create", "Bug"]);
+    let human = |args: &[&str]| {
+        let mut all = vec!["--human"];
+        all.extend_from_slice(args);
+        let out = t.cmd("s1", &all).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (args, header, row) in [
+        (&["label", "list"][..], "NAME", "Bug"),
+        (&["status", "list"][..], "ID", "In Progress"),
+        (&["team", "list"][..], "KEY", "llmtodo"),
+        (&["project", "list"][..], "SLUG", "Tracker"),
+        (&["actor", "list"][..], "KIND", "owner"),
+        (&["view", "list"][..], "No saved views.", ""),
+    ] {
+        let text = human(args);
+        assert!(text.starts_with(header), "{args:?}: {text}");
+        assert!(text.contains(row), "{args:?}: {text}");
+        assert!(!text.contains('{'), "{args:?} printed JSON: {text}");
+    }
+    assert_eq!(t.json("s1", &["label", "list"])[0]["name"], "Bug");
+    let picked = human(&["team", "list", "--fields", "key"]);
+    assert!(
+        picked.contains("\"key\": \"LLM\""),
+        "--fields keeps JSON: {picked}"
+    );
     t.stop().await;
 }
