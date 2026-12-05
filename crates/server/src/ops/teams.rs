@@ -13,7 +13,8 @@ use crate::db::new_id;
 pub async fn create(w: &mut Write<'_>, req: CreateTeam) -> ApiResult<String> {
     // Statuses, teams and the default team are cached per write.
     w.catalog_changed();
-    let key = req.key.trim().to_ascii_uppercase();
+    let key = llmtodo_core::normalize_team_key(&req.key)
+        .map_err(|e| ApiError::validation(e.to_string()))?;
     let id = teams::create(w.c(), &key, &req.name, None)
         .await
         .on_duplicate(&key, || format!("a team with key {key:?} already exists"))?;
@@ -23,7 +24,7 @@ pub async fn create(w: &mut Write<'_>, req: CreateTeam) -> ApiResult<String> {
         None,
         ActivityField::Created,
         None,
-        j(&req.key),
+        j(&key),
     )
     .await?;
 

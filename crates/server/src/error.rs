@@ -134,32 +134,112 @@ impl ApiError {
     }
 }
 
-/// The tables with a unique index, each with the entity and the field that
-/// index guards. Checked in order, by the table that starts the index name.
-const UNIQUE_TABLES: &[(&str, &str, &str)] = &[
-    ("saved_views", "view", "name"),
-    ("labels", "label", "name"),
-    ("statuses", "status", "name"),
-    ("projects", "project", "slug"),
-    ("milestones", "milestone", "name"),
-    ("teams", "team", "key"),
-    ("documents", "document", "slug"),
-    ("attachments", "attachment", "url"),
-    ("relations", "relation", "issues"),
-    ("issues", "issue", "key"),
-    ("issue_keys", "issue", "key"),
-    ("actors", "actor", "identity"),
-    ("claims", "claim", "issue"),
-    ("reviews", "review", "round"),
-    ("files", "file", "url"),
+/// The tables with a unique index: the entity, the field the index guards,
+/// and the message for a clash. Checked in order, by the table that starts
+/// the index name.
+const UNIQUE_TABLES: &[(&str, &str, &str, &str)] = &[
+    (
+        "saved_views",
+        "view",
+        "name",
+        "a view with that name already exists",
+    ),
+    (
+        "labels",
+        "label",
+        "name",
+        "a label with that name already exists",
+    ),
+    (
+        "statuses",
+        "status",
+        "name",
+        "a status with that name already exists",
+    ),
+    (
+        "projects",
+        "project",
+        "slug",
+        "a project with that slug already exists",
+    ),
+    (
+        "milestones",
+        "milestone",
+        "name",
+        "a milestone with that name already exists",
+    ),
+    (
+        "teams",
+        "team",
+        "key",
+        "a team with that key already exists",
+    ),
+    (
+        "documents",
+        "document",
+        "slug",
+        "a document with that slug already exists",
+    ),
+    (
+        "attachments",
+        "attachment",
+        "url",
+        "an attachment with that URL already exists",
+    ),
+    (
+        "relations",
+        "relation",
+        "issues",
+        "that relation between those issues already exists",
+    ),
+    (
+        "issues",
+        "issue",
+        "key",
+        "an issue with that key already exists",
+    ),
+    (
+        "issue_keys",
+        "issue",
+        "key",
+        "an issue with that key already exists",
+    ),
+    ("actors", "actor", "identity", "that actor already exists"),
+    (
+        "claims",
+        "claim",
+        "issue",
+        "that issue already has a live claim",
+    ),
+    (
+        "reviews",
+        "review",
+        "round",
+        "that review round already exists",
+    ),
+    (
+        "files",
+        "file",
+        "url",
+        "a file with that URL already exists",
+    ),
 ];
 
-/// The entity and the field a unique index guards (LLM-860). Postgres names
-/// the index, such as `labels_name` or `projects_slug_key`. SQLite names it
-/// in the message: `UNIQUE constraint failed: index 'labels_name'`, or the
-/// columns, as in `statuses.team_id, statuses.name`.
-fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> (&'static str, &'static str) {
-    let target = match db.constraint() {
+/// What a unique index guards (LLM-860).
+struct Duplicate {
+    entity: &'static str,
+    field: &'static str,
+    message: String,
+    /// The index or the columns, as the database names them.
+    index: String,
+}
+
+/// Reads which unique index refused a write. Postgres names the index, such
+/// as `labels_name` or `projects_slug_key`. SQLite names it in the message:
+/// `UNIQUE constraint failed: index 'labels_name'`, or the columns, as in
+/// `statuses.team_id, statuses.name`.
+fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> Duplicate {
+    let index = match db.constraint() {
         Some(c) => c.to_string(),
         None => {
             let m = db.message();
@@ -170,14 +250,42 @@ fn duplicate_target(db: &dyn sqlx::error::DatabaseError) -> (&'static str, &'sta
         }
     };
     let found = UNIQUE_TABLES.iter().find(|(table, ..)| {
-        target
+        index
             .strip_prefix(table)
             .is_some_and(|r| r.is_empty() || r.starts_with(['_', '.']))
     });
-    match found {
-        Some((_, entity, _)) if target.contains("linear_id") => (entity, "linear_id"),
-        Some((_, entity, field)) => (entity, field),
-        None => ("record", "value"),
+    let Some((table, entity, field, message)) = found else {
+        return Duplicate {
+            entity: "record",
+            field: "value",
+            message: format!("that value already exists (unique index {index})"),
+            index,
+        };
+    };
+    // A clash on the ID or the Linear ID is not the field a person typed.
+    let other = if index.contains("linear_id") {
+        Some("linear_id")
+    } else if index.ends_with("_pkey") || index == format!("{table}.id") {
+        Some("id")
+    } else {
+        None
+    };
+    match other {
+        Some(f) => Duplicate {
+            entity,
+            field: f,
+            message: format!(
+                "a {entity} with that {} already exists",
+                f.replace('_', " ")
+            ),
+            index,
+        },
+        None => Duplicate {
+            entity,
+            field,
+            message: message.to_string(),
+            index,
+        },
     }
 }
 
@@ -185,19 +293,12 @@ impl ApiError {
     /// A write that a unique index refused. The message names the entity and
     /// the field, never the database's own text, so it reads the same on
     /// both backends. [`OnDuplicate::on_duplicate`] names the value too.
-    fn duplicate((entity, field): (&str, &str)) -> Self {
-        let article = if entity.starts_with(['a', 'e', 'i', 'o', 'u']) {
-            "an"
-        } else {
-            "a"
-        };
-        ApiError::conflict(format!(
-            "{article} {entity} with that {field} already exists"
-        ))
-        .with_details(serde_json::json!({
+    fn duplicate(d: Duplicate) -> Self {
+        ApiError::conflict(d.message).with_details(serde_json::json!({
             "reason": "duplicate",
-            "entity": entity,
-            "field": field,
+            "entity": d.entity,
+            "field": d.field,
+            "index": d.index,
         }))
     }
 
@@ -208,7 +309,8 @@ impl ApiError {
 }
 
 /// Names the clashing value in a unique-index error, such as `a label named
-/// "bug" already exists in group Kind`. Other errors pass through.
+/// "bug" already exists in group Kind`. Other errors pass through, and so
+/// does a clash on the entity's ID, which is not the value the caller names.
 pub trait OnDuplicate<T> {
     fn on_duplicate(self, value: &str, message: impl FnOnce() -> String) -> ApiResult<T>;
 }
@@ -216,7 +318,11 @@ pub trait OnDuplicate<T> {
 impl<T> OnDuplicate<T> for ApiResult<T> {
     fn on_duplicate(self, value: &str, message: impl FnOnce() -> String) -> ApiResult<T> {
         self.map_err(|mut e| {
-            if e.is_duplicate() {
+            let named = !matches!(
+                e.details["field"].as_str(),
+                Some("id" | "linear_id" | "value")
+            );
+            if e.is_duplicate() && named {
                 e.message = message();
                 e.details["value"] = value.into();
             }
@@ -232,6 +338,9 @@ impl From<sqlx::Error> for ApiError {
         }
         if let sqlx::Error::Database(db) = &e {
             if db.kind() == sqlx::error::ErrorKind::UniqueViolation {
+                // The error leaves the database's text out, so the log keeps
+                // it for a clash nobody expects, such as in `db migrate`.
+                tracing::info!(message = %db.message(), "unique index refused a write");
                 return ApiError::duplicate(duplicate_target(db.as_ref()));
             }
             let msg = db.message();
@@ -287,6 +396,144 @@ mod tests {
             "{}",
             e.message
         );
+    }
+
+    /// A database error as SQLite (no constraint, the index in the message)
+    /// or Postgres (the constraint name) reports a unique violation.
+    #[derive(Debug)]
+    struct Unique {
+        message: String,
+        constraint: Option<&'static str>,
+    }
+
+    impl std::fmt::Display for Unique {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for Unique {}
+
+    impl sqlx::error::DatabaseError for Unique {
+        fn message(&self) -> &str {
+            &self.message
+        }
+        fn constraint(&self) -> Option<&str> {
+            self.constraint
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    fn clash(message: &str, constraint: Option<&'static str>) -> ApiError {
+        ApiError::from(sqlx::Error::Database(Box::new(Unique {
+            message: message.into(),
+            constraint,
+        })))
+    }
+
+    /// LLM-860: both backends' index names map to the same entity and
+    /// field, and no message holds the database's text.
+    #[test]
+    fn unique_violations_name_the_entity_and_field() {
+        let cases = [
+            (
+                "UNIQUE constraint failed: index 'labels_name'",
+                None,
+                "label",
+                "name",
+            ),
+            (
+                "duplicate key value violates unique constraint \"labels_name\"",
+                Some("labels_name"),
+                "label",
+                "name",
+            ),
+            (
+                "UNIQUE constraint failed: statuses.team_id, statuses.name",
+                None,
+                "status",
+                "name",
+            ),
+            ("x", Some("statuses_team_name"), "status", "name"),
+            (
+                "UNIQUE constraint failed: projects.slug",
+                None,
+                "project",
+                "slug",
+            ),
+            ("x", Some("projects_slug_key"), "project", "slug"),
+            ("x", Some("saved_views_name_key"), "view", "name"),
+            (
+                "UNIQUE constraint failed: labels.linear_id",
+                None,
+                "label",
+                "linear_id",
+            ),
+            ("UNIQUE constraint failed: labels.id", None, "label", "id"),
+            ("x", Some("labels_pkey"), "label", "id"),
+            (
+                "UNIQUE constraint failed: relations.type, relations.from_id, relations.to_id",
+                None,
+                "relation",
+                "issues",
+            ),
+            (
+                "UNIQUE constraint failed: mystery.thing",
+                None,
+                "record",
+                "value",
+            ),
+        ];
+        for (message, constraint, entity, field) in cases {
+            let e = clash(message, constraint);
+            assert_eq!(e.code, ErrorCode::Conflict, "{message}");
+            assert!(e.is_duplicate());
+            assert_eq!(
+                (e.details["entity"].as_str(), e.details["field"].as_str()),
+                (Some(entity), Some(field)),
+                "{message} {constraint:?}"
+            );
+            assert!(!e.message.contains("UNIQUE"), "{}", e.message);
+            assert!(!e.message.contains("duplicate key"), "{}", e.message);
+        }
+        let e = clash(
+            "UNIQUE constraint failed: relations.type, relations.from_id, relations.to_id",
+            None,
+        );
+        assert_eq!(
+            e.message,
+            "that relation between those issues already exists"
+        );
+        let e = clash("UNIQUE constraint failed: mystery.thing", None);
+        assert!(e.message.contains("mystery.thing"), "{}", e.message);
+    }
+
+    /// A clash on an ID keeps its own message: the caller's value is not
+    /// what clashed.
+    #[test]
+    fn on_duplicate_names_only_the_field_it_guards() {
+        let r: ApiResult<()> = Err(clash("UNIQUE constraint failed: labels.id", None));
+        let e = r
+            .on_duplicate("bug", || "a label named bug".into())
+            .unwrap_err();
+        assert_eq!(e.message, "a label with that id already exists");
+        let r: ApiResult<()> = Err(clash("UNIQUE constraint failed: index 'labels_name'", None));
+        let e = r
+            .on_duplicate("bug", || "a label named bug".into())
+            .unwrap_err();
+        assert_eq!(e.message, "a label named bug");
+        assert_eq!(e.details["value"], "bug");
     }
 
     #[test]
