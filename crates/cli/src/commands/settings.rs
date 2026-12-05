@@ -44,9 +44,9 @@ pub async fn run(app: &App, cmd: SettingsCmd) -> CliResult {
                 })?;
                 let n: Vec<f64> = nums
                     .split(',')
-                    .map(|x| x.trim().parse::<f64>())
+                    .map(super::issue::usd)
                     .collect::<Result<_, _>>()
-                    .map_err(|_| CliError::Usage(format!("prices must be numbers: {p:?}")))?;
+                    .map_err(|e| CliError::Usage(format!("prices must be finite numbers: {e}")))?;
                 if n.len() < 2 || n.len() > 5 {
                     return Err(CliError::Usage(format!(
                         "expected 2 to 5 prices, got {}: {p:?}",

@@ -1507,3 +1507,33 @@ async fn preview_build_script() {
     assert_eq!(view()["preview_build"]["stale"], true);
     t.stop().await;
 }
+
+/// NaN and infinity are refused as estimates and prices. JSON has no such
+/// numbers, so they used to reach the server as null and vanish (LLM-850).
+#[tokio::test(flavor = "multi_thread")]
+async fn non_finite_estimates_and_prices_are_refused() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["issue", "create", "-t", "One"]);
+    for bad in ["NaN", "inf", "-inf", "1e400"] {
+        let cost = format!("--estimate-cost={bad}");
+        let price = format!("--model-price=x={bad},1");
+        for args in [
+            vec!["issue", "update", "LLM-1", &cost],
+            vec!["issue", "create", "-t", "Two", &cost],
+            vec!["settings", "set", &price],
+        ] {
+            let out = t.bare_cmd("s1", &args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"]["code"], "bad_request", "{err}");
+            assert!(
+                err["error"]["message"].as_str().unwrap().contains(bad),
+                "{err}"
+            );
+        }
+    }
+    let v = t.json("s1", &["issue", "view", "LLM-1"]);
+    assert_eq!(v["estimate_cost_usd"], 1.5, "the estimate is unchanged");
+    t.stop().await;
+}
