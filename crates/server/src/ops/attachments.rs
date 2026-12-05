@@ -52,8 +52,19 @@ pub async fn add(w: &mut Write<'_>, r: &str, req: CreateAttachment) -> ApiResult
     // A URL is attached once per issue. A replayed offline add of one that
     // is already there is done.
     if let Some(id) = store::attachments::id_by_url(w.c(), &row.id, &url).await? {
-        if crate::offline::replaying() {
-            return Ok(id);
+        // The same URL with a title renames it, and a replayed offline add
+        // is done. Either way it counts as attached by hand from now on.
+        if req.title.is_some() || crate::offline::replaying() {
+            return attach(
+                w,
+                &row.id,
+                &url,
+                req.title.as_deref(),
+                None,
+                "manual",
+                serde_json::Value::Object(Default::default()),
+            )
+            .await;
         }
         return Err(ApiError::conflict(format!(
             "{} already has an attachment with the URL {url:?}",
@@ -91,6 +102,11 @@ pub async fn attach(
     let existing: Option<String> = store::attachments::id_by_url(w.c(), issue_id, url).await?;
     if let Some(id) = existing {
         store::attachments::update_title_metadata(w.c(), title, metadata.to_string(), &id).await?;
+        // A PR `--pr` attached that a person or the sync attaches again is
+        // theirs too, so a later `--pr` keeps it.
+        if source != "pr" {
+            store::attachments::claim_from_pr(w.c(), source, &id).await?;
+        }
         return Ok(id);
     }
     let id = new_id();

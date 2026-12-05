@@ -78,10 +78,11 @@ pub fn pr_number(url: &str) -> Option<u64> {
 
 /// Guesses the kind of an attachment from its URL.
 pub fn guess_kind(url: &str) -> AttachmentKind {
+    let lower = url.trim().to_ascii_lowercase();
     let u = url.trim();
     if pr_number(u).is_some() {
         AttachmentKind::PullRequest
-    } else if u.contains("github.com/") && u.contains("/commit/") {
+    } else if lower.contains("github.com/") && lower.contains("/commit/") {
         AttachmentKind::Commit
     } else if u.starts_with('/')
         || u.starts_with("~/")
@@ -105,6 +106,16 @@ pub async fn pr_attachment(c: &mut Conn, issue_id: &str, url: &str) -> ApiResult
     .bind(url)
     .fetch_optional(&mut *c)
     .await?)
+}
+
+/// Gives an attachment `--pr` made to another source.
+pub async fn claim_from_pr(c: &mut Conn, source: &str, id: &str) -> ApiResult<()> {
+    backend::query("UPDATE attachments SET source = ? WHERE id = ? AND source = 'pr'")
+        .bind(source)
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
 }
 
 pub async fn id_by_url(c: &mut Conn, issue_id: &str, url: &str) -> ApiResult<Option<String>> {

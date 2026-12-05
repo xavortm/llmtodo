@@ -5553,6 +5553,16 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
         .await;
     assert_eq!(s, 409, "{v}");
     assert_eq!(v["error"]["details"]["reason"], "duplicate", "{v}");
+    // The same URL with a title renames it.
+    let v = t
+        .ok(
+            &o,
+            "POST",
+            &attach,
+            json!({ "url": "https://example.com/a", "title": "Spec" }),
+        )
+        .await;
+    assert_eq!(v["title"], "Spec", "{v}");
 
     let kinds = |v: &Value| -> Vec<(String, String)> {
         v["attachments"]
@@ -5616,5 +5626,21 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
         ],
         "{v}"
     );
+    // A PR --pr made that a person then attaches with a title is theirs,
+    // so the next --pr keeps it.
+    let made = "https://github.com/o/r/pull/11";
+    t.ok(&o, "PATCH", &path, json!({ "pr": made })).await;
+    t.ok(&o, "POST", &attach, json!({ "url": made, "title": "Mine" }))
+        .await;
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": "https://github.com/o/r/pull/12" }),
+        )
+        .await;
+    let urls: Vec<String> = kinds(&v).into_iter().map(|(_, u)| u).collect();
+    assert!(urls.contains(&made.to_string()), "{urls:?}");
     t.stop().await;
 }
