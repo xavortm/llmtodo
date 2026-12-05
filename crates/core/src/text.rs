@@ -88,7 +88,7 @@ mod tests {
     #[test]
     fn trims_and_keeps_one_line() {
         assert_eq!(
-            single_line("title", "  Fix the bug  ", 10),
+            single_line("title", "  Fix the bug  ", 11),
             Ok("Fix the bug")
         );
         assert_eq!(single_line("title", "", 10), Ok(""));
