@@ -2152,3 +2152,147 @@ async fn non_utf8_text_is_a_bad_request() {
     assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
     t.stop().await;
 }
+
+/// A `.llmtodo.toml` that cannot be read, or that has an unknown key, gets
+/// a warning that names the file (LLM-870). `--team` with a team the
+/// default project is not in does not use that project.
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_config_problems_warn() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["team", "create", "XYZ", "Other"]);
+    t.json(
+        "s1",
+        &[
+            "project", "create", "Alpha", "--slug", "alpha", "--team", "ABC",
+        ],
+    );
+    let cfg = t.dir.path().join(".llmtodo.toml");
+    let run = |args: &[&str]| {
+        let out = t.cmd("s1", args).output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    std::fs::write(&cfg, "team = \"ABC\nproject = ").unwrap();
+    let (code, _, stderr) = run(&["--json", "issue", "query"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains(".llmtodo.toml: ignoring the file: line 1:"),
+        "{stderr}"
+    );
+
+    std::fs::write(&cfg, [b't', b'e', 0xff]).unwrap();
+    let (_, _, stderr) = run(&["--json", "issue", "query"]);
+    assert!(stderr.contains("is not valid UTF-8 text"), "{stderr}");
+
+    // init refuses it as bad input, not an internal error.
+    let (code, _, stderr) = run(&["--json", "init", "--team", "ABC"]);
+    assert_eq!(code, 2, "{stderr}");
+    let body = stderr.lines().last().unwrap_or_default();
+    assert!(
+        body.contains(r#""code":"bad_request""#) && body.contains("not valid UTF-8 text"),
+        "{stderr}"
+    );
+
+    // A wrong type ignores the file; an unknown key is still named.
+    std::fs::write(&cfg, "team = 5\nprojekt = \"alpha\"\n").unwrap();
+    let (_, _, stderr) = run(&["--json", "issue", "query"]);
+    assert!(stderr.contains("ignoring the file"), "{stderr}");
+    assert!(stderr.contains("unknown key projekt"), "{stderr}");
+
+    std::fs::write(&cfg, "team = \"ABC\"\nprojekt = \"alpha\"\n").unwrap();
+    let (code, stdout, stderr) = run(&["--json", "issue", "create", "-t", "x", "--fields", "key"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("ABC-1"), "{stdout}");
+    assert!(
+        stderr.contains(".llmtodo.toml: unknown key projekt"),
+        "{stderr}"
+    );
+
+    // A good file says nothing.
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"alpha\"\n").unwrap();
+    let (_, _, stderr) = run(&["--json", "issue", "query"]);
+    assert!(!stderr.contains("warning"), "{stderr}");
+
+    // --team XYZ: alpha is not in XYZ, so it is left out, with a note.
+    let (code, stdout, stderr) = run(&["--json", "issue", "create", "-t", "y", "--team", "XYZ"]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["key"], "XYZ-1");
+    assert!(v["project"].is_null(), "{v}");
+    assert!(stderr.contains("not using project alpha"), "{stderr}");
+    let (code, stdout, stderr) = run(&[
+        "--json", "issue", "query", "--team", "XYZ", "--fields", "key",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("XYZ-1"), "{stdout}");
+    // When the default project would not apply anyway, nothing is said.
+    for extra in [
+        &["--all-projects"][..],
+        &["--similar", "yellow"][..],
+        &["--key", "XYZ-1"][..],
+    ] {
+        let mut args = vec!["--json", "issue", "query", "--team", "XYZ"];
+        args.extend_from_slice(extra);
+        let (code, _, stderr) = run(&args);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!stderr.contains("note:"), "{args:?}: {stderr}");
+    }
+    // With several teams, the project stays only when all are in it.
+    let (_, stdout, stderr) = run(&[
+        "--json", "issue", "query", "--team", "ABC", "--team", "XYZ", "--fields", "key",
+    ]);
+    assert!(stdout.contains("XYZ-1"), "{stdout}");
+    assert!(stderr.contains("it is not in team XYZ;"), "{stderr}");
+    // A milestone lives in the project, so with one the project stays.
+    t.json("s1", &["milestone", "create", "v1", "--project", "alpha"]);
+    let (code, stdout, stderr) = run(&[
+        "--json",
+        "issue",
+        "create",
+        "-t",
+        "m",
+        "--team",
+        "XYZ",
+        "--milestone",
+        "v1",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["project"], "alpha", "{v}");
+    assert!(!stderr.contains("note:"), "{stderr}");
+    // A project with no teams fits every team.
+    t.json("s1", &["project", "create", "Shared", "--slug", "shared"]);
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"shared\"\n").unwrap();
+    let (_, stdout, stderr) = run(&["--json", "issue", "create", "-t", "s", "--team", "XYZ"]);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["project"], "shared", "{v}");
+    assert!(!stderr.contains("note:"), "{stderr}");
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"alpha\"\n").unwrap();
+    // A saved view follows the same rule.
+    let (code, stdout, stderr) = run(&["--json", "view", "create", "xyz", "--team", "XYZ"]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        v["query"]["projects"]
+            .as_array()
+            .is_none_or(|p| p.is_empty()),
+        "{v}"
+    );
+    // A default project that cannot be read is kept, so its error shows.
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"alpa\"\n").unwrap();
+    let (code, _, stderr) = run(&["--json", "issue", "create", "-t", "w", "--team", "XYZ"]);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(!stderr.contains("not using project"), "{stderr}");
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"alpha\"\n").unwrap();
+    // The repo's own team keeps the default project.
+    let (_, stdout, stderr) = run(&["--json", "issue", "create", "-t", "z", "--team", "abc"]);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["project"], "alpha", "{v}");
+    assert!(!stderr.contains("note:"), "{stderr}");
+    t.stop().await;
+}
