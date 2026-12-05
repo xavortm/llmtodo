@@ -27,7 +27,8 @@ pub async fn repos(
 ) -> ApiResult<Vec<(String, String, Option<String>, Option<String>)>> {
     Ok(
         backend::query_as::<(String, String, Option<String>, Option<String>)>(
-            "SELECT project_id, repo, etag, last_polled_at FROM project_repos ORDER BY repo",
+            // A trashed project's repos are not polled (LLM-859).
+            "SELECT r.project_id, r.repo, r.etag, r.last_polled_at FROM project_repos r JOIN projects p ON p.id = r.project_id WHERE p.deleted_at IS NULL ORDER BY r.repo",
         )
         .fetch_all(&mut *c)
         .await?,
@@ -72,8 +73,11 @@ pub async fn save_poll(
     Ok(())
 }
 
-pub async fn repo_count(c: &mut Conn) -> ApiResult<i64> {
-    Ok(backend::query_scalar("SELECT count(*) FROM project_repos")
+/// The linked repos: (in live projects, in trashed ones).
+pub async fn repo_count(c: &mut Conn) -> ApiResult<(i64, i64)> {
+    Ok(backend::query_as(
+        "SELECT coalesce(sum(CASE WHEN p.deleted_at IS NULL THEN 1 ELSE 0 END), 0), coalesce(sum(CASE WHEN p.deleted_at IS NULL THEN 0 ELSE 1 END), 0) FROM project_repos r JOIN projects p ON p.id = r.project_id",
+    )
         .fetch_one(&mut *c)
         .await?)
 }

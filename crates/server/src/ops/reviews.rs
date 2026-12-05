@@ -43,23 +43,28 @@ fn refuse(reason: &str, message: String) -> ApiError {
 }
 
 /// The error for a move to a review status without a full review section.
-pub(crate) fn section_missing(key: &str, description: &str) -> Option<ApiError> {
+/// `key` is None for an issue that does not exist yet: the hint then says
+/// to create it first, since `review set` needs a key (LLM-862).
+pub(crate) fn section_missing(key: Option<&str>, description: &str) -> Option<ApiError> {
     let missing = llmtodo_core::review_missing(description);
     if missing.is_empty() {
         return None;
     }
     let format = llmtodo_core::review::REVIEW_FORMAT;
-    Some(
-        ApiError::validation(format!(
-            "{key} cannot move to a review status: its +++ Review section needs {}. Add it to the description in this format, or run `llmtodo issue review set {key} --step ... --check ...`:\n\n{format}",
-            missing.join(" and "),
-        ))
-        .with_details(json!({
-            "reason": "review_section_missing",
-            "missing": missing,
-            "format": format,
-        })),
-    )
+    let needs = missing.join(" and ");
+    let message = match key {
+        Some(key) => format!(
+            "{key} cannot move to a review status: its +++ Review section needs {needs}. Add it to the description in this format, or run `llmtodo issue review set {key} --step ... --check ...`:\n\n{format}"
+        ),
+        None => format!(
+            "The new issue cannot start in a review status: its +++ Review section needs {needs}. Add it to the description in this format, or create the issue in another status first, then run `llmtodo issue review set <KEY> --step ... --check ...` and move it:\n\n{format}"
+        ),
+    };
+    Some(ApiError::validation(message).with_details(json!({
+        "reason": "review_section_missing",
+        "missing": missing,
+        "format": format,
+    })))
 }
 
 /// The review section and the answers of an issue.
