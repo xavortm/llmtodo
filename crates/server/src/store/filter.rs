@@ -29,10 +29,11 @@ pub async fn push(
 fn push_status(b: &mut QueryBuilder, f: &IssueFilter) -> ApiResult<()> {
     if !f.statuses.is_empty() {
         let names: Vec<String> = f.statuses.iter().map(|s| s.trim().to_lowercase()).collect();
+        let ids: Vec<&str> = f.statuses.iter().map(|s| s.trim()).collect();
         b.push(" AND (lower(s.name) IN (SELECT value FROM json_each(")
             .push_bind(serde_json::to_string(&names)?)
             .push(")) OR s.id IN (SELECT value FROM json_each(")
-            .push_bind(serde_json::to_string(&f.statuses)?)
+            .push_bind(serde_json::to_string(&ids)?)
             .push(")))");
     }
     if !f.status_types.is_empty() {
