@@ -252,6 +252,27 @@ impl Out {
         table(&["KEY", "STATUS", "PRIORITY", "ASSIGNEE", "TITLE"], &rows);
     }
 
+    /// A list: JSON, or a table with one row per item for a person
+    /// (LLM-849). `empty` prints when the list is empty. With `--fields`,
+    /// a person gets the picked fields as before, not the table.
+    pub fn list<T: serde::Serialize, const N: usize>(
+        &self,
+        items: &[T],
+        headers: &[&str; N],
+        row: impl Fn(&T) -> [String; N],
+        empty: &str,
+    ) {
+        if self.json || self.fields.is_some() {
+            return self.ser(&items);
+        }
+        if items.is_empty() {
+            hprintln!("{empty}");
+            return;
+        }
+        let rows: Vec<[String; N]> = items.iter().map(row).collect();
+        table(headers, &rows);
+    }
+
     /// A dependency tree: JSON, or one indented line per issue.
     pub fn deps(&self, root: &DepNode) {
         if self.json {
@@ -479,6 +500,21 @@ impl Out {
             other => pick(other, fields),
         }
     }
+}
+
+/// A value's wire name, such as `started` for a status type, for a table
+/// cell.
+pub fn wire<T: serde::Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(Value::String(s)) => s,
+        Ok(Value::Null) | Err(_) => "-".into(),
+        Ok(other) => other.to_string(),
+    }
+}
+
+/// An optional cell: the text, or `-`.
+pub fn or_dash(v: Option<&str>) -> String {
+    v.filter(|s| !s.is_empty()).unwrap_or("-").to_string()
 }
 
 /// Keeps only the named fields. `status.name` keeps a nested field.

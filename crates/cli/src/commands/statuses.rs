@@ -3,6 +3,7 @@
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
+use crate::output::wire;
 use crate::{App, CliResult};
 
 #[derive(Subcommand)]
@@ -60,7 +61,26 @@ pub async fn run(app: &App, cmd: StatusCmd) -> CliResult {
                 None => c.teams().await?,
             };
             let all: Vec<Status> = teams.into_iter().flat_map(|t| t.statuses).collect();
-            app.out.ser(&all);
+            app.out.list(
+                &all,
+                &["ID", "TEAM", "POSITION", "NAME", "TYPE", "REVIEW", "COLOR"],
+                |s| {
+                    [
+                        s.id.to_string(),
+                        s.team.clone(),
+                        s.position.to_string(),
+                        s.name.clone(),
+                        wire(&s.kind),
+                        match (s.review, &s.review_role) {
+                            (false, _) => "-".into(),
+                            (true, None) => "yes".into(),
+                            (true, Some(r)) => wire(r),
+                        },
+                        s.color.clone(),
+                    ]
+                },
+                "No statuses.",
+            );
         }
         StatusCmd::Create {
             team,
