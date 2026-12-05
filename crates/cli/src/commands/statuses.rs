@@ -31,8 +31,8 @@ pub enum StatusCmd {
         review: Option<bool>,
         /// Who reviews here: `agent` for a reviewer agent that passes
         /// tickets on to the owner, or `owner`. Implies `--review`. The
-        /// owner when left out. A team has one status with the `agent`
-        /// role.
+        /// owner when left out. A team has at most one status with the
+        /// `agent` role.
         #[arg(long)]
         review_role: Option<ReviewRole>,
     },
@@ -51,7 +51,7 @@ pub enum StatusCmd {
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         review: Option<bool>,
         /// Who reviews here: `agent` or `owner`. Also sets the review flag.
-        /// A team has one status with the `agent` role.
+        /// A team has at most one status with the `agent` role.
         #[arg(long)]
         review_role: Option<ReviewRole>,
     },
