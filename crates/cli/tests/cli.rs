@@ -2216,6 +2216,46 @@ async fn non_utf8_text_is_a_bad_request() {
     t.stop().await;
 }
 
+/// LLM-863: a status typo, a nested view and `--limit 0` are errors, not
+/// an empty or a surprising answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_filter_mistakes_are_errors() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "A"]);
+    let code = |args: &[&str]| t.code("s1", args);
+    assert_eq!(code(&["--json", "issue", "query", "--status", "Nope"]), 3);
+    assert_eq!(code(&["--json", "issue", "query", "--status", "Todo"]), 0);
+    assert_eq!(code(&["--json", "issue", "query", "--limit", "0"]), 2);
+    assert_eq!(
+        code(&["--json", "view", "create", "Bad", "--status", "Nope"]),
+        3
+    );
+    assert_eq!(
+        code(&["--json", "view", "create", "Mine", "--status", "Todo"]),
+        0
+    );
+    assert_eq!(
+        code(&["--json", "view", "create", "Nested", "--view", "Mine"]),
+        2
+    );
+    assert_eq!(
+        code(&[
+            "--json",
+            "view",
+            "update",
+            "Mine",
+            "--replace-query",
+            "--view",
+            "Mine"
+        ]),
+        2
+    );
+    let one = t.json("s1", &["--json", "issue", "query", "--limit", "1"]);
+    assert_eq!(one.as_array().unwrap().len(), 1);
+    t.stop().await;
+}
+
 /// A `.llmtodo.toml` that cannot be read, or that has an unknown key, gets
 /// a warning that names the file (LLM-870). `--team` with a team the
 /// default project is not in does not use that project.
@@ -2357,5 +2397,25 @@ async fn repo_config_problems_warn() {
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["project"], "alpha", "{v}");
     assert!(!stderr.contains("note:"), "{stderr}");
+    t.stop().await;
+}
+
+/// `file get` refuses a terminal (LLM-876), but a pipe and `-o` still get
+/// the raw bytes, escapes included. Tests run with stdout piped.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_get_to_a_pipe_still_runs() {
+    let t = T::new().await;
+    let bytes: &[u8] = b"\x1b]0;pwned\x07\x00\xffpng";
+    let hash = "0".repeat(64);
+    let files = t.dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join(&hash), bytes).unwrap();
+    let out = t.bare_cmd("s1", &["file", "get", &hash]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, bytes);
+    let path = t.dir.path().join("out.bin");
+    let p = path.to_str().unwrap();
+    assert_eq!(t.code("s1", &["file", "get", &hash, "-o", p]), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     t.stop().await;
 }

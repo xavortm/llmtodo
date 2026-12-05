@@ -26,6 +26,7 @@ use crate::store::{self, activity, actors, deps, issue_detail, labels, projects,
 /// trips after its filters resolve (LLM-651).
 pub async fn query(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Page<Issue>> {
     let ((q, found), lookup) = issues::Lookup::beside(c, async |c: &mut Conn| {
+        issues::check_request(c, &q).await?;
         let q = with_view(c, q).await?;
         let found = issues::query(c, actor, &q).await?;
         Ok((q, found))
@@ -46,6 +47,9 @@ pub async fn query(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Page
 /// The IDs of every issue a query matches, with no paging. The app keeps a
 /// saved view exact with it, and reads no full issues to do so.
 pub async fn query_ids(c: &mut Conn, actor: &Actor, q: IssueQuery) -> ApiResult<Vec<IssueId>> {
+    // This answer has no pages, so a limit means nothing here.
+    let q = IssueQuery { limit: None, ..q };
+    issues::check_request(c, &q).await?;
     let q = with_view(c, q).await?;
     let ids = issues::query_ids(c, actor, &q).await?;
     Ok(ids.iter().map(|id| crate::db::parse_uuid(id)).collect())
@@ -512,21 +516,51 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         }
     }
     if let Some(p) = req.pr.as_deref() {
-        let new = p.map(str::to_string);
+        let new = match p {
+            None => None,
+            Some(url) => {
+                let url = llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
+                Some(store::attachments::canonical_web(url))
+            }
+        };
         if let Some(url) = &new {
-            llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
+            let web = url
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                || url
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+            if !web {
                 return Err(ApiError::validation(format!(
                     "the PR must be a web URL, got {url:?}"
                 )));
             }
+            super::attachments::check_url(url)?;
+        }
+        if new != pr {
+            // The new PR replaces the attachment the old `--pr` made, so
+            // the issue no longer lists it (LLM-856). One a person or the
+            // GitHub sync attached stays, and so does one the sync saw
+            // merged: it records the work that landed.
+            if let Some(old) = &pr
+                && let Some(old_id) = store::attachments::pr_attachment(w.c(), id, old).await?
+            {
+                let (_, a) = store::attachments::attachment_by_id(w.c(), &old_id).await?;
+                if a.metadata["state"] != "merged" {
+                    super::attachments::detach(w, &old_id).await?;
+                }
+            }
+        }
+        if let Some(url) = &new {
+            // Only a real GitHub PR URL is a pull request; any other web
+            // URL is a link.
             attach(
                 w,
                 id,
                 url,
                 None,
-                Some(AttachmentKind::PullRequest),
-                "manual",
+                Some(store::attachments::guess_kind(url)),
+                "pr",
                 serde_json::Value::Object(Default::default()),
             )
             .await?;

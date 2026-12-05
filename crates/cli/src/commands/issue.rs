@@ -81,7 +81,8 @@ pub enum IssueCmd {
     /// task of the step before it is done.
     #[command(subcommand)]
     Order(super::order::OrderCmd),
-    /// Attach a URL, a PR link or a local path.
+    /// Attach an http(s) link, a PR link, a file:// URL or a local path.
+    /// A relative path that exists is made absolute. Each URL once.
     Attach {
         key: String,
         url: String,
@@ -256,8 +257,9 @@ pub struct QueryArgs {
     pub description: bool,
     #[arg(long)]
     pub updated_after: Option<jiff::Timestamp>,
-    /// Stop after this many issues. All pages are fetched otherwise.
-    #[arg(long)]
+    /// Stop after this many issues, 1 or more. All pages are fetched
+    /// otherwise.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: Option<u32>,
     /// Print only the IDs of every match, as one list, in one request.
     #[arg(long, conflicts_with_all = ["limit", "description"])]
@@ -457,7 +459,8 @@ pub struct UpdateArgs {
     /// name is stored with it.
     #[arg(long)]
     pub worktree: Option<String>,
-    /// The PR URL for the git panel, or `none` to clear. It is also attached.
+    /// The PR URL for the git panel, or `none` to clear. It is also
+    /// attached, in place of the previous PR.
     #[arg(long)]
     pub pr: Option<String>,
     /// The built app of the branch, for Try it, or `none` to clear. Needs
