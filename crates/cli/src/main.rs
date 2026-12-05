@@ -316,8 +316,7 @@ impl App {
             )));
         }
         err!("{} [y/N] ", crate::output::safe(question));
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
+        let answer = read_stdin_line()?;
         if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             Ok(())
         } else {
@@ -335,20 +334,35 @@ impl App {
     }
 }
 
+/// Reads one line of stdin. Text that is not UTF-8 is a usage error, as in
+/// [`read_text`].
+pub fn read_stdin_line() -> CliResult<String> {
+    use std::io::BufRead;
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().read_until(b'\n', &mut bytes)?;
+    utf8(bytes, "stdin")
+}
+
+/// Text that is not UTF-8 is bad input, so it is a usage error that names
+/// where it came from (LLM-853).
+fn utf8(bytes: Vec<u8>, from: &str) -> CliResult<String> {
+    String::from_utf8(bytes).map_err(|_| CliError::Usage(format!("{from} is not valid UTF-8 text")))
+}
+
 /// Reads text from a flag, or from a file, or from stdin when the file is `-`.
 pub fn read_text(inline: Option<String>, file: Option<PathBuf>) -> CliResult<Option<String>> {
     match (inline, file) {
         (Some(_), Some(_)) => Err(CliError::Usage("pass the text or a file, not both".into())),
         (Some(t), None) => Ok(Some(t)),
         (None, Some(f)) if f.as_os_str() == "-" => {
-            let mut s = String::new();
-            std::io::stdin().read_to_string(&mut s)?;
-            Ok(Some(s))
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            utf8(bytes, "stdin").map(Some)
         }
         (None, Some(f)) => {
-            Ok(Some(std::fs::read_to_string(&f).map_err(|e| {
-                CliError::Usage(format!("cannot read {}: {e}", f.display()))
-            })?))
+            let bytes = std::fs::read(&f)
+                .map_err(|e| CliError::Usage(format!("cannot read {}: {e}", f.display())))?;
+            utf8(bytes, &f.display().to_string()).map(Some)
         }
         (None, None) => Ok(None),
     }
@@ -372,6 +386,125 @@ fn wants_json(args: &[std::ffi::OsString]) -> bool {
     }
 }
 
+/// A clap error as the JSON error body. The message keeps clap's text
+/// before the usage block on one line, so it names the missing arguments
+/// and any tip. Missing arguments also go in `details.missing`, with
+/// `details.reason` set to `missing_arguments` (LLM-851).
+fn clap_error_body(e: &clap::Error) -> serde_json::Value {
+    let missing = match e.get(clap::error::ContextKind::InvalidArg) {
+        Some(clap::error::ContextValue::Strings(m))
+            if e.kind() == clap::error::ErrorKind::MissingRequiredArgument =>
+        {
+            Some(m.clone())
+        }
+        _ => None,
+    };
+    let message = match &missing {
+        Some(m) => format!(
+            "the following required arguments were not provided: {}",
+            m.join(", ")
+        ),
+        None => {
+            let text = e.render().to_string();
+            let lines: Vec<&str> = text
+                .lines()
+                .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines.join("; ").trim_start_matches("error: ").to_string()
+        }
+    };
+    let mut body = error_body(
+        ErrorCode::BadRequest,
+        if message.is_empty() {
+            "bad arguments"
+        } else {
+            &message
+        },
+    );
+    if let Some(m) = missing {
+        body["error"]["details"] =
+            serde_json::json!({ "reason": "missing_arguments", "missing": m });
+    }
+    body
+}
+
+/// A command with no subcommand, such as `llmtodo --json issue`. Clap shows
+/// the help there, or a message whose list has `help` in it. Name the
+/// command and its subcommands instead.
+fn missing_subcommand_body(args: &[std::ffi::OsString]) -> serde_json::Value {
+    use clap::CommandFactory;
+    let mut cmd = Cli::command();
+    cmd.build();
+    let mut path = vec![cmd.get_name().to_string()];
+    // Walk the subcommand words. A flag's value, such as the `status` of
+    // `--fields status`, is no subcommand, and the first other word ends
+    // the walk.
+    let mut words = args.iter().skip(1).filter_map(|a| a.to_str());
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if word.starts_with('-') {
+            let takes_value = !word.contains('=')
+                && cmd.get_arguments().any(|a| {
+                    a.get_action().takes_values()
+                        && (a.get_long().is_some_and(|l| word == format!("--{l}"))
+                            || a.get_short().is_some_and(|c| word == format!("-{c}")))
+                });
+            if takes_value {
+                words.next();
+            }
+            continue;
+        }
+        let Some(sub) = cmd.find_subcommand(word).cloned() else {
+            break;
+        };
+        path.push(sub.get_name().to_string());
+        cmd = sub;
+    }
+    let subs: Vec<&str> = cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        .map(clap::Command::get_name)
+        .collect();
+    let (message, missing) = if subs.is_empty() {
+        let required: Vec<String> = cmd
+            .get_arguments()
+            .filter(|a| a.is_required_set())
+            .map(|a| {
+                a.get_long().map_or_else(
+                    || format!("<{}>", a.get_id().as_str().to_uppercase()),
+                    |l| format!("--{l}"),
+                )
+            })
+            .collect();
+        (
+            format!(
+                "'{}' needs arguments; run it with --help to see them",
+                path.join(" ")
+            ),
+            required,
+        )
+    } else {
+        (
+            format!(
+                "'{}' requires a subcommand: {}",
+                path.join(" "),
+                subs.join(", ")
+            ),
+            vec!["<COMMAND>".to_string()],
+        )
+    };
+    let mut body = error_body(ErrorCode::BadRequest, &message);
+    if !missing.is_empty() {
+        body["error"]["details"] =
+            serde_json::json!({ "reason": "missing_arguments", "missing": missing });
+    }
+    body
+}
+
 fn parse() -> Result<Cli, ExitCode> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     match Cli::try_parse_from(&args) {
@@ -385,15 +518,16 @@ fn parse() -> Result<Cli, ExitCode> {
             e.exit()
         }
         Err(e) if wants_json(&args) => {
-            let message = e
-                .render()
-                .to_string()
-                .lines()
-                .next()
-                .unwrap_or("bad arguments")
-                .trim_start_matches("error: ")
-                .to_string();
-            errln!("{}", error_body(ErrorCode::BadRequest, &message));
+            let body = if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    | clap::error::ErrorKind::MissingSubcommand
+            ) {
+                missing_subcommand_body(&args)
+            } else {
+                clap_error_body(&e)
+            };
+            errln!("{body}");
             Err(ExitCode::from(ErrorCode::BadRequest.exit_code() as u8))
         }
         Err(e) => e.exit(),

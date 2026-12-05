@@ -48,11 +48,19 @@ pub async fn create(w: &mut Write<'_>, req: CreateDocument) -> ApiResult<String>
     let ctx = w.ctx;
 
     let p = projects::resolve(w.c(), &req.project).await?;
-    let title = req.title.trim();
+    let title = llmtodo_core::single_line("document title", &req.title, llmtodo_core::MAX_TITLE)?;
     if title.is_empty() {
         return Err(ApiError::validation("document title is empty"));
     }
     let slug = projects::slugify(req.slug.as_deref().unwrap_or(title));
+    if req.slug.is_some() {
+        llmtodo_core::single_line("document slug", &slug, llmtodo_core::MAX_NAME)?;
+    }
+    if slug.is_empty() {
+        return Err(ApiError::validation(
+            "document slug is empty: give a title or --slug with letters or digits",
+        ));
+    }
     let id = new_id();
     let t = now();
     store::documents::insert(
@@ -105,7 +113,8 @@ pub async fn update(w: &mut Write<'_>, r: &str, req: UpdateDocument) -> ApiResul
         ));
     }
     let mut changed = false;
-    if let Some(title) = req.title.as_deref().map(str::trim) {
+    if let Some(title) = req.title.as_deref() {
+        let title = llmtodo_core::single_line("document title", title, llmtodo_core::MAX_TITLE)?;
         if title.is_empty() {
             return Err(ApiError::validation("document title is empty"));
         }

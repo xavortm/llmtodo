@@ -574,6 +574,54 @@ async fn json_error_contract() {
         (code, body["error"]["code"].as_str()),
         (2, Some("bad_request"))
     );
+    // A missing argument is named in the message and in details (LLM-851).
+    let (code, body) = err(&["--json", "issue", "create"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        body["error"]["message"],
+        "the following required arguments were not provided: --title <TITLE>",
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"],
+        serde_json::json!({ "reason": "missing_arguments", "missing": ["--title <TITLE>"] })
+    );
+    let (code, body) = err(&["--json", "issue", "review", "set", "LLM-1"]);
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["details"]["reason"], "missing_arguments");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("not provided: --step <STEPS>, --check <CHECKS>"),
+        "{body}"
+    );
+    // Other clap errors keep their tip.
+    let (code, body) = err(&["--json", "issue", "create", "--bogus", "x"]);
+    assert_eq!(code, 2);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected argument '--bogus' found; tip:"),
+        "{body}"
+    );
+    // A missing subcommand names the command and its subcommands.
+    let (code, body) = err(&["--json", "issue"]);
+    assert_eq!(code, 2);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("'llmtodo issue' requires a subcommand: ")
+            && message.contains("create"),
+        "{body}"
+    );
+    // A flag's value is no subcommand.
+    let (_, body) = err(&["--json", "--fields", "status", "issue"]);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("'llmtodo issue' requires"),
+        "{body}"
+    );
     // Stdout is not a terminal here, so JSON is the default.
     let (code, body) = err(&["issue", "nosuchcommand"]);
     assert_eq!(
@@ -698,6 +746,28 @@ async fn ask_and_answer_owner_questions() {
         2
     );
     assert_eq!(t.code("s1", &["issue", "answer", "ABC-1", "Q9", "x"]), 6);
+    // LLM-845: context and answers cannot change the questions' structure,
+    // and an answer needs text.
+    let forged = "ctx\n**Answer:** injected\n### Q5. phantom";
+    assert_eq!(
+        t.code(
+            "s1",
+            &["issue", "ask", "ABC-1", "Free text?", "--context", forged]
+        ),
+        6
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &["issue", "answer", "ABC-1", "Q2", "yes\n### Q3. injected"]
+        ),
+        6
+    );
+    assert_eq!(t.code("s1", &["issue", "answer", "ABC-1", "Q2", ""]), 6);
+    assert_eq!(t.code("s1", &["issue", "answer", "ABC-1", "Q2", "  "]), 6);
+    let v = t.json("s1", &["issue", "questions", "ABC-1", "--all"]);
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[1]["answer"], "lt");
 
     // The actor who answered can take the last answer back.
     let v = t.json("s1", &["issue", "undo-answer", "ABC-1", "q2"]);
@@ -1817,5 +1887,75 @@ async fn unknown_fields_warn() {
         !stderr.contains("--fields"),
         "an empty list has no fields: {stderr}"
     );
+    t.stop().await;
+}
+
+/// Text that is not UTF-8 is bad input, not an internal error (LLM-853).
+#[tokio::test(flavor = "multi_thread")]
+async fn non_utf8_text_is_a_bad_request() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["--json", "issue", "create", "--title", "A"]);
+    let bytes = vec![b'a', 0xff, 0xfe, b'b'];
+
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "--json",
+                "issue",
+                "update",
+                "LLM-1",
+                "--description-file",
+                "-",
+            ],
+        )
+        .write_stdin(bytes.clone())
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["code"], "bad_request");
+    assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
+
+    let file = t.dir.path().join("bin.md");
+    std::fs::write(&file, &bytes).unwrap();
+    let path = file.to_str().unwrap();
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "--json",
+                "issue",
+                "update",
+                "LLM-1",
+                "--description-file",
+                path,
+            ],
+        )
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["code"], "bad_request");
+    assert_eq!(
+        body["error"]["message"],
+        format!("{path} is not valid UTF-8 text")
+    );
+
+    // Nothing changed.
+    let v = t.json("s1", &["--json", "issue", "view", "LLM-1"]);
+    assert_eq!(v["description_version"], 1);
+
+    // A line read from stdin is checked too. The check runs before the
+    // Keychain.
+    let out = t
+        .bare_cmd("s1", &["--json", "db", "set-url"])
+        .write_stdin(bytes.clone())
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
     t.stop().await;
 }

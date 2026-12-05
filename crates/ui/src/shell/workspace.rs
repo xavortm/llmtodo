@@ -3907,6 +3907,16 @@ impl Workspace {
             self.show_message(format!("Type an answer to {id} first"), cx);
             return;
         }
+        // The server refuses an answer whose own text would change the
+        // questions' structure (LLM-845). Check that here too, before the
+        // answer leaves the list and the typed text is cleared. Refusals
+        // that depend on the description still come from the server.
+        if let Err(e) = llmtodo_core::questions::check_answer(&answer) {
+            let key = self.store.read(cx).get(issue).map(|i| i.key.clone());
+            let key = key.as_deref().unwrap_or("the issue");
+            self.show_message(format!("Could not answer {key} {id}: {e}"), cx);
+            return;
+        }
         let has_text = self
             .store
             .read(cx)
