@@ -3,7 +3,7 @@
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
-use crate::output::{or_dash, wire};
+use crate::output::{or_dash, outln, wire};
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -99,9 +99,9 @@ pub async fn run(app: &App, cmd: ProjectCmd) -> CliResult {
         if app.out.json {
             app.out.ser(&names);
         } else if names.is_empty() {
-            println!("No icons match.");
+            outln!("No icons match.");
         } else {
-            println!("{}", names.join("\n"));
+            outln!("{}", names.join("\n"));
         }
         return Ok(());
     }
