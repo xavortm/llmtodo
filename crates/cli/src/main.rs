@@ -372,6 +372,37 @@ fn wants_json(args: &[std::ffi::OsString]) -> bool {
     }
 }
 
+/// A clap error as the JSON error body. The message keeps every line of
+/// clap's text before the usage block, joined into one line, so it names
+/// the missing arguments and any tip. A missing argument also goes in
+/// `details.missing` (LLM-851).
+fn clap_error_body(e: &clap::Error) -> serde_json::Value {
+    let text = e.render().to_string();
+    let lines: Vec<&str> = text
+        .lines()
+        .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let message = lines.join(" ");
+    let message = message.trim_start_matches("error: ");
+    let mut body = error_body(
+        ErrorCode::BadRequest,
+        if message.is_empty() {
+            "bad arguments"
+        } else {
+            message
+        },
+    );
+    if e.kind() == clap::error::ErrorKind::MissingRequiredArgument
+        && let Some(clap::error::ContextValue::Strings(missing)) =
+            e.get(clap::error::ContextKind::InvalidArg)
+    {
+        body["error"]["details"] = serde_json::json!({ "missing": missing });
+    }
+    body
+}
+
 fn parse() -> Result<Cli, ExitCode> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     match Cli::try_parse_from(&args) {
@@ -385,15 +416,7 @@ fn parse() -> Result<Cli, ExitCode> {
             e.exit()
         }
         Err(e) if wants_json(&args) => {
-            let message = e
-                .render()
-                .to_string()
-                .lines()
-                .next()
-                .unwrap_or("bad arguments")
-                .trim_start_matches("error: ")
-                .to_string();
-            errln!("{}", error_body(ErrorCode::BadRequest, &message));
+            errln!("{}", clap_error_body(&e));
             Err(ExitCode::from(ErrorCode::BadRequest.exit_code() as u8))
         }
         Err(e) => e.exit(),

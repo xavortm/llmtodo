@@ -496,6 +496,24 @@ async fn json_error_contract() {
         (code, body["error"]["code"].as_str()),
         (2, Some("bad_request"))
     );
+    // A missing argument is named in the message and in details (LLM-851).
+    let (code, body) = err(&["--json", "issue", "create"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        body["error"]["message"],
+        "the following required arguments were not provided: --title <TITLE>",
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["details"]["missing"],
+        serde_json::json!(["--title <TITLE>"])
+    );
+    let (_, body) = err(&["--json", "issue", "review", "set", "LLM-1"]);
+    let missing = body["error"]["details"]["missing"].to_string();
+    assert!(
+        missing.contains("--step") && missing.contains("--check"),
+        "{body}"
+    );
     // Stdout is not a terminal here, so JSON is the default.
     let (code, body) = err(&["issue", "nosuchcommand"]);
     assert_eq!(
