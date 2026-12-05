@@ -5788,6 +5788,71 @@ async fn search_finds_words_inside_unspaced_text() {
     assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
 }
 
+/// LLM-858: a reply's parent is a live comment on the same issue, and
+/// deleting a comment moves its replies to the top level.
+#[tokio::test]
+async fn replies_need_a_live_parent_on_the_same_issue() {
+    let t = T::new().await;
+    let o = owner();
+    let a = t.issue("A", json!({})).await;
+    let b = t.issue("B", json!({})).await;
+    let add = |k: &str| format!("/v1/issues/{k}/comments");
+    let p = t
+        .ok(&o, "POST", &add(&a), json!({ "body": "parent" }))
+        .await;
+    let pid = p["id"].as_str().unwrap().to_string();
+    let r = t
+        .ok(
+            &o,
+            "POST",
+            &add(&a),
+            json!({ "body": "reply", "parent_id": pid }),
+        )
+        .await;
+    assert_eq!(r["parent_id"], pid.as_str());
+
+    // A parent on another issue is refused.
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            &add(&b),
+            json!({ "body": "cross", "parent_id": pid }),
+        )
+        .await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["error"]["details"]["reason"], "other_issue", "{v}");
+
+    // Deleting the parent keeps the reply, at the top level.
+    t.ok(&o, "DELETE", &format!("/v1/comments/{pid}"), Value::Null)
+        .await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{a}"), Value::Null)
+        .await;
+    let comments = v["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 1, "{v}");
+    assert_eq!(comments[0]["body"], "reply");
+    assert_eq!(comments[0]["parent_id"], Value::Null);
+
+    // A deleted parent, or one that never existed, is refused.
+    for parent in [
+        pid.clone(),
+        "01a00000-0000-7000-8000-000000000000".to_string(),
+    ] {
+        let (s, v) = t
+            .call(
+                &o,
+                "POST",
+                &add(&a),
+                json!({ "body": "orphan", "parent_id": parent }),
+            )
+            .await;
+        assert_eq!(s, 422, "{v}");
+        assert_eq!(v["error"]["details"]["reason"], "deleted", "{v}");
+    }
+    t.stop().await;
+}
+
 /// LLM-854: a read does not store a new actor, and a wanted executor names
 /// known fields once, with a `kind` of agent or human.
 #[tokio::test]
