@@ -611,6 +611,20 @@ pub async fn apply_fields(
     let mut row = row.clone();
     let mut changed = false;
     let waiting_on_kept = req.waiting_on.is_keep();
+    // Before any field changes: a new assignee in the same update would end
+    // the claim first and hide it from the guard (LLM-857). With a team
+    // move, the status is the new team's.
+    if let Some(s) = &req.status
+        && !creating
+        && !req.description.force
+    {
+        let team_id = match &req.team {
+            Some(t) => teams::team_row(w.c(), t).await?.id,
+            None => row.team_id.clone(),
+        };
+        let status = w.status_by_name(&team_id, s).await?;
+        guard_claim_end(w, &row, &status, "pass --force to move it anyway").await?;
+    }
 
     if let Some(team) = &req.team {
         changed |= apply_team(w, &mut row, team).await?;
@@ -676,6 +690,52 @@ pub async fn apply_fields(
         touch_updated(w, &row.id).await?;
     }
     Ok(())
+}
+
+/// An agent's status change that would end another session's live claim
+/// needs `force`, as `issue release` does (LLM-857). A move to a closed or
+/// review status ends the claim. A human, such as the owner in the app, is
+/// not blocked, nor is the session that holds the claim, nor an offline
+/// write that replays. An agent with no session of its own (a new `gen-`
+/// session each call) still moves a ticket its own actor claimed from a
+/// generated session too. `how`
+/// tells the caller how to go ahead anyway.
+pub(crate) async fn guard_claim_end(
+    w: &mut Write<'_>,
+    row: &IssueRow,
+    status: &teams::StatusRow,
+    how: &str,
+) -> ApiResult<()> {
+    let ends_claim = !status.kind().is_open() || status.review;
+    if w.ctx.actor.kind != ActorKind::Agent
+        || !ends_claim
+        || status.id == row.status_id
+        || crate::offline::replaying()
+    {
+        return Ok(());
+    }
+    let Some((_, holder_actor, holder_session)) = live_claim(w, &row.id).await? else {
+        return Ok(());
+    };
+    let generated = w.ctx.client.session_generated;
+    if w.ctx.session() == Some(holder_session.as_str())
+        || (generated && holder_session.starts_with("gen-") && holder_actor == w.ctx.actor_id())
+    {
+        return Ok(());
+    }
+    let tip = if generated {
+        ". Set LLMTODO_SESSION so your calls share one session"
+    } else {
+        ""
+    };
+    Err(ApiError::new(
+        ErrorCode::ClaimHeld,
+        format!(
+            "{} is claimed by another session ({holder_session}), and moving it to {} would end that claim; {how}{tip}",
+            row.key, status.name
+        ),
+    )
+    .with_details(json!({ "session_id": holder_session, "reason": "claim_held_by_other_session" })))
 }
 
 /// Sets the estimates of an update. Filling in an empty estimate is free.
