@@ -252,8 +252,10 @@ pub fn detect(
 }
 
 /// Parses `owner`, `human`, `human:Name`, or
-/// `agent:harness/model/effort` (any part may be empty, at most three).
-/// `owner` and `human` both mean the human owner.
+/// `agent:harness/model/effort` (any part may be empty). With more than
+/// three parts, the first is the harness, the last the effort, and the ones
+/// between are a model ID with slashes, such as a Bedrock ARN, so no part is
+/// dropped. `owner` and `human` both mean the human owner.
 pub fn parse_actor(s: &str) -> Result<ActorInput, String> {
     let s = s.trim();
     let bad = || {
@@ -269,17 +271,21 @@ pub fn parse_actor(s: &str) -> Result<ActorInput, String> {
             name: (!rest.is_empty()).then(|| rest.to_string()),
             ..ActorInput::default()
         }),
-        "agent" if rest.split('/').count() > 3 => Err(bad()),
         "agent" => {
-            let mut parts = rest
-                .split('/')
-                .map(|p| (!p.trim().is_empty()).then(|| p.trim().to_string()));
+            let part = |p: &str| (!p.trim().is_empty()).then(|| p.trim().to_string());
+            let parts: Vec<&str> = rest.split('/').collect();
+            let (harness, model, effort) = match parts.as_slice() {
+                [h] => (part(h), None, None),
+                [h, m] => (part(h), part(m), None),
+                [h, middle @ .., e] => (part(h), part(&middle.join("/")), part(e)),
+                [] => (None, None, None),
+            };
             Ok(ActorInput {
                 kind: ActorKind::Agent,
                 name: None,
-                harness: parts.next().flatten(),
-                model: parts.next().flatten(),
-                effort: parts.next().flatten(),
+                harness,
+                model,
+                effort,
             })
         }
         _ => Err(bad()),
@@ -304,8 +310,21 @@ mod tests {
         );
         assert!(parse_actor("robot").is_err());
         // LLM-854: at most three agent parts; `owner` stands alone.
-        assert!(parse_actor("agent:a/b/c/d").is_err());
-        assert!(parse_actor("agent:a/b/c").is_ok());
+        let a = parse_actor("agent:cc/arn:aws:bedrock:x:inference-profile/us.m/high").unwrap();
+        assert_eq!(
+            (
+                a.harness.as_deref(),
+                a.model.as_deref(),
+                a.effort.as_deref()
+            ),
+            (
+                Some("cc"),
+                Some("arn:aws:bedrock:x:inference-profile/us.m"),
+                Some("high")
+            )
+        );
+        let a = parse_actor("agent:a/b/c").unwrap();
+        assert_eq!(a.effort.as_deref(), Some("c"));
         assert_eq!(parse_actor("owner").unwrap().kind, ActorKind::Human);
         assert!(parse_actor("owner:Sam").is_err());
     }

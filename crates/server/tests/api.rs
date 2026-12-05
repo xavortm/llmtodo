@@ -5390,5 +5390,19 @@ async fn reads_store_no_actor_and_executors_are_checked() {
         json!({ "wanted_executor": { "kind": "agent", "effort": "ultra" } }),
     )
     .await;
+    // A value sent over the API is stored trimmed, with the kind in
+    // lowercase, so it matches as the CLI's would.
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "wanted_executor": { "kind": "Agent", "model": " opus " } }),
+        )
+        .await;
+    assert_eq!(
+        v["wanted_executor"],
+        json!({ "kind": "agent", "model": "opus" })
+    );
     t.stop().await;
 }

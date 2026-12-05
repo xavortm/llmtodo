@@ -257,11 +257,11 @@ A human actor in `.llmtodo.toml` applies only when no agent is detected. Every c
 
 The model comes from the session transcript, and `LLMTODO_MODEL` overrides it. Effort comes from `CLAUDE_EFFORT`.
 
-`LLMTODO_ACTOR` and the `actor` line of `.llmtodo.toml` take `owner` or `human` (both the human owner), `human:<name>`, or `agent:<harness>/<model>/<effort>`, where any part may be empty and there are at most three. Anything else is refused (LLM-854).
+`LLMTODO_ACTOR` and the `actor` line of `.llmtodo.toml` take `owner` or `human` (both the human owner), `human:<name>`, or `agent:<harness>/<model>/<effort>`, where any part may be empty. A model ID may hold slashes, such as a Bedrock ARN: the first part is the harness and the last the effort. Anything else is refused (LLM-854).
 
 The server creates an agent actor the first time it sees a new mix of harness, model and effort in a write. A read does not store one: it answers with the actor and a nil ID until the first write. `me` in the CLI means the current actor. `owner` always means the human owner.
 
-A wanted executor (`--for`) is a list of `key=value` filters on `kind`, `harness`, `model` and `effort`. Each key comes once, each value is one short line, and `kind` is `agent` or `human`.
+A wanted executor (`--for`) is a list of `key=value` filters on `kind`, `harness`, `model` and `effort`. In `--for` each key comes once. Each value is one short line, stored trimmed, and `kind` is `agent` or `human`. A change queued offline before this rule replays as sent.
 
 ### Assignee and wanted executor
 

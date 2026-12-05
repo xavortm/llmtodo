@@ -43,14 +43,24 @@ impl WantedExecutor {
         self.0.is_empty()
     }
 
-    /// Checks each filter: a known field, a value that is one short line,
-    /// and a `kind` of agent or human (LLM-854). The server runs it on
-    /// every write, since an API client can skip the CLI's parse.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Checks each filter and returns them as the CLI's parse makes them:
+    /// a known field in lowercase, a trimmed one-line value, and a `kind` of
+    /// agent or human in lowercase (LLM-854). The server runs it on every
+    /// write, since an API client can skip the CLI's parse.
+    pub fn normalized(&self) -> Result<WantedExecutor, String> {
+        let mut map = BTreeMap::new();
         for (k, v) in &self.0 {
-            check_filter(k, v)?;
+            let k = k.trim().to_ascii_lowercase();
+            let mut v = v.trim().to_string();
+            if k == "kind" {
+                v = v.to_ascii_lowercase();
+            }
+            check_filter(&k, &v)?;
+            if map.insert(k.clone(), v).is_some() {
+                return Err(format!("executor field {k:?} is given twice"));
+            }
         }
-        Ok(())
+        Ok(Self(map))
     }
 
     pub fn matches(&self, actor: &ActorFields) -> bool {
@@ -170,6 +180,13 @@ mod tests {
         assert_eq!(w.to_string(), "effort=ultra,kind=agent");
         let mut bad = WantedExecutor::default();
         bad.0.insert("kind".into(), "alien".into());
-        assert!(bad.validate().is_err());
+        assert!(bad.normalized().is_err());
+        let mut padded = WantedExecutor::default();
+        padded.0.insert("Model".into(), " opus ".into());
+        padded.0.insert("kind".into(), "Agent".into());
+        assert_eq!(
+            padded.normalized().unwrap().to_string(),
+            "kind=agent,model=opus"
+        );
     }
 }
