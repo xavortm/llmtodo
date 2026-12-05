@@ -927,6 +927,7 @@ async fn push_filters(
     q: &IssueQuery,
 ) -> ApiResult<()> {
     let refs = Refs::resolve(conn, q).await?;
+    check_statuses(conn, &q.filter.statuses, &refs.teams).await?;
     push_key_filter(b, q)?;
     push_org_filters(b, &refs)?;
     filter::push(b, conn, me, &q.filter, &refs.labels).await?;
@@ -953,6 +954,30 @@ async fn push_filters(
             .push("))");
     }
     push_field_filters(b, q)?;
+    Ok(())
+}
+
+/// Refuses a status filter that names no status, as an unknown label is
+/// refused, so a typo is not an empty list (LLM-863). With a team filter,
+/// the status must be one of those teams'; any team may hold it otherwise.
+async fn check_statuses(conn: &mut Conn, names: &[String], team_ids: &[String]) -> ApiResult<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let all: Vec<(String, String, String)> =
+        backend::query_as("SELECT id, name, team_id FROM statuses")
+            .fetch_all(&mut *conn)
+            .await?;
+    for n in names {
+        let n = n.trim();
+        let known = all.iter().any(|(id, name, team)| {
+            (id == n || name.eq_ignore_ascii_case(n))
+                && (team_ids.is_empty() || team_ids.contains(team))
+        });
+        if !known {
+            return Err(ApiError::not_found("status", n));
+        }
+    }
     Ok(())
 }
 
@@ -1210,6 +1235,13 @@ pub async fn query_ids(conn: &mut Conn, me: &Actor, q: &IssueQuery) -> ApiResult
         .collect()
 }
 
+/// Checks a query's filters as a run would, without running it: an unknown
+/// team, project, label, status or assignee is an error. A saved view is
+/// checked so on create and update (LLM-863).
+pub async fn check_filters(conn: &mut Conn, me: &Actor, q: &IssueQuery) -> ApiResult<()> {
+    build_query(conn, me, q, "", false, false).await.map(|_| ())
+}
+
 /// Builds the SQL of an issue query after `prefix`. Returns it with the sort
 /// keys and the page size. Without `paged`, the SQL has no limit. With
 /// `total`, each row carries the count of every match.
@@ -1236,6 +1268,9 @@ async fn build_query(
         && c.keys.len() != keys.len()
     {
         return Err(ApiError::bad_request("bad cursor"));
+    }
+    if q.limit == Some(0) {
+        return Err(ApiError::bad_request("limit must be 1 or more"));
     }
     push_select(&mut b, &keys, ranked, q.trashed, total);
     push_filters(&mut b, conn, me, q).await?;

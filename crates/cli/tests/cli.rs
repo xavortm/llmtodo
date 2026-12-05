@@ -2093,3 +2093,43 @@ async fn non_utf8_text_is_a_bad_request() {
     assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
     t.stop().await;
 }
+
+/// LLM-863: a status typo, a nested view and `--limit 0` are errors, not
+/// an empty or a surprising answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_filter_mistakes_are_errors() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "A"]);
+    let code = |args: &[&str]| t.code("s1", args);
+    assert_eq!(code(&["--json", "issue", "query", "--status", "Nope"]), 3);
+    assert_eq!(code(&["--json", "issue", "query", "--status", "Todo"]), 0);
+    assert_eq!(code(&["--json", "issue", "query", "--limit", "0"]), 2);
+    assert_eq!(
+        code(&["--json", "view", "create", "Bad", "--status", "Nope"]),
+        3
+    );
+    assert_eq!(
+        code(&["--json", "view", "create", "Mine", "--status", "Todo"]),
+        0
+    );
+    assert_eq!(
+        code(&["--json", "view", "create", "Nested", "--view", "Mine"]),
+        2
+    );
+    assert_eq!(
+        code(&[
+            "--json",
+            "view",
+            "update",
+            "Mine",
+            "--replace-query",
+            "--view",
+            "Mine"
+        ]),
+        2
+    );
+    let one = t.json("s1", &["--json", "issue", "query", "--limit", "1"]);
+    assert_eq!(one.as_array().unwrap().len(), 1);
+    t.stop().await;
+}

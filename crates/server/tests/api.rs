@@ -5507,3 +5507,114 @@ async fn search_finds_words_inside_unspaced_text() {
     let encoded: String = "メモ".bytes().map(|b| format!("%{b:02X}")).collect();
     assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
 }
+
+/// LLM-863: an unknown status is refused as an unknown label is, a saved
+/// view's filters are checked, a view does not start from another view,
+/// and a limit of 0 is refused.
+#[tokio::test]
+async fn query_and_view_filters_are_checked() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(
+        &o,
+        "POST",
+        "/v1/teams",
+        json!({ "key": "XYZ", "name": "Other" }),
+    )
+    .await;
+    // A status only XYZ has.
+    t.ok(
+        &o,
+        "POST",
+        "/v1/teams/XYZ/statuses",
+        json!({ "name": "Parked", "type": "backlog" }),
+    )
+    .await;
+    t.issue("A", json!({ "team": "ABC" })).await;
+    let q = async |body: Value| t.call(&owner(), "POST", "/v1/issues/query", body).await;
+
+    let (s, v) = q(json!({ "statuses": ["Nope"] })).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+    assert_eq!(v["error"]["details"]["kind"], "status");
+    // Known names, any case, still work.
+    let (s, v) = q(json!({ "statuses": ["todo"] })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    // A status of another team in the filter is fine; outside it, not.
+    let (s, _) = q(json!({ "statuses": ["Parked"] })).await;
+    assert_eq!(s, 200);
+    let (s, _) = q(json!({ "teams": ["ABC", "XYZ"], "statuses": ["Parked"] })).await;
+    assert_eq!(s, 200);
+    let (s, v) = q(json!({ "teams": ["ABC"], "statuses": ["Parked"] })).await;
+    assert_eq!(s, 404, "{v}");
+
+    let (s, v) = q(json!({ "limit": 0 })).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (400, Some("bad_request")),
+        "{v}"
+    );
+
+    // Views are checked when they are saved.
+    let code = t
+        .err(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Bad", "query": { "statuses": ["Nope"] } }),
+        )
+        .await;
+    assert_eq!(code, "not_found");
+    let code = t
+        .err(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Bad", "query": { "labels": ["zzz"] } }),
+        )
+        .await;
+    assert_eq!(code, "not_found");
+    t.ok(
+        &o,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Mine", "query": { "statuses": ["Todo"] } }),
+    )
+    .await;
+    let code = t
+        .err(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Nested", "query": { "view": "Mine" } }),
+        )
+        .await;
+    assert_eq!(code, "bad_request");
+    let code = t
+        .err(
+            &o,
+            "PATCH",
+            "/v1/views/Mine",
+            json!({ "query": { "view": "Mine" } }),
+        )
+        .await;
+    assert_eq!(code, "bad_request");
+    let code = t
+        .err(
+            &o,
+            "PATCH",
+            "/v1/views/Mine",
+            json!({ "query": { "statuses": ["Nope"] } }),
+        )
+        .await;
+    assert_eq!(code, "not_found");
+    // The view is unchanged and still runs.
+    let (s, v) = q(json!({ "view": "Mine" })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    t.stop().await;
+}
