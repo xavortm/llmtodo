@@ -1425,6 +1425,20 @@ async fn relations_cycles_and_duplicates() {
         body["error"]["details"]["reason"],
         "duplicate_original_missing"
     );
+    // A blank original is no original.
+    let (code, body) = t
+        .call(
+            &owner(),
+            "POST",
+            "/v1/issues",
+            json!({ "title": "A once more", "status": "Duplicate", "relations": { "duplicate": [" "] } }),
+        )
+        .await;
+    assert_eq!(code, 422, "{body}");
+    assert_eq!(
+        body["error"]["details"]["reason"],
+        "duplicate_original_missing"
+    );
     // A finished issue waits on no one, also when it is created finished.
     let e = t
         .issue(

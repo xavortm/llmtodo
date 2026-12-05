@@ -338,7 +338,7 @@ Pass `-w agent` when the ticket is ready for an agent to pick up. Leave it out f
 
 `--for` sets the wanted executor, such as `kind=agent`, `model=opus-5.5,effort=high` or `kind=human`.
 
-To record a duplicate, pass `--status Duplicate --duplicate-of ABC-9`. The Duplicate status needs the original, so the server refuses it without `--duplicate-of`, with exit code 6.
+To record a duplicate, pass `--duplicate-of ABC-9`. The server adds the duplicate relation, which moves the new issue to Duplicate. The Duplicate status needs the original, so `--status Duplicate` without `--duplicate-of` is refused with exit code 6.
 
 ## The work log
 

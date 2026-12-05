@@ -184,7 +184,7 @@ fn new_goes_to_the_sidebar_project_and_checks_its_words(cx: &mut TestAppContext)
         ("new Ship status:later", "Unknown status: later"),
         (
             "new Ship status:duplicate",
-            "A duplicate needs its original: run `llmtodo issue create --duplicate-of <KEY>`",
+            "A duplicate needs its original, and the app cannot add one yet: run `llmtodo issue create --duplicate-of <KEY>`",
         ),
         ("new Ship priority:soon", "Unknown priority: soon"),
         ("new label:docs", "Type a title for the new issue"),

@@ -170,7 +170,7 @@ pub async fn create(
         && req
             .relations
             .get(&RelationInput::Duplicate)
-            .is_none_or(Vec::is_empty)
+            .is_none_or(|keys| keys.iter().all(|k| k.trim().is_empty()))
     {
         return Err(ApiError::validation(
             "The new issue cannot start as a duplicate without its original. Send a duplicate relation with it (`--duplicate-of <KEY>` in the CLI), or create it in another status first, then run `llmtodo issue relation add <NEW KEY> duplicate <KEY>`",
