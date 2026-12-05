@@ -179,6 +179,27 @@ fn is_checks_line(line: &str) -> bool {
 
 /// The body of a review section, for `+++ Review`. Steps get numbers and
 /// checks get dashes.
+/// Checks the steps and checks for a new review section: each one a single
+/// line of text (LLM-846). An empty item would give an empty heading, which
+/// the move to a review status refuses one step too late. The error names
+/// the item, such as "step 2 is empty".
+pub fn check_items(steps: &[String], checks: &[String]) -> Result<(), String> {
+    for (kind, items) in [("step", steps), ("check", checks)] {
+        for (ix, item) in items.iter().enumerate() {
+            let n = ix + 1;
+            if item.trim().is_empty() {
+                return Err(format!("{kind} {n} is empty. Each {kind} needs text"));
+            }
+            if item.contains(['\n', '\r']) {
+                return Err(format!(
+                    "{kind} {n} has a line break. Give each {kind} one line, and repeat the flag for more"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn render_review(steps: &[String], checks: &[String]) -> String {
     let mut out = format!("### {STEPS_HEADING}\n");
     for (ix, s) in steps.iter().enumerate() {
@@ -273,5 +294,17 @@ mod tests {
         assert!(is_default_review_status("user Review"));
         assert!(is_default_review_status(" in review"));
         assert!(!is_default_review_status("In Progress"));
+    }
+
+    #[test]
+    fn blank_or_multi_line_items_are_refused() {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(check_items(&v(&["Open it."]), &v(&["It opens."])), Ok(()));
+        let e = check_items(&v(&["Open it.", " "]), &v(&["x"])).unwrap_err();
+        assert!(e.starts_with("step 2 is empty"), "{e}");
+        let e = check_items(&v(&["x"]), &v(&[""])).unwrap_err();
+        assert!(e.starts_with("check 1 is empty"), "{e}");
+        let e = check_items(&v(&["a\n+++"]), &v(&["x"])).unwrap_err();
+        assert!(e.starts_with("step 1 has a line break"), "{e}");
     }
 }
