@@ -303,6 +303,27 @@ async fn a_human_actor_inside_an_agent_harness_is_logged() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // A change to something other than an issue is marked too.
+    let out = t
+        .cmd("s2", &["--json", "label", "create", "ops"])
+        .env("LLMTODO_ACTOR", "human")
+        .env("ANTIGRAVITY_AGENT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let all = t.json("s1", &["--json", "activity"]);
+    let label_marks = all["events"]
+        .as_array()
+        .or(all.as_array())
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override" && e["entity_type"] == "label")
+        .count();
+    assert_eq!(label_marks, 1, "{all}");
     let v = t.json("s1", &["--json", "activity", "--issue", "ABC-1"]);
     let marks: Vec<&Value> = v["events"]
         .as_array()

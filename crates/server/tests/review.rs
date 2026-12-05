@@ -1112,6 +1112,19 @@ async fn only_the_owner_approves() {
         .await;
     assert_eq!(s, 422, "{v}");
     assert_eq!(v["error"]["details"]["reason"], "owner_only", "{v}");
+    // An agent that sends the override field gets no mark: only a human
+    // actor inside a harness is an override.
+    let odd_agent = ClientContext {
+        actor_override: Some("claude-code".into()),
+        ..agent("a9")
+    };
+    t.ok(
+        &odd_agent,
+        "PATCH",
+        &format!("/v1/issues/{k}"),
+        json!({ "title": "Renamed by an agent" }),
+    )
+    .await;
     // An agent harness that names the owner still approves, and the
     // activity log records the override.
     let overridden = ClientContext {
