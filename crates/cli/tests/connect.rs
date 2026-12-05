@@ -227,3 +227,45 @@ async fn fake_old_server(dir: &Path, stopped: Arc<AtomicBool>) -> u16 {
     .unwrap();
     port
 }
+
+/// LLM-841: a lost or damaged `server.json` while the server runs. The CLI
+/// finds the server through the record in `server.lock`, writes
+/// `server.json` again, and `server stop` stops that server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_server_json_still_reaches_and_stops_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let _stop = StopOnDrop(dir.path().to_path_buf());
+    cli(dir.path(), &["team", "create", "LLM", "llmtodo"]).await;
+    let first = server_json(dir.path()).expect("the CLI wrote no server.json");
+
+    std::fs::write(dir.path().join("server.json"), "garbage{").unwrap();
+    let teams = cli(dir.path(), &["team", "list"]).await;
+    assert_eq!(team_keys(&teams), ["LLM"]);
+    assert_eq!(
+        server_json(dir.path()).expect("server.json was not written again")["pid"],
+        first["pid"],
+        "the CLI started a second server"
+    );
+
+    std::fs::remove_file(dir.path().join("server.json")).unwrap();
+    let status = cli(dir.path(), &["server", "status"]).await;
+    assert_eq!(status["running"], true, "{status}");
+    assert_eq!(status["server"]["pid"], first["pid"], "{status}");
+
+    std::fs::remove_file(dir.path().join("server.json")).unwrap();
+    let stopped = cli(dir.path(), &["server", "stop"]).await;
+    assert_eq!(stopped["pid"], first["pid"], "{stopped}");
+    // The server lets go of its lock once it has stopped.
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dir.path().join("server.lock"))
+        .unwrap();
+    let freed = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        lock.try_lock().is_ok()
+    });
+    assert!(freed, "the server still holds server.lock");
+    // A stopped server leaves no record to ask.
+    let record = std::fs::read(dir.path().join("server.lock")).unwrap();
+    assert!(record.is_empty(), "{}", String::from_utf8_lossy(&record));
+}
