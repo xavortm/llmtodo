@@ -271,7 +271,11 @@ fn demo_db(home: &Path, dir: &Path, file: &str) {
         String::from_utf8_lossy(&out.stderr)
     );
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::rename(seeded.join("llmtodo.db"), dir.join(file)).unwrap();
+    // A backup, so rows still in the write-ahead log come along.
+    sqlite(
+        &seeded.join("llmtodo.db"),
+        &format!(".backup '{}'", dir.join(file).display()),
+    );
     std::fs::remove_dir_all(&seeded).unwrap();
 }
 
@@ -303,7 +307,10 @@ fn empty_db(dir: &Path, file: &str) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::rename(made.path().join("llmtodo.db"), dir.join(file)).unwrap();
+    sqlite(
+        &made.path().join("llmtodo.db"),
+        &format!(".backup '{}'", dir.join(file).display()),
+    );
 }
 
 /// Runs a preview of `source` whose app lists the teams, and returns the
@@ -381,15 +388,59 @@ fn preview_of_a_folder_with_both_files_copies_llmtodo_db() {
     assert!(teams.contains("DEMO"), "{teams}");
 }
 
-/// LLM-658: `scripts/preview real` on a Postgres setup copies the real
-/// folder's `mirror.db`.
+/// LLM-658: when config.toml puts the real tracker on Postgres, `scripts/preview
+/// real` copies its `mirror.db`, even beside an old `llmtodo.db`. Without that
+/// config, `llmtodo.db` is the live file.
 #[test]
 fn preview_real_on_postgres_copies_the_mirror() {
     let home = tempfile::tempdir().unwrap();
     let real = home.path().join("Library/Application Support/llmtodo");
     demo_db(home.path(), &real, "mirror.db");
+    empty_db(&real, "llmtodo.db");
+    let config = home.path().join(".config/llmtodo");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[database]\nbackend = 'postgres'\n",
+    )
+    .unwrap();
     let (_, teams) = preview_teams(home.path(), Path::new("real"));
     assert!(teams.contains("DEMO"), "{teams}");
+    std::fs::remove_file(config.join("config.toml")).unwrap();
+    let (_, teams) = preview_teams(home.path(), Path::new("real"));
+    assert!(!teams.contains("DEMO"), "{teams}");
+}
+
+/// LLM-658: a preview copies the folder of a running server, read-only, and
+/// leaves that server running.
+#[test]
+fn preview_copies_a_folder_whose_server_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("source");
+    demo_db(home.path(), &source, "llmtodo.db");
+    let cli = |args: &[&str]| {
+        Command::new(CLI)
+            .args(args)
+            .current_dir(&source)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("LLMTODO_NO_GITHUB", "1")
+            .env("LLMTODO_DATA_DIR", &source)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        cli(&["--json", "--no-input", "team", "list"])
+            .status
+            .success()
+    );
+    let running = lock_holders(&source);
+    assert_ne!(running, "", "no server runs on the source");
+    let (_, teams) = preview_teams(home.path(), &source);
+    assert!(teams.contains("DEMO"), "{teams}");
+    assert_eq!(lock_holders(&source), running, "the source's server stays");
+    cli(&["server", "stop"]);
 }
 
 /// LLM-658: a source folder with no database fails the preview, instead of
