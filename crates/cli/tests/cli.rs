@@ -1773,3 +1773,62 @@ async fn unknown_fields_warn() {
     );
     t.stop().await;
 }
+
+/// Text that is not UTF-8 is bad input, not an internal error (LLM-853).
+#[tokio::test(flavor = "multi_thread")]
+async fn non_utf8_text_is_a_bad_request() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["--json", "issue", "create", "--title", "A"]);
+    let bytes = vec![b'a', 0xff, 0xfe, b'b'];
+
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "--json",
+                "issue",
+                "update",
+                "LLM-1",
+                "--description-file",
+                "-",
+            ],
+        )
+        .write_stdin(bytes.clone())
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["code"], "bad_request");
+    assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
+
+    let file = t.dir.path().join("bin.md");
+    std::fs::write(&file, &bytes).unwrap();
+    let path = file.to_str().unwrap();
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "--json",
+                "issue",
+                "update",
+                "LLM-1",
+                "--description-file",
+                path,
+            ],
+        )
+        .output()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{body}");
+    assert_eq!(body["error"]["code"], "bad_request");
+    assert_eq!(
+        body["error"]["message"],
+        format!("{path} is not valid UTF-8 text")
+    );
+
+    // Nothing changed.
+    let v = t.json("s1", &["--json", "issue", "view", "LLM-1"]);
+    assert_eq!(v["description_version"], 1);
+    t.stop().await;
+}

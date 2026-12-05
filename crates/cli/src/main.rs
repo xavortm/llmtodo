@@ -335,20 +335,26 @@ impl App {
     }
 }
 
+/// Text that is not UTF-8 is bad input, so it is a usage error that names
+/// where it came from (LLM-853).
+fn utf8(bytes: Vec<u8>, from: &str) -> CliResult<String> {
+    String::from_utf8(bytes).map_err(|_| CliError::Usage(format!("{from} is not valid UTF-8 text")))
+}
+
 /// Reads text from a flag, or from a file, or from stdin when the file is `-`.
 pub fn read_text(inline: Option<String>, file: Option<PathBuf>) -> CliResult<Option<String>> {
     match (inline, file) {
         (Some(_), Some(_)) => Err(CliError::Usage("pass the text or a file, not both".into())),
         (Some(t), None) => Ok(Some(t)),
         (None, Some(f)) if f.as_os_str() == "-" => {
-            let mut s = String::new();
-            std::io::stdin().read_to_string(&mut s)?;
-            Ok(Some(s))
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes)?;
+            utf8(bytes, "stdin").map(Some)
         }
         (None, Some(f)) => {
-            Ok(Some(std::fs::read_to_string(&f).map_err(|e| {
-                CliError::Usage(format!("cannot read {}: {e}", f.display()))
-            })?))
+            let bytes = std::fs::read(&f)
+                .map_err(|e| CliError::Usage(format!("cannot read {}: {e}", f.display())))?;
+            utf8(bytes, &f.display().to_string()).map(Some)
         }
         (None, None) => Ok(None),
     }
