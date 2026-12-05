@@ -137,10 +137,12 @@ pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
             }
         }
         ServerCmd::Status => {
-            let info = llmtodo_client::read_server_info(&app.data_dir);
+            // `find_server` first: it writes a lost `server.json` again
+            // when `server.lock` names the server (LLM-841).
             let health = llmtodo_client::find_server(&app.data_dir, &app.detected.identity.context)
                 .await
                 .map(|(_, h)| h);
+            let info = llmtodo_client::read_server_info(&app.data_dir);
             app.out.value(serde_json::json!({
                 "running": health.is_some(),
                 "data_dir": app.data_dir,

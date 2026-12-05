@@ -248,6 +248,11 @@ async fn a_lost_server_json_still_reaches_and_stops_the_server() {
     );
 
     std::fs::remove_file(dir.path().join("server.json")).unwrap();
+    let status = cli(dir.path(), &["server", "status"]).await;
+    assert_eq!(status["running"], true, "{status}");
+    assert_eq!(status["server"]["pid"], first["pid"], "{status}");
+
+    std::fs::remove_file(dir.path().join("server.json")).unwrap();
     let stopped = cli(dir.path(), &["server", "stop"]).await;
     assert_eq!(stopped["pid"], first["pid"], "{stopped}");
     // The server lets go of its lock once it has stopped.
