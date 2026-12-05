@@ -955,6 +955,86 @@ async fn review_set_answer_and_wait() {
     t.stop().await;
 }
 
+/// LLM-861: `--review` has one shape in `status create` and `status
+/// update`, and only a started status can be a review status.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_flag_needs_a_started_status() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    let statuses = t.json("s1", &["--json", "status", "list", "--team", "LLM"]);
+    let id_of = |name: &str| {
+        statuses
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let done = id_of("Done");
+    assert_eq!(t.code("s1", &["status", "update", &done, "--review"]), 6);
+    assert_eq!(
+        t.code("s1", &["status", "update", &done, "--review", "true"]),
+        6
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "status",
+                "create",
+                "LLM",
+                "Canceled review",
+                "--type",
+                "canceled",
+                "--review"
+            ],
+        ),
+        6
+    );
+    let v = t.json(
+        "s1",
+        &[
+            "status", "create", "LLM", "QA", "--type", "started", "--review", "false",
+        ],
+    );
+    assert_eq!(v["review"], false, "{v}");
+    let qa = v["id"].as_str().unwrap().to_string();
+    let v = t.json("s1", &["status", "update", &qa, "--review"]);
+    assert_eq!(v["review"], true, "{v}");
+    let v = t.json("s1", &["status", "update", &qa, "--review", "false"]);
+    assert_eq!(v["review"], false, "{v}");
+    t.json(
+        "s1",
+        &[
+            "status",
+            "update",
+            &id_of("In Review"),
+            "--review-role",
+            "agent",
+        ],
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "status",
+                "create",
+                "LLM",
+                "Agent Review 2",
+                "--type",
+                "started",
+                "--review-role",
+                "agent"
+            ],
+        ),
+        6
+    );
+    t.stop().await;
+}
+
 /// The reviewer agent's queue and verdicts (LLM-589): `queue` lists what
 /// waits on the reviewer with its git panel, `pass` hands the ticket to the
 /// owner, `request-changes` reads feedback from stdin, and an agent cannot
