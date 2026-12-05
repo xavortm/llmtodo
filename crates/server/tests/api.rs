@@ -2400,6 +2400,165 @@ async fn a_lagging_socket_hears_lagged_not_reload() {
     t.stop().await;
 }
 
+/// LLM-867: a damaged or foreign manifest no longer blocks sync for good.
+/// It is a validation error that names the file, status shows it as a
+/// warning, and `push --force` replaces it. An old primary whose lock was
+/// taken is warned in status.
+#[tokio::test]
+async fn sync_recovers_from_a_bad_manifest() {
+    if llmtodo_server::testing_postgres() {
+        return;
+    }
+    let shared = tempfile::tempdir().unwrap();
+    let folder = shared.path().display().to_string();
+    let manifest = shared.path().join("manifest.json");
+    let a = T::bare(Some("mac-a")).await;
+    let b = T::bare(Some("mac-b")).await;
+    a.ok(
+        &owner(),
+        "POST",
+        "/v1/teams",
+        json!({ "key": "ABC", "name": "Acme" }),
+    )
+    .await;
+    a.issue("Written on A", json!({})).await;
+    a.ok(
+        &owner(),
+        "PATCH",
+        "/v1/settings",
+        json!({ "sync_folder": folder }),
+    )
+    .await;
+
+    // Not valid JSON: push, pull and status name the file.
+    std::fs::write(&manifest, r#"{"generation":"x""#).unwrap();
+    let (code, v) = a.call(&owner(), "POST", "/v1/sync/push", json!({})).await;
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (422, Some("validation")),
+        "{v}"
+    );
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&manifest.display().to_string()),
+        "{message}"
+    );
+    assert!(message.contains("sync push --force"), "{message}");
+    let (_, v) = b
+        .call(
+            &owner(),
+            "POST",
+            "/v1/sync/pull",
+            json!({ "folder": folder, "take": true }),
+        )
+        .await;
+    assert_eq!(v["error"]["code"], "validation", "{v}");
+    let st = a.ok(&owner(), "GET", "/v1/sync/status", Value::Null).await;
+    assert!(st["remote"].is_null());
+    assert!(
+        st["warnings"][0].as_str().unwrap().contains("is not valid"),
+        "{st}"
+    );
+
+    // --force replaces it.
+    let r = a
+        .ok(&owner(), "POST", "/v1/sync/push", json!({ "force": true }))
+        .await;
+    assert_eq!(r["manifest"]["generation"], 1);
+
+    // A newer generation and schema from somewhere else: push refuses, and
+    // --force replaces it with this machine's copy, which B can pull.
+    std::fs::write(
+        &manifest,
+        r#"{"client_version":"9.9.9","db_bytes":1,"db_sha256":"00","generation":99,"owner_host":"mac-a","pushed_at":"2026-12-05T06:51:02Z","pushed_by":"mac-a","schema_version":999}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        a.err(&owner(), "POST", "/v1/sync/push", json!({})).await,
+        "conflict"
+    );
+    let r = a
+        .ok(&owner(), "POST", "/v1/sync/push", json!({ "force": true }))
+        .await;
+    assert_eq!(r["manifest"]["generation"], 100);
+    b.ok(
+        &owner(),
+        "POST",
+        "/v1/sync/pull",
+        json!({ "folder": folder, "take": true }),
+    )
+    .await;
+    let v = b.ok(&owner(), "GET", "/v1/issues/ABC-1", Value::Null).await;
+    assert_eq!(v["title"], "Written on A");
+
+    // After `push --release` no machine is the primary. A manifest with a
+    // generation out of range counts as damaged, and is still replaced, but
+    // not with --release: the lock must name the machine that replaced it.
+    let r = b
+        .ok(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder, "release": true }),
+        )
+        .await;
+    let released = r["manifest"]["generation"].as_i64().unwrap();
+    std::fs::write(
+        &manifest,
+        r#"{"client_version":"x","db_bytes":1,"generation":9223372036854775807,"owner_host":null,"pushed_at":"2026-12-05T06:51:02Z","pushed_by":"x","schema_version":1}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        b.err(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder })
+        )
+        .await,
+        "not_primary"
+    );
+    assert_eq!(
+        b.err(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder, "force": true, "release": true })
+        )
+        .await,
+        "validation"
+    );
+    let r = b
+        .ok(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder, "force": true }),
+        )
+        .await;
+    assert_eq!(r["manifest"]["generation"], released + 1);
+    assert_eq!(r["manifest"]["owner_host"], "mac-b");
+
+    // A is still the primary, but B took the lock: A's status says so.
+    let st = a.ok(&owner(), "GET", "/v1/sync/status", Value::Null).await;
+    assert_eq!(st["is_primary"], true);
+    let warning = st["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("mac-b took the sync lock"), "{st}");
+    // B, the new holder, has no warning.
+    b.ok(
+        &owner(),
+        "PATCH",
+        "/v1/settings",
+        json!({ "sync_folder": folder }),
+    )
+    .await;
+    let st = b.ok(&owner(), "GET", "/v1/sync/status", Value::Null).await;
+    assert!(st["remote"].is_object(), "{st}");
+    assert!(st.get("warnings").is_none(), "{st}");
+    a.stop().await;
+    b.stop().await;
+}
+
 #[tokio::test]
 async fn sync_handoff_between_two_machines() {
     // SQLite only: laptop handoff is SQLite only.
@@ -6331,6 +6490,63 @@ async fn reads_store_no_actor_and_executors_are_checked() {
         v["wanted_executor"],
         json!({ "kind": "agent", "model": "opus" })
     );
+    t.stop().await;
+}
+
+/// A status filter by name folds case the same on SQLite and Postgres, so
+/// a name with a non-ASCII capital finds its issues (LLM-883).
+#[tokio::test(flavor = "multi_thread")]
+async fn status_filters_fold_non_ascii_case() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(
+        &o,
+        "POST",
+        "/v1/teams/ABC/statuses",
+        json!({ "name": "Écrit", "type": "started" }),
+    )
+    .await;
+    t.issue("A", json!({ "status": "Écrit" })).await;
+    t.issue("B", json!({})).await;
+    for name in ["Écrit", "écrit", "ÉCRIT", " écrit "] {
+        let v = t
+            .ok(
+                &o,
+                "POST",
+                "/v1/issues/query",
+                json!({ "statuses": [name] }),
+            )
+            .await;
+        assert_eq!(v["items"].as_array().unwrap().len(), 1, "{name}: {v}");
+    }
+    // A saved view whose status is gone matches nothing, as before.
+    t.ok(
+        &o,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Gone", "query": { "statuses": ["Écrit"] } }),
+    )
+    .await;
+    let id = t.ok(&o, "GET", "/v1/teams/ABC", json!(null)).await["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Écrit")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/statuses/{id}"),
+        json!({ "name": "Done-ish" }),
+    )
+    .await;
+    let v = t
+        .ok(&o, "POST", "/v1/issues/query", json!({ "view": "Gone" }))
+        .await;
+    assert_eq!(v["items"].as_array().unwrap().len(), 0, "{v}");
     t.stop().await;
 }
 

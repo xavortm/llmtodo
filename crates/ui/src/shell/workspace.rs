@@ -3915,8 +3915,26 @@ impl Workspace {
             let key = self.store.read(cx).get(issue).map(|i| i.key.clone());
             let key = key.as_deref().unwrap_or("the issue");
             self.show_message(format!("Could not answer {key} {id}: {e}"), cx);
+            self.answers.update(cx, |a, cx| {
+                a.set_error(issue, number, format!("Could not answer: {e}").into(), cx)
+            });
             return;
         }
+        // The question as asked, before the answer takes it off the list.
+        let asked = self
+            .store
+            .read(cx)
+            .open_questions_of(issue)
+            .iter()
+            .find(|q| q.number == number)
+            .map(|q| q.text.clone());
+        // Typed text, not a picked option, comes back to the field if the
+        // server refuses it (LLM-881).
+        let typed = self
+            .answers
+            .read(cx)
+            .get(issue, number)
+            .is_some_and(|i| i.read(cx).value().trim() == answer);
         let has_text = self
             .store
             .read(cx)
@@ -3961,8 +3979,11 @@ impl Workspace {
         };
         match result {
             Ok(message) => {
-                self.answers
-                    .update(cx, |a, cx| a.clear(issue, number, window, cx));
+                // A picked option leaves a draft in the field alone.
+                if typed {
+                    self.answers
+                        .update(cx, |a, cx| a.clear(issue, number, window, cx));
+                }
                 if self.answers.read(cx).focused(window, cx) {
                     if self.inbox_shown(cx) {
                         self.inbox
@@ -3973,6 +3994,18 @@ impl Workspace {
                 }
                 self.message = message.clone().into();
                 self.offer_answer_undo(issue, number, message, cx);
+                if self.backend.is_some()
+                    && let Some((key, version)) = self
+                        .store
+                        .read(cx)
+                        .get(issue)
+                        .map(|i| (i.key.clone(), i.version))
+                {
+                    let typed = typed.then(|| answer.clone());
+                    self.answers.update(cx, |a, _| {
+                        a.sending(key, issue, number, typed, version, asked)
+                    });
+                }
                 let update = llmtodo_client::types::UpdateIssue {
                     description: llmtodo_client::types::BodyChange {
                         patches: vec![llmtodo_core::Patch::AnswerQuestion { id, answer }],
@@ -3987,7 +4020,12 @@ impl Workspace {
                     cx,
                 );
             }
-            Err(message) => self.message = message.into(),
+            Err(message) => {
+                self.answers.update(cx, |a, cx| {
+                    a.set_error(issue, number, message.clone().into(), cx)
+                });
+                self.message = message.into();
+            }
         }
         cx.notify();
     }

@@ -21,6 +21,11 @@ use crate::store::backend;
 const DB_FILE: &str = "llmtodo.db.gz";
 const MANIFEST: &str = "manifest.json";
 
+/// The highest valid generation. A push a second for a thousand years
+/// stays below it; a larger one, or a negative one, comes from a damaged
+/// file, and such a manifest counts as not valid.
+const MAX_GENERATION: i64 = 1 << 40;
+
 async fn folder(st: &AppState, over: Option<&str>) -> ApiResult<PathBuf> {
     let f = match over.filter(|f| !f.trim().is_empty()) {
         Some(f) => f.to_string(),
@@ -50,15 +55,35 @@ fn expand_home(p: &str) -> PathBuf {
     }
 }
 
+/// Reads the folder's manifest. One that is not valid, such as a damaged
+/// file or a cloud conflict copy, is a validation error that names the file
+/// and the way out (LLM-867).
 fn read_manifest(folder: &Path) -> ApiResult<Option<SyncManifest>> {
-    match std::fs::read(folder.join(MANIFEST)) {
-        Ok(raw) => {
-            Ok(Some(serde_json::from_slice(&raw).map_err(|e| {
-                ApiError::internal(format!("bad sync manifest: {e}"))
-            })?))
-        }
+    let path = folder.join(MANIFEST);
+    match std::fs::read(&path) {
+        Ok(raw) => Ok(Some(
+            serde_json::from_slice::<SyncManifest>(&raw)
+                .map_err(|e| e.to_string())
+                .and_then(|m| {
+                    if (0..=MAX_GENERATION).contains(&m.generation) {
+                        Ok(m)
+                    } else {
+                        Err(format!("generation {} is out of range", m.generation))
+                    }
+                })
+                .map_err(|e| {
+            ApiError::validation(format!(
+                "the sync manifest {} is not valid ({e}); if the sync folder is not still syncing it, run `llmtodo sync push --force` on the machine with the newest data to replace it",
+                path.display()
+            ))
+            .with_details(json!({ "path": path.display().to_string() }))
+        })?,
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(ApiError::internal(format!("read sync manifest: {e}"))),
+        Err(e) => Err(ApiError::internal(format!(
+            "read the sync manifest {}: {e}",
+            path.display()
+        ))),
     }
 }
 
@@ -72,7 +97,7 @@ async fn read_manifest_bounded(folder: PathBuf) -> ApiResult<Option<SyncManifest
     let read = tokio::task::spawn_blocking(move || read_manifest(&folder));
     match tokio::time::timeout(MANIFEST_TIMEOUT, read).await {
         Ok(Ok(found)) => found,
-        Ok(Err(e)) => Err(ApiError::internal(format!("read sync manifest: {e}"))),
+        Ok(Err(e)) => Err(ApiError::internal(format!("read the sync manifest: {e}"))),
         Err(_) => Err(ApiError::internal(format!(
             "reading the sync manifest took over {} seconds",
             MANIFEST_TIMEOUT.as_secs()
@@ -241,18 +266,63 @@ fn only_sqlite(st: &AppState) -> ApiResult<()> {
 pub async fn status(st: &AppState) -> ApiResult<SyncStatus> {
     only_sqlite(st)?;
     let f = folder(st, None).await.ok();
+    let mut warnings = Vec::new();
+    // A manifest that cannot be read shows as a warning, so status still
+    // answers and names the way out.
     let remote = match &f {
-        Some(f) => read_manifest_bounded(f.clone()).await?,
+        Some(f) => match read_manifest_bounded(f.clone()).await {
+            Ok(r) => r,
+            Err(e) if e.code == ErrorCode::Validation => {
+                warnings.push(e.message);
+                None
+            }
+            Err(e) => return Err(e),
+        },
         None => None,
     };
+    let local_generation = local_generation(st).await?;
+    let is_primary = st.primary();
+    if let Some(w) = remote
+        .as_ref()
+        .and_then(|r| stranded_writes(r, &st.host, is_primary, local_generation))
+    {
+        warnings.push(w);
+    }
     Ok(SyncStatus {
         host: st.host.clone(),
         folder: f.map(|f| f.display().to_string()),
-        is_primary: st.primary(),
-        local_generation: local_generation(st).await?,
+        is_primary,
+        local_generation,
         unpushed_writes: dirty(st).await?,
         remote,
+        warnings,
     })
+}
+
+/// A warning for a primary whose writes can no longer be pushed: another
+/// machine took the lock, or pushed a newer generation (LLM-867).
+fn stranded_writes(
+    remote: &SyncManifest,
+    host: &str,
+    is_primary: bool,
+    local_generation: i64,
+) -> Option<String> {
+    // A machine that never pushed or pulled is the primary by default:
+    // it has nothing stranded, and the folder's copy is the one to pull.
+    if !is_primary || local_generation == 0 {
+        return None;
+    }
+    let what = match remote.owner_host.as_deref() {
+        Some(owner) if owner != host => format!("{owner} took the sync lock"),
+        _ if remote.generation > local_generation => format!(
+            "{} pushed generation {}, newer than this machine's {local_generation}",
+            remote.pushed_by, remote.generation
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "{what}, so writes made here cannot be pushed; run `llmtodo sync pull --take --force` to get that copy and drop them (a backup is written first)"
+    ))
 }
 
 pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> {
@@ -260,15 +330,30 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
     let f = folder(st, req.folder.as_deref()).await?;
     std::fs::create_dir_all(&f)
         .map_err(|e| ApiError::internal(format!("create {}: {e}", f.display())))?;
-    if !st.primary() {
+    // --force also works on a machine that released the lock, so a
+    // damaged manifest after `push --release` can still be replaced.
+    if !st.primary() && !req.force {
         return Err(ApiError::new(
             ErrorCode::NotPrimary,
             "this machine is not the primary; only the primary pushes",
         ));
     }
     let local_gen = local_generation(st).await?;
-    let remote = read_manifest(&f)?;
-    if let Some(r) = &remote {
+    // With --force, a manifest that cannot be read is replaced.
+    let remote = match read_manifest(&f) {
+        // The damaged file's generation is lost, so another machine may
+        // hold a higher one. Keeping the lock here makes its next push
+        // stop at the lock instead of replacing this copy.
+        Err(e) if req.force && e.code == ErrorCode::Validation && req.release => {
+            return Err(ApiError::validation(format!(
+                "{}. Without --release: the damaged file's generation is lost, so the lock must name this machine",
+                e.message
+            )));
+        }
+        Err(e) if req.force && e.code == ErrorCode::Validation => None,
+        r => r?,
+    };
+    if let Some(r) = remote.as_ref().filter(|_| !req.force) {
         if r.generation > local_gen {
             return Err(ApiError::conflict(format!(
                 "the sync folder holds generation {} from {}, newer than this machine's {local_gen}; pull first",
@@ -306,7 +391,9 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
         blocking(move || copy_missing(&from, &to).map_err(io_err("copy files"))).await?
     };
 
-    let generation = local_gen.max(remote.as_ref().map_or(0, |r| r.generation)) + 1;
+    let generation = local_gen
+        .max(remote.as_ref().map_or(0, |r| r.generation))
+        .saturating_add(1);
     let manifest = SyncManifest {
         owner_host: (!req.release).then(|| st.host.clone()),
         pushed_by: st.host.clone(),
@@ -320,7 +407,12 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
     write_atomic(&f.join(MANIFEST), &serde_json::to_vec_pretty(&manifest)?)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     set_state(st, generation, !req.release, Clear::IfStill(pushed_writes)).await?;
-    tracing::info!(generation, release = req.release, "sync push");
+    tracing::info!(
+        generation,
+        release = req.release,
+        force = req.force,
+        "sync push"
+    );
     Ok(SyncReport {
         manifest,
         backup: None,
