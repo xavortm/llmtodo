@@ -67,13 +67,26 @@ pub async fn run(app: &App, cmd: ServerCmd) -> CliResult {
             })
             .await
             .map_err(|e| {
-                match e.downcast_ref::<llmtodo_server::db::Unreachable>() {
-                    Some(u) => CliError::Client(llmtodo_client::ClientError::database_unreachable(
+                if let Some(u) = e.downcast_ref::<llmtodo_server::db::Unreachable>() {
+                    return CliError::Client(llmtodo_client::ClientError::database_unreachable(
                         Some(&u.host),
                         &u.reason,
-                    )),
-                    None => e.into(),
+                    ));
                 }
+                // A client that started this server reads the code from the
+                // log and waits for the other server (LLM-842).
+                if e.is::<llmtodo_server::AlreadyRunning>() {
+                    let code = llmtodo_api_types::ErrorCode::Conflict;
+                    return CliError::Client(llmtodo_client::ClientError::Api {
+                        status: code.http_status(),
+                        detail: llmtodo_api_types::ErrorDetail {
+                            code,
+                            message: e.to_string(),
+                            details: serde_json::Value::Null,
+                        },
+                    });
+                }
+                e.into()
             })?;
         }
         ServerCmd::Stop => {

@@ -279,8 +279,47 @@ fn options(path: &Path) -> SqliteConnectOptions {
 }
 
 /// Opens the pool and runs pending migrations. A backup is written before any
-/// migration of an existing database.
+/// migration of an existing database. A file that is not a SQLite database
+/// fails with the newest backup named in the error (LLM-842).
 pub async fn open(data_dir: &Path) -> anyhow::Result<Pool> {
+    open_sqlite(data_dir)
+        .await
+        .map_err(|e| explain_damaged(e, data_dir))
+}
+
+/// SQLite's result codes for a file that is not a database (26) or whose
+/// pages are damaged (11).
+const SQLITE_NOTADB: &str = "26";
+const SQLITE_CORRUPT: &str = "11";
+
+/// Adds what to do to an error about a damaged database file: name the
+/// newest backup, or say that there is none.
+fn explain_damaged(e: anyhow::Error, data_dir: &Path) -> anyhow::Error {
+    let damaged = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|d| d.code())
+            .is_some_and(|c| c == SQLITE_NOTADB || c == SQLITE_CORRUPT)
+    });
+    if !damaged {
+        return e;
+    }
+    let path = db_path(data_dir);
+    let advice = match newest_backup(data_dir) {
+        Some(b) => format!(
+            "move it aside and copy the newest backup, {}, in its place",
+            b.display()
+        ),
+        None => format!("no backup exists in {}", data_dir.join("backups").display()),
+    };
+    e.context(format!(
+        "{} is damaged or not a SQLite database; {advice}",
+        path.display()
+    ))
+}
+
+async fn open_sqlite(data_dir: &Path) -> anyhow::Result<Pool> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("create data folder {}", data_dir.display()))?;
     let path = db_path(data_dir);
@@ -509,6 +548,22 @@ fn trim_backups(dir: &Path, reason: &str) -> anyhow::Result<()> {
         std::fs::remove_file(&old).ok();
     }
     Ok(())
+}
+
+/// The newest whole backup of any kind, by its modified time, or None when
+/// there is none.
+pub fn newest_backup(data_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(data_dir.join("backups"))
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("llmtodo-") && name.ends_with(".db")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, p)| p)
 }
 
 /// The newest daily backup's age, or None when there is none.

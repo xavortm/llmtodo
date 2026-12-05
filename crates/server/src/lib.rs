@@ -314,6 +314,15 @@ pub async fn start(config: Config) -> anyhow::Result<Running> {
     })
 }
 
+/// Another server holds the data folder's lock. `llmtodo server run` reports
+/// it with the code `conflict`, so a client that started this server keeps
+/// waiting for the other one instead of failing (LLM-842).
+#[derive(Debug, thiserror::Error)]
+#[error("another llmtodo server already runs on {}; see {}", .data_dir.display(), server_json_path(.data_dir).display())]
+pub struct AlreadyRunning {
+    pub data_dir: PathBuf,
+}
+
 /// Takes the server lock, or fails at once when another server holds it.
 /// It never waits: `db migrate` and `db use` count on a server started
 /// during their copy giving up right away (LLM-477). Any other error is
@@ -321,11 +330,10 @@ pub async fn start(config: Config) -> anyhow::Result<Running> {
 fn take_lock(lock: &File, lock_path: &Path, data_dir: &Path) -> anyhow::Result<()> {
     match lock.try_lock() {
         Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "another llmtodo server already runs on {}; see {}",
-            data_dir.display(),
-            server_json_path(data_dir).display()
-        ),
+        Err(std::fs::TryLockError::WouldBlock) => Err(AlreadyRunning {
+            data_dir: data_dir.to_path_buf(),
+        }
+        .into()),
         Err(std::fs::TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("lock {}", lock_path.display()))
         }

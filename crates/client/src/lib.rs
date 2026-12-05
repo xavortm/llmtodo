@@ -913,7 +913,10 @@ impl Connect {
         };
         let log = self.data_dir.join("server-stderr.log");
         let log_start = std::fs::metadata(&log).map_or(0, |m| m.len());
-        spawn_server(bin, &self.data_dir)?;
+        let spawned = spawn_server(bin, &self.data_dir)?;
+        // Set when the started server stopped because another one holds the
+        // data folder: that one should answer soon.
+        let mut lost_lock: Option<ErrorDetail> = None;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             if let Some((c, _)) = find_server(&self.data_dir, &self.context).await {
@@ -924,30 +927,67 @@ impl Connect {
             if let Some(e) = database_failure(&log, log_start) {
                 return Err(e);
             }
+            if lost_lock.is_some() {
+                continue;
+            }
+            // A server that cannot start exits at once, and prints its error
+            // as the last line of its log (LLM-842).
+            // No status means it still runs, or the reaper could not wait
+            // on it: either way, keep waiting for an answer.
+            let Ok(status) = spawned.exited.try_recv() else {
+                continue;
+            };
+            match logged_error(&log, log_start) {
+                Some(detail) if detail.code == ErrorCode::Conflict => lost_lock = Some(detail),
+                Some(detail) => {
+                    return Err(ClientError::Unreachable(format!(
+                        "the server stopped at start: {}",
+                        detail.message
+                    )));
+                }
+                None => {
+                    return Err(ClientError::Unreachable(format!(
+                        "the server stopped at start with {status}; see {}",
+                        log.display()
+                    )));
+                }
+            }
         }
-        Err(ClientError::Unreachable(format!(
-            "started the server, but it did not answer within 5 seconds; see {}",
-            log.display()
-        )))
+        Err(ClientError::Unreachable(match lost_lock {
+            Some(detail) => format!("{}, but it did not answer within 5 seconds", detail.message),
+            None => format!(
+                "started the server, but it did not answer within 5 seconds; see {}",
+                log.display()
+            ),
+        }))
     }
 }
 
-/// The lost-database error that a server started by this client printed
-/// to its log after byte `from`, if any. The server prints errors as JSON
-/// bodies, because its stdout is not a terminal.
-fn database_failure(log: &Path, from: u64) -> Option<ClientError> {
+/// The last error that a server started by this client printed to its log
+/// after byte `from`, if any. The server prints errors as JSON bodies,
+/// because its stdout is not a terminal.
+fn logged_error(log: &Path, from: u64) -> Option<ErrorDetail> {
     use std::io::{Read as _, Seek as _};
     let mut file = std::fs::File::open(log).ok()?;
     file.seek(std::io::SeekFrom::Start(from)).ok()?;
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
     text.lines().rev().find_map(|line| {
-        let body: ErrorBody = serde_json::from_str(line.trim()).ok()?;
-        (body.error.code == ErrorCode::DatabaseUnreachable).then(|| ClientError::Api {
-            status: ErrorCode::DatabaseUnreachable.http_status(),
-            detail: body.error,
-        })
+        serde_json::from_str::<ErrorBody>(line.trim())
+            .ok()
+            .map(|b| b.error)
     })
+}
+
+/// The lost-database error that a server started by this client printed
+/// to its log after byte `from`, if any.
+fn database_failure(log: &Path, from: u64) -> Option<ClientError> {
+    logged_error(log, from)
+        .filter(|d| d.code == ErrorCode::DatabaseUnreachable)
+        .map(|detail| ClientError::Api {
+            status: ErrorCode::DatabaseUnreachable.http_status(),
+            detail,
+        })
 }
 
 /// Returns a client for the server named in `server.json`, and its health,
@@ -988,10 +1028,18 @@ fn is_default_data_dir(dir: &Path) -> bool {
     same_dir(dir, &data_dir::standard_data_dir_in(Path::new(&home)))
 }
 
-/// Starts `<bin> server run` for `data_dir` and returns its process ID. A
-/// detached thread waits on it, so a server that exits does not stay a
-/// zombie until the caller quits.
-fn spawn_server(bin: &Path, data_dir: &Path) -> Result<u32> {
+/// A server process that this client started.
+struct Spawned {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pid: u32,
+    /// Gets the exit status once the process ends.
+    exited: std::sync::mpsc::Receiver<std::process::ExitStatus>,
+}
+
+/// Starts `<bin> server run` for `data_dir`. A detached thread waits on
+/// it, so a server that exits does not stay a zombie until the caller
+/// quits, and the caller learns that it exited.
+fn spawn_server(bin: &Path, data_dir: &Path) -> Result<Spawned> {
     std::fs::create_dir_all(data_dir).map_err(|e| ClientError::Other(e.to_string()))?;
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -1020,12 +1068,15 @@ fn spawn_server(bin: &Path, data_dir: &Path) -> Result<u32> {
         .spawn()
         .map_err(|e| ClientError::Unreachable(format!("could not start {}: {e}", bin.display())))?;
     let pid = child.id();
+    let (tx, exited) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("llmtodo-server-reaper".into())
         .spawn(move || {
-            let _ = child.wait();
+            if let Ok(status) = child.wait() {
+                let _ = tx.send(status);
+            }
         });
-    Ok(pid)
+    Ok(Spawned { pid, exited })
 }
 
 /// A response body read straight into `T`, in one pass. An empty body
@@ -1071,7 +1122,14 @@ mod tests {
     fn a_started_server_that_exits_is_reaped() {
         let dir = tempfile::tempdir().unwrap();
         // `true server run` exits at once, like a server that fails to start.
-        let pid = spawn_server(Path::new("/usr/bin/true"), dir.path()).unwrap();
+        let spawned = spawn_server(Path::new("/usr/bin/true"), dir.path()).unwrap();
+        let pid = spawned.pid;
+        // The caller learns that it exited (LLM-842).
+        let status = spawned
+            .exited
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no exit status");
+        assert!(status.success());
         let state = || {
             let out = std::process::Command::new("ps")
                 .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -1171,6 +1229,36 @@ mod tests {
         );
         let err = client.health().await.unwrap_err();
         assert_eq!(err.code(), ErrorCode::Unreachable, "{err}");
+    }
+
+    /// LLM-842: the last JSON error line after the start offset counts.
+    #[test]
+    fn the_last_error_in_the_log_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("server-stderr.log");
+        std::fs::write(
+            &log,
+            "{\"error\":{\"code\":\"internal\",\"message\":\"old\"}}\n",
+        )
+        .unwrap();
+        let start = std::fs::metadata(&log).unwrap().len();
+        assert!(logged_error(&log, start).is_none());
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            f,
+            "{{\"error\":{{\"code\":\"conflict\",\"message\":\"first\"}}}}"
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{{\"error\":{{\"code\":\"internal\",\"message\":\"last\"}}}}"
+        )
+        .unwrap();
+        writeln!(f, "2026-12-05 INFO not JSON").unwrap();
+        let e = logged_error(&log, start).unwrap();
+        assert_eq!((e.code, e.message.as_str()), (ErrorCode::Internal, "last"));
+        assert!(database_failure(&log, start).is_none());
     }
 
     #[test]
