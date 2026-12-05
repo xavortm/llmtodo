@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
-use crate::output::{hprintln, safe};
+use crate::output::{ehprintln, hprintln, safe};
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -78,6 +78,30 @@ pub enum DocCmd {
     },
 }
 
+/// Whether `r` is a document ID: a UUID, 36 hex digits and dashes.
+fn is_id(r: &str) -> bool {
+    r.len() == 36 && r.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// A bare slug, such as `spec`, is read in the default project from
+/// `.llmtodo.toml`, the one `doc create` uses, with a note on stderr
+/// (LLM-864). An ID or a `project/slug` stays as it is.
+fn doc_ref(app: &App, doc: String) -> String {
+    let r = doc.trim();
+    if r.contains('/') || is_id(r) {
+        return doc;
+    }
+    match app.project(None) {
+        Some(p) => {
+            ehprintln!(
+                "note: document {r} is read as {p}/{r}, in the default project from .llmtodo.toml; pass <project>/{r} for another project"
+            );
+            format!("{p}/{r}")
+        }
+        None => doc,
+    }
+}
+
 pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
     let c = app.client().await?;
     match cmd {
@@ -100,6 +124,7 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             "No documents.",
         ),
         DocCmd::View { doc } => {
+            let doc = doc_ref(app, doc);
             let d = c.document(&doc).await?;
             if app.out.json {
                 app.out.ser(&d);
@@ -148,6 +173,7 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             replace,
             with,
         } => {
+            let doc = doc_ref(app, doc);
             let mut patches = Vec::new();
             if let Some(section) = section {
                 let body = read_text(section_body, section_body_file)?.ok_or_else(|| {
@@ -178,17 +204,22 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             app.out.ser(&c.update_document(&doc, &u).await?)
         }
         DocCmd::Delete { doc } => {
+            let doc = doc_ref(app, doc);
             app.confirm(&format!("Move document {doc} to the trash?"))?;
             app.out.ser(&c.delete_document(&doc).await?)
         }
         DocCmd::History { doc, bodies } => {
+            let doc = doc_ref(app, doc);
             let q = HistoryQuery { bodies };
             app.out.ser(&c.document_history(&doc, &q).await?)
         }
-        DocCmd::Restore { doc, revision } => app.out.ser(
-            &c.restore_document(&doc, &RestoreRequest { revision })
-                .await?,
-        ),
+        DocCmd::Restore { doc, revision } => {
+            let doc = doc_ref(app, doc);
+            app.out.ser(
+                &c.restore_document(&doc, &RestoreRequest { revision })
+                    .await?,
+            )
+        }
     }
     Ok(())
 }

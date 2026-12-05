@@ -1773,3 +1773,63 @@ async fn unknown_fields_warn() {
     );
     t.stop().await;
 }
+
+/// A bare document slug resolves against the default project from
+/// `.llmtodo.toml`, as `doc create` uses it (LLM-864).
+#[tokio::test(flavor = "multi_thread")]
+async fn doc_slug_uses_the_default_project() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json(
+        "s1",
+        &[
+            "project", "create", "Alpha", "--slug", "alpha", "--team", "ABC",
+        ],
+    );
+    let run = |args: &[&str]| {
+        let out = t.cmd("s1", args).output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    std::fs::write(t.dir.path().join(".llmtodo.toml"), "project = \"alpha\"\n").unwrap();
+    let d = t.json("s1", &["doc", "create", "Spec", "--body", "x"]);
+    assert_eq!(d["slug"], "spec");
+    let id = d["id"].as_str().unwrap().to_string();
+
+    let (code, stdout, stderr) = run(&["--json", "doc", "view", "spec"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(&id), "{stdout}");
+    assert!(
+        stderr.contains("note: document spec is read as alpha/spec"),
+        "{stderr}"
+    );
+    let (code, _, stderr) = run(&["doc", "update", "spec", "--title", "Spec 2"]);
+    assert_eq!(code, 0, "{stderr}");
+    for args in [
+        &["--json", "doc", "history", "spec"][..],
+        &["--json", "doc", "view", "alpha/spec"][..],
+        &["--json", "doc", "view", &id][..],
+    ] {
+        let (code, _, stderr) = run(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+    }
+    // A full ref or an ID gets no note.
+    let (_, _, stderr) = run(&["--json", "doc", "view", "alpha/spec"]);
+    assert!(!stderr.contains("note:"), "{stderr}");
+    let (_, _, stderr) = run(&["--json", "doc", "view", &id]);
+    assert!(!stderr.contains("note:"), "{stderr}");
+
+    // The default project may be named by its name, as `doc create` allows.
+    std::fs::write(t.dir.path().join(".llmtodo.toml"), "project = \"Alpha\"\n").unwrap();
+    let (code, _, stderr) = run(&["--json", "doc", "view", "spec"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // With no default project a bare slug is still not found.
+    std::fs::remove_file(t.dir.path().join(".llmtodo.toml")).unwrap();
+    let (code, _, _) = run(&["--json", "doc", "view", "spec"]);
+    assert_eq!(code, 3);
+    t.stop().await;
+}
