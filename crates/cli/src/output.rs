@@ -30,30 +30,41 @@ macro_rules! ehprintln {
 pub(crate) use {ehprintln, hprintln};
 
 /// Escapes every control character, newlines included, so the text stays on
-/// one line: ESC prints as `\u{1b}` and a newline as `\n`.
+/// one line: ESC prints as `\u{1b}` and a newline as `\n`. Bidi overrides
+/// and line separators are escaped too. The result is for display only: a
+/// stored backslash is not escaped.
 pub fn safe(s: &str) -> Cow<'_, str> {
-    escape(s, |_| false)
+    escape(s, false)
 }
 
-/// Escapes every control character but newlines and tabs, for text that
-/// spans lines, such as a description.
+/// Escapes like [`safe`], but keeps newlines, tabs and the CR of a CRLF,
+/// for text that spans lines, such as a description.
 pub fn safe_text(s: &str) -> Cow<'_, str> {
-    escape(s, |c| c == '\n' || c == '\t')
+    escape(s, true)
 }
 
-fn escape(s: &str, keep: impl Fn(char) -> bool) -> Cow<'_, str> {
-    if !s.chars().any(|c| c.is_control() && !keep(c)) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        if c.is_control() && !keep(c) {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
+/// Characters a terminal acts on or that reorder or break the shown text.
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
+}
+
+fn escape(s: &str, multiline: bool) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        let kept_break = c == '\n' || c == '\t' || (c == '\r' && next == Some('\n'));
+        if !unsafe_char(c) || (multiline && kept_break) {
+            if let Some(o) = &mut out {
+                o.push(c);
+            }
+            continue;
         }
+        let o = out.get_or_insert_with(|| s[..i].to_string());
+        o.extend(c.escape_default());
     }
-    Cow::Owned(out)
+    out.map_or(Cow::Borrowed(s), Cow::Owned)
 }
 
 #[derive(Debug, Clone)]
@@ -293,7 +304,7 @@ impl Out {
                     a.kind,
                     a.title
                         .as_deref()
-                        .map(|t| format!("{t} — {}", a.url))
+                        .map(|t| format!("{} — {}", safe(t), a.url))
                         .unwrap_or_else(|| a.url.clone())
                 );
             }
@@ -458,5 +469,8 @@ mod tests {
         );
         assert_eq!(safe_text("one\n\ttwo\x1b\r"), "one\n\ttwo\\u{1b}\\r");
         assert_eq!(safe("é ✓ 日本"), "é ✓ 日本");
+        assert_eq!(safe_text("a\r\nb\rc"), "a\r\nb\\rc", "CRLF stays");
+        assert_eq!(safe("a\r\n"), "a\\r\\n");
+        assert_eq!(safe("x\u{202e}y\u{2028}"), "x\\u{202e}y\\u{2028}");
     }
 }

@@ -7,7 +7,7 @@ use clap::Subcommand;
 use llmtodo_api_types::*;
 use serde_json::{Value, json};
 
-use crate::output::hprintln;
+use crate::output::{hprintln, safe};
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -225,7 +225,7 @@ fn show(app: &App, r: &ReviewState) {
         app.out.ser(r);
         return;
     }
-    hprintln!("{} {} ({})", r.key, r.title, r.status);
+    hprintln!("{} {} ({})", r.key, safe(&r.title), r.status);
     match &r.section {
         None => hprintln!("No review section."),
         Some(s) => {

@@ -312,7 +312,7 @@ impl App {
                 "{question} Pass -y to confirm without a prompt."
             )));
         }
-        eprint!("{question} [y/N] ");
+        eprint!("{} [y/N] ", crate::output::safe(question));
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
-use crate::output::hprintln;
+use crate::output::{hprintln, safe};
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -98,7 +98,7 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
                     "{}/{}  {}  ·  version {}\n\n{}",
                     d.project,
                     d.slug,
-                    d.title,
+                    safe(&d.title),
                     d.version,
                     d.body.unwrap_or_default().trim_end()
                 );

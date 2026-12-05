@@ -57,7 +57,7 @@ struct FileConfig<'a> {
 
 /// Reads one line from the terminal, after a prompt on stderr.
 fn ask(question: &str) -> CliResult<String> {
-    eprint!("{question} ");
+    eprint!("{} ", crate::output::safe(question));
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
