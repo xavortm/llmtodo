@@ -1014,6 +1014,86 @@ async fn review_set_answer_and_wait() {
     t.stop().await;
 }
 
+/// LLM-861: `--review` has one shape in `status create` and `status
+/// update`, and only a started status can be a review status.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_flag_needs_a_started_status() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    let statuses = t.json("s1", &["--json", "status", "list", "--team", "LLM"]);
+    let id_of = |name: &str| {
+        statuses
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let done = id_of("Done");
+    assert_eq!(t.code("s1", &["status", "update", &done, "--review"]), 6);
+    assert_eq!(
+        t.code("s1", &["status", "update", &done, "--review", "true"]),
+        6
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "status",
+                "create",
+                "LLM",
+                "Canceled review",
+                "--type",
+                "canceled",
+                "--review"
+            ],
+        ),
+        6
+    );
+    let v = t.json(
+        "s1",
+        &[
+            "status", "create", "LLM", "QA", "--type", "started", "--review", "false",
+        ],
+    );
+    assert_eq!(v["review"], false, "{v}");
+    let qa = v["id"].as_str().unwrap().to_string();
+    let v = t.json("s1", &["status", "update", &qa, "--review"]);
+    assert_eq!(v["review"], true, "{v}");
+    let v = t.json("s1", &["status", "update", &qa, "--review", "false"]);
+    assert_eq!(v["review"], false, "{v}");
+    t.json(
+        "s1",
+        &[
+            "status",
+            "update",
+            &id_of("In Review"),
+            "--review-role",
+            "agent",
+        ],
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "status",
+                "create",
+                "LLM",
+                "Agent Review 2",
+                "--type",
+                "started",
+                "--review-role",
+                "agent"
+            ],
+        ),
+        6
+    );
+    t.stop().await;
+}
+
 /// The reviewer agent's queue and verdicts (LLM-589): `queue` lists what
 /// waits on the reviewer with its git panel, `pass` hands the ticket to the
 /// owner, `request-changes` reads feedback from stdin, and an agent cannot
@@ -1930,6 +2010,76 @@ async fn unknown_fields_warn() {
         !stderr.contains("--fields"),
         "an empty list has no fields: {stderr}"
     );
+    t.stop().await;
+}
+
+/// A bare document slug resolves against the default project from
+/// `.llmtodo.toml`, as `doc create` uses it (LLM-864).
+#[tokio::test(flavor = "multi_thread")]
+async fn doc_slug_uses_the_default_project() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json(
+        "s1",
+        &[
+            "project",
+            "create",
+            "Alpha Docs",
+            "--slug",
+            "alpha",
+            "--team",
+            "ABC",
+        ],
+    );
+    let run = |args: &[&str]| {
+        let out = t.cmd("s1", args).output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    std::fs::write(t.dir.path().join(".llmtodo.toml"), "project = \"alpha\"\n").unwrap();
+    let d = t.json("s1", &["doc", "create", "Spec", "--body", "x"]);
+    assert_eq!(d["slug"], "spec");
+    let id = d["id"].as_str().unwrap().to_string();
+
+    let (code, stdout, stderr) = run(&["--json", "doc", "view", "spec"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(&id), "{stdout}");
+    assert!(
+        stderr.contains("note: document spec is read as alpha/spec"),
+        "{stderr}"
+    );
+    let (code, _, stderr) = run(&["doc", "update", "spec", "--title", "Spec 2"]);
+    assert_eq!(code, 0, "{stderr}");
+    for args in [
+        &["--json", "doc", "history", "spec"][..],
+        &["--json", "doc", "view", "alpha/spec"][..],
+        &["--json", "doc", "view", &id][..],
+    ] {
+        let (code, _, stderr) = run(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+    }
+    // A full ref or an ID gets no note.
+    let (_, _, stderr) = run(&["--json", "doc", "view", "alpha/spec"]);
+    assert!(!stderr.contains("note:"), "{stderr}");
+    let (_, _, stderr) = run(&["--json", "doc", "view", &id]);
+    assert!(!stderr.contains("note:"), "{stderr}");
+
+    // The default project may be named by its name, as `doc create` allows.
+    std::fs::write(
+        t.dir.path().join(".llmtodo.toml"),
+        "project = \"Alpha Docs\"\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run(&["--json", "doc", "view", "spec"]);
+    assert_eq!(code, 0, "{stderr}");
+
+    // With no default project a bare slug is still not found.
+    std::fs::remove_file(t.dir.path().join(".llmtodo.toml")).unwrap();
+    let (code, _, _) = run(&["--json", "doc", "view", "spec"]);
+    assert_eq!(code, 3);
     t.stop().await;
 }
 

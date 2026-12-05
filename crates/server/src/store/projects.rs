@@ -36,29 +36,54 @@ pub fn slugify(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// Resolves a slug, ID or name. Trashed projects resolve too.
+/// Resolves a slug, ID or name: an ID match first, then a live project
+/// before a trashed one, then a slug before a name. Trashed projects resolve
+/// too, so one ref names the same project for reads and writes.
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
+    resolve_preferring(conn, r, false).await
+}
+
+/// Resolves a project to restore: a trashed one before a live one when a
+/// name matches both.
+pub async fn resolve_trashed(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
+    resolve_preferring(conn, r, true).await
+}
+
+async fn resolve_preferring(conn: &mut Conn, r: &str, trashed: bool) -> ApiResult<ProjectRow> {
     let r = r.trim();
     backend::query_as::<ProjectRow>(crate::sql!(
-        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY deleted_at IS NOT NULL, (id = ?) DESC LIMIT 1"
+        "SELECT {COLS} FROM projects WHERE id = ? OR slug = ? COLLATE NOCASE OR name = ? COLLATE NOCASE ORDER BY (id = ?) DESC, (CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END) = ? DESC, (slug = ? COLLATE NOCASE) DESC LIMIT 1"
     ))
     .bind(r)
     .bind(r)
     .bind(r)
+    .bind(r)
+    .bind(trashed)
     .bind(r)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(|| ApiError::not_found("project", r))
 }
 
+/// The trashed project that holds `slug`, if one does. A trashed project
+/// keeps its slug until it is restored (LLM-859).
+pub async fn trashed_with_slug(conn: &mut Conn, slug: &str) -> ApiResult<Option<ProjectRow>> {
+    Ok(backend::query_as::<ProjectRow>(crate::sql!(
+        "SELECT {COLS} FROM projects WHERE slug = ? COLLATE NOCASE AND deleted_at IS NOT NULL"
+    ))
+    .bind(slug)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
 /// The IDs of projects named by slug, ID or name, in the order of `refs`,
-/// in one statement. Picks as [`resolve`] does: a live project before a
-/// trashed one, and an ID match first. Fails on the first ref that names no
-/// project (LLM-651).
+/// in one statement. Picks as [`resolve`] does: an ID match first, then a
+/// live project before a trashed one, then a slug before a name. Fails on the first ref
+/// that names no project (LLM-651).
 pub async fn resolve_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<String>> {
     let trimmed: Vec<&str> = refs.iter().map(|r| r.trim()).collect();
-    let found: Vec<(String, String, Option<String>)> = backend::query_as(
-        "SELECT r.value, p.id, p.deleted_at FROM json_each(?) r JOIN projects p
+    let found: Vec<(String, String, String, Option<String>)> = backend::query_as(
+        "SELECT r.value, p.id, p.slug, p.deleted_at FROM json_each(?) r JOIN projects p
          ON p.id = r.value OR p.slug = r.value COLLATE NOCASE OR p.name = r.value COLLATE NOCASE",
     )
     .bind(serde_json::to_string(&trimmed)?)
@@ -69,19 +94,22 @@ pub async fn resolve_ids(conn: &mut Conn, refs: &[String]) -> ApiResult<Vec<Stri
         .map(|t| {
             found
                 .iter()
-                .filter(|(v, _, _)| v == t)
-                .min_by_key(|(v, id, deleted)| (deleted.is_some(), id != v))
-                .map(|(_, id, _)| id.clone())
+                .filter(|(v, _, _, _)| v == t)
+                .min_by_key(|(v, id, slug, deleted)| {
+                    (id != v, deleted.is_some(), !slug.eq_ignore_ascii_case(v))
+                })
+                .map(|(_, id, _, _)| id.clone())
                 .ok_or_else(|| ApiError::not_found("project", t))
         })
         .collect()
 }
 
-pub async fn rows(conn: &mut Conn, include_deleted: bool) -> ApiResult<Vec<ProjectRow>> {
+/// The live projects, or with `trashed` only the trash.
+pub async fn rows(conn: &mut Conn, trashed: bool) -> ApiResult<Vec<ProjectRow>> {
     Ok(backend::query_as::<ProjectRow>(crate::sql!(
-        "SELECT {COLS} FROM projects WHERE (? = 1 OR deleted_at IS NULL) ORDER BY position, name COLLATE NOCASE"
+        "SELECT {COLS} FROM projects WHERE (CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END) = ? ORDER BY position, name COLLATE NOCASE"
     ))
-    .bind(include_deleted)
+    .bind(trashed)
     .fetch_all(&mut *conn)
     .await?)
 }
@@ -331,6 +359,17 @@ pub async fn remove_team(c: &mut Conn, project_id: &str, team_id: String) -> Api
 
 pub async fn touch(c: &mut Conn, id: &str) -> ApiResult<()> {
     backend::query("UPDATE projects SET updated_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// Takes a project out of the trash and puts it after the live projects,
+/// as a new one goes.
+pub async fn untrash(c: &mut Conn, id: &str) -> ApiResult<()> {
+    backend::query("UPDATE projects SET deleted_at = NULL, updated_at = ?, position = (SELECT COALESCE(MAX(position), -1) + 1 FROM projects WHERE deleted_at IS NULL) WHERE id = ?")
         .bind(now())
         .bind(id)
         .execute(&mut *c)

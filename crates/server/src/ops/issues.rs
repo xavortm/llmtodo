@@ -895,6 +895,13 @@ async fn apply_project(
         None => None,
     };
     if new.as_ref().map(|p| &p.id) != row.project_id.as_ref() {
+        // A move into a trashed project is refused. Naming the project the
+        // issue already has is not a move (LLM-859).
+        if let Some(p) = &new
+            && !crate::offline::replaying()
+        {
+            super::projects::refuse_trashed(p)?;
+        }
         store::issues::set_project(
             w.c(),
             new.as_ref().map(|p| p.id.clone()),
@@ -934,6 +941,10 @@ async fn apply_milestone(w: &mut Write<'_>, row: &IssueRow, m: Option<&str>) -> 
         None => None,
     };
     if new.as_ref().map(|m| &m.id) != row.milestone_id.as_ref() {
+        // A milestone change in a trashed project is refused (LLM-859).
+        if let Some(p) = &row.project_id {
+            super::projects::live(w, p).await?;
+        }
         store::issues::set_milestone(w.c(), new.as_ref().map(|m| m.id.clone()), &row.id).await?;
         w.event(
             EntityType::Issue,
