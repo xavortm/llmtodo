@@ -159,7 +159,7 @@ fi
 code=$?
 
 cleanup
-if left=$(lock_holders "$tmp"); then
+if left=$(server_pids "$tmp") && [ -n "$left" ]; then
   echo "PREVIEW_LEFTOVER_SERVER=$left" >&2
 fi
 echo "PREVIEW_EXIT=$code"
