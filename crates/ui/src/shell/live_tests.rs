@@ -1380,6 +1380,7 @@ fn backend_says_when_this_machine_stops_being_the_primary() {
         .block_on(live.client(None).sync_push(&SyncPushRequest {
             release: true,
             folder: Some(folder.display().to_string()),
+            ..Default::default()
         }))
         .unwrap();
 

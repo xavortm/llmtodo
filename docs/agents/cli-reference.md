@@ -779,6 +779,7 @@ Show the local generation, unpushed writes and the remote manifest
 Copy the database to the sync folder
 
 - `--release` (one of: true, false): Clear the lock so another machine can pull. This machine becomes read-only until it pulls again
+- `--force` (one of: true, false): Replace the folder's copy and manifest even when the manifest is damaged, newer, or names another machine's lock. Asks first
 - `--folder <folder>`
 
 ### `llmtodo sync pull`
