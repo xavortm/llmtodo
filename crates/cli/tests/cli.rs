@@ -453,6 +453,38 @@ async fn upsert_section_cannot_break_out() {
     t.stop().await;
 }
 
+/// LLM-846: `review set` refuses blank or multi-line steps and checks at
+/// once, not at the later move to a review status.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_set_refuses_blank_items() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Work"]);
+    let set = |step: &str, check: &str| {
+        t.cmd(
+            "s1",
+            &[
+                "issue", "review", "set", "ABC-1", "--step", step, "--check", check,
+            ],
+        )
+        .output()
+        .unwrap()
+    };
+    let out = set("", "");
+    assert_eq!(out.status.code(), Some(6));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("step 1 is empty"), "{err}");
+    assert_eq!(set("Open it.", "  ").status.code(), Some(6));
+    assert_eq!(set("a\nb", "ok").status.code(), Some(6));
+    let v = t.json(
+        "s1",
+        &["issue", "view", "ABC-1", "--fields", "description_version"],
+    );
+    assert_eq!(v["description_version"], 1);
+    assert!(set("Open it.", "It opens.").status.success());
+    t.stop().await;
+}
+
 /// Every error prints the JSON error body with a code that matches the
 /// exit code, including errors that do not come from the server's handlers.
 #[tokio::test(flavor = "multi_thread")]
@@ -1572,6 +1604,43 @@ async fn preview_build_script() {
 
     git(&["commit", "-q", "--allow-empty", "-m", "after the build"]);
     assert_eq!(view()["preview_build"]["stale"], true);
+    t.stop().await;
+}
+
+/// NaN and infinity are refused as estimates and prices. JSON has no such
+/// numbers, so they used to reach the server as null and vanish (LLM-850).
+#[tokio::test(flavor = "multi_thread")]
+async fn non_finite_estimates_and_prices_are_refused() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "LLM", "llmtodo"]);
+    t.json("s1", &["issue", "create", "-t", "One"]);
+    for bad in ["NaN", "inf", "-inf", "1e400"] {
+        let cost = format!("--estimate-cost={bad}");
+        let price = format!("--model-price=x={bad},1");
+        for args in [
+            vec!["issue", "update", "LLM-1", &cost],
+            vec!["issue", "create", "-t", "Two", &cost],
+            vec!["settings", "set", &price],
+        ] {
+            let out = t.bare_cmd("s1", &args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"]["code"], "bad_request", "{err}");
+            assert!(
+                err["error"]["message"].as_str().unwrap().contains(bad),
+                "{err}"
+            );
+        }
+    }
+    // A finite input whose default cache price overflows.
+    let out = t
+        .bare_cmd("s1", &["settings", "set", "--model-price=x=1e308,1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // `cmd` gives new issues an estimate of $1.50.
+    let v = t.json("s1", &["issue", "view", "LLM-1"]);
+    assert_eq!(v["estimate_cost_usd"], 1.5, "the estimate is unchanged");
     t.stop().await;
 }
 

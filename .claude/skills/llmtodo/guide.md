@@ -135,7 +135,7 @@ llmtodo issue review set ABC-12 --step "Open the inbox." --step "Hover an option
 llmtodo issue update ABC-12 --status "User review" -w owner
 ```
 
-`review set` writes this section, or replaces it:
+`review set` writes this section, or replaces it. Each `--step` and `--check` is one line of text, and a blank or multi-line one fails with exit code 6:
 
 ```md
 +++ Review
