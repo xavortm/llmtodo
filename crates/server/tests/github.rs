@@ -137,6 +137,9 @@ async fn pull_requests_attach_and_move_issues() {
     )
     .await;
     call(&b, "POST", "/v1/issues/ABC-1/claim", json!({}), Some("s1")).await;
+    // LLM-856: the sync sees PR #4, which `--pr` attached, merged.
+    let pr4 = "https://github.com/o/r/pull/4";
+    call(&b, "PATCH", "/v1/issues/ABC-3", json!({ "pr": pr4 }), None).await;
 
     let api = Recorded {
         calls: AtomicU32::new(0),
@@ -170,7 +173,24 @@ async fn pull_requests_attach_and_move_issues() {
         three["status"]["name"], "Done",
         "a finished issue never moves"
     );
-    assert_eq!(three["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(three["attachments"].as_array().unwrap().len(), 2);
+    // A merged PR stays when `--pr` is cleared: it records the work.
+    call(
+        &b,
+        "PATCH",
+        "/v1/issues/ABC-3",
+        json!({ "pr": "none" }),
+        None,
+    )
+    .await;
+    let three = call(&b, "GET", "/v1/issues/ABC-3", Value::Null, None).await;
+    let urls: Vec<&str> = three["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["url"].as_str().unwrap())
+        .collect();
+    assert!(urls.contains(&pr4), "{urls:?}");
     let history = call(&b, "GET", "/v1/issues/ABC-2/history", Value::Null, None).await;
     let moved = history["activity"]
         .as_array()

@@ -35,7 +35,9 @@ fn comment(r: CommentRow, actors: &HashMap<String, Actor>) -> Option<Comment> {
     })
 }
 
-const C_SELECT: &str = "SELECT c.id, i.key AS issue_key, c.author_id, c.body, c.version, c.parent_id, c.created_at, c.updated_at FROM comments c JOIN issues i ON i.id = c.issue_id";
+/// A reply whose parent is deleted or on another issue reads as a top-level
+/// comment, as deleting a parent leaves it (LLM-858).
+const C_SELECT: &str = "SELECT c.id, i.key AS issue_key, c.author_id, c.body, c.version, p.id AS parent_id, c.created_at, c.updated_at FROM comments c JOIN issues i ON i.id = c.issue_id LEFT JOIN comments p ON p.id = c.parent_id AND p.issue_id = c.issue_id AND p.deleted_at IS NULL";
 
 pub async fn comments(
     conn: &mut Conn,
@@ -55,12 +57,9 @@ pub async fn comments(
 }
 
 pub async fn comment_by_id(conn: &mut Conn, id: &str) -> ApiResult<(String, Comment)> {
-    let issue_id: String =
-        backend::query_scalar("SELECT issue_id FROM comments WHERE id = ? AND deleted_at IS NULL")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| ApiError::not_found("comment", id))?;
+    let issue_id = live_issue_of(conn, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("comment", id))?;
     let actors = actors::all(conn).await?;
     let r = backend::query_as::<CommentRow>(crate::sql!("{C_SELECT} WHERE c.id = ?"))
         .bind(id)
@@ -100,6 +99,34 @@ pub async fn update_body(c: &mut Conn, body: &str, version: i64, id: &str) -> Ap
         .bind(version)
         .bind(now())
         .bind(id)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// The issue of a live comment, or None when it is deleted or missing.
+pub async fn live_issue_of(conn: &mut Conn, id: &str) -> ApiResult<Option<String>> {
+    Ok(
+        backend::query_scalar("SELECT issue_id FROM comments WHERE id = ? AND deleted_at IS NULL")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
+/// Whether a comment with this ID exists, deleted or not.
+pub async fn exists(conn: &mut Conn, id: &str) -> ApiResult<bool> {
+    let found: Option<String> = backend::query_scalar("SELECT id FROM comments WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(found.is_some())
+}
+
+/// Moves the replies of a comment to the top level.
+pub async fn detach_replies(c: &mut Conn, parent_id: &str) -> ApiResult<()> {
+    backend::query("UPDATE comments SET parent_id = NULL WHERE parent_id = ?")
+        .bind(parent_id)
         .execute(&mut *c)
         .await?;
     Ok(())
