@@ -243,6 +243,11 @@ pub fn clean_context(client: &mut ClientContext) {
     keep(&mut client.worktree, &|s| {
         absolute_path("worktree", s).is_ok()
     });
+    // The harness name goes into activity events: one short line.
+    if let Some(h) = &client.actor_override {
+        let clean = llmtodo_core::clean_line(h, llmtodo_core::MAX_ACTOR_PART);
+        client.actor_override = (!clean.is_empty()).then_some(clean);
+    }
     // The host is cleaned, never dropped: a worktree or preview build with
     // no host would look like a local folder to the app.
     if let Some(h) = &client.host
@@ -447,19 +452,23 @@ impl<'a> Write<'a> {
         old: Option<serde_json::Value>,
         new: Option<serde_json::Value>,
     ) -> ApiResult<()> {
+        // An event in an issue's log marks that issue, once; any other
+        // event marks its own entity, such as a label (LLM-855).
         if self.ctx.client.actor_override.is_some()
             && self.ctx.actor.kind == ActorKind::Human
             && field != ActivityField::ActorOverride
-            && !self
+        {
+            let mark = match issue_id {
+                Some(i) => (EntityType::Issue, i.to_string(), Some(i.to_string())),
+                None => (entity_type.clone(), entity_id.to_string(), None),
+            };
+            if !self
                 .overridden
                 .iter()
-                .any(|(t, id, _)| *t == entity_type && id == entity_id)
-        {
-            self.overridden.push((
-                entity_type.clone(),
-                entity_id.to_string(),
-                issue_id.map(str::to_string),
-            ));
+                .any(|(t, id, _)| *t == mark.0 && *id == mark.1)
+            {
+                self.overridden.push(mark);
+            }
         }
         self.pending.push(store::activity::NewEvent {
             id: crate::db::new_id(),

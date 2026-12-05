@@ -1156,6 +1156,32 @@ async fn only_the_owner_approves() {
         .collect();
     assert_eq!(marks.len(), 1, "{page}");
     assert_eq!(marks[0]["new"], "claude-code", "{page}");
+    // A relation changes two issues, and each gets one mark.
+    let other = t.issue(SECTION).await;
+    t.ok(
+        &overridden,
+        "POST",
+        &format!("/v1/issues/{other}/relations"),
+        json!({ "type": "blocks", "issue": k }),
+    )
+    .await;
+    for key in [&other, &k] {
+        let page = t
+            .ok(
+                &owner(),
+                "GET",
+                &format!("/v1/activity?issue={key}"),
+                json!(null),
+            )
+            .await;
+        let n = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["field"] == "actor_override")
+            .count();
+        assert_eq!(n, if key == &k { 2 } else { 1 }, "{key}: {page}");
+    }
     assert_eq!(marks[0]["actor"]["is_owner"], true, "{page}");
     t.stop().await;
 }
