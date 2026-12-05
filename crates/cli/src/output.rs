@@ -483,6 +483,7 @@ impl Out {
 
     fn filter(&self, v: Value) -> Value {
         let Some(fields) = &self.fields else { return v };
+        warn_unknown_fields(&v, fields);
         match v {
             Value::Array(items) => {
                 Value::Array(items.into_iter().map(|i| pick(i, fields)).collect())
@@ -515,6 +516,60 @@ pub fn wire<T: serde::Serialize>(v: &T) -> String {
 /// An optional cell: the text, or `-`.
 pub fn or_dash(v: Option<&str>) -> String {
     v.filter(|s| !s.is_empty()).unwrap_or("-").to_string()
+}
+
+/// The objects `--fields` picks from: the items of a list or a page, or the
+/// value itself.
+fn pickable(v: &Value) -> Vec<&Map<String, Value>> {
+    let items = match v {
+        Value::Array(items) => items.as_slice(),
+        Value::Object(o) if o.contains_key("items") && o.contains_key("next_cursor") => o
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice),
+        other => std::slice::from_ref(other),
+    };
+    items.iter().filter_map(Value::as_object).collect()
+}
+
+/// Whether `path`, such as `status.name`, names a field of `o`. A path that
+/// goes on past a value that is not an object counts, as [`pick`] keeps it.
+fn has_path(o: &Map<String, Value>, path: &str) -> bool {
+    let (first, rest) = path.split_once('.').unwrap_or((path, ""));
+    match o.get(first) {
+        None => false,
+        Some(Value::Object(child)) if !rest.is_empty() => has_path(child, rest),
+        Some(_) => true,
+    }
+}
+
+/// Warns on stderr about each `--fields` name that no item has, so a typo
+/// does not pass as an empty answer (LLM-852). An empty list says nothing,
+/// since it has no fields to check.
+fn warn_unknown_fields(v: &Value, fields: &[String]) {
+    let objects = pickable(v);
+    if objects.is_empty() {
+        return;
+    }
+    let unknown: Vec<&str> = fields
+        .iter()
+        .filter(|f| !objects.iter().any(|o| has_path(o, f)))
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return;
+    }
+    let mut known: Vec<&str> = objects
+        .iter()
+        .flat_map(|o| o.keys().map(String::as_str))
+        .collect();
+    known.sort_unstable();
+    known.dedup();
+    ehprintln!(
+        "warning: --fields names no field of this output: {}. Its fields: {}",
+        unknown.join(", "),
+        known.join(", ")
+    );
 }
 
 /// Keeps only the named fields. `status.name` keeps a nested field.
@@ -591,6 +646,23 @@ mod tests {
             pick(v, &f),
             json!({ "key": "ABC-1", "status": { "name": "Todo" } })
         );
+    }
+
+    #[test]
+    fn finds_nested_and_missing_paths() {
+        let v = json!({ "key": "ABC-1", "status": { "name": "Todo" }, "labels": ["x"] });
+        let o = v.as_object().unwrap();
+        assert!(has_path(o, "key"));
+        assert!(has_path(o, "status.name"));
+        assert!(!has_path(o, "status.nope"));
+        assert!(!has_path(o, "version"));
+        assert!(
+            has_path(o, "labels.name"),
+            "pick keeps a non-object as it is"
+        );
+        let page = json!({ "items": [{ "a": 1 }, { "b": 2 }], "next_cursor": null });
+        assert_eq!(pickable(&page).len(), 2);
+        assert!(pickable(&json!([])).is_empty());
     }
 
     #[test]
