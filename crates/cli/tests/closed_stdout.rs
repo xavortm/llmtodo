@@ -1,5 +1,6 @@
 //! A reader that closes stdout early, as `| head` does, ends the run quietly
 //! with exit code 0 (LLM-839). `println!` used to panic with exit code 101.
+//! A closed stderr keeps the command's own exit code.
 
 use std::process::{Command, Output};
 
@@ -23,6 +24,25 @@ fn run_with_closed_stdout(dir: &std::path::Path, args: &[&str]) -> Output {
         .stdout(writer)
         .output()
         .unwrap()
+}
+
+#[test]
+fn closed_stderr_keeps_the_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    // A missing argument fails with exit code 2 and an error on stderr.
+    let out = Command::cargo_bin("llmtodo")
+        .unwrap()
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("LLMTODO_DATA_DIR", dir.path())
+        .current_dir(dir.path())
+        .args(["--json", "issue", "view"])
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }
 
 fn assert_quiet(out: &Output, args: &[&str]) {

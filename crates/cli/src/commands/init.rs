@@ -11,6 +11,7 @@ use serde_json::json;
 
 use crate::commands::skill;
 use crate::context::{RepoConfig, git_root};
+use crate::output::{err, errln};
 use crate::{App, CliError, CliResult};
 use llmtodo_client::git::main_checkout_root;
 
@@ -56,7 +57,7 @@ struct FileConfig<'a> {
 
 /// Reads one line from the terminal, after a prompt on stderr.
 fn ask(question: &str) -> CliResult<String> {
-    eprint!("{question} ");
+    err!("{question} ");
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -70,9 +71,9 @@ fn yes(question: &str) -> CliResult<bool> {
 
 /// A choice from a numbered list, or free text. Empty means `default`.
 fn pick(title: &str, items: &[String], default: Option<&str>) -> CliResult<Option<String>> {
-    eprintln!("{title}");
+    errln!("{title}");
     for (i, item) in items.iter().enumerate() {
-        eprintln!("  {}. {item}", i + 1);
+        errln!("  {}. {item}", i + 1);
     }
     let hint = match default {
         Some(d) => format!("Number or new value [{d}]:"),
@@ -326,7 +327,7 @@ fn install_skill(a: &InitArgs) -> CliResult<serde_json::Value> {
     let dir: PathBuf = skill::skill_dir()?;
     let report = skill::install(&dir, false)?;
     if report.kept() > 0 {
-        eprintln!(
+        errln!(
             "note: {}. Run `llmtodo skill install --force`.",
             report.kept_message()
         );

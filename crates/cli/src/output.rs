@@ -5,31 +5,52 @@ use std::io::IsTerminal;
 use llmtodo_api_types::{DepNode, Issue, IssueDetail, RelationSource, format_active_time};
 use serde_json::{Map, Value};
 
+/// Whether errors print as JSON bodies. `main` sets it once the flags are
+/// read, so a failed stdout write can report its error in the same shape.
+static JSON_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the shape of the error that [`write_stdout`] prints.
+pub fn set_json_errors(json: bool) {
+    JSON_ERRORS.store(json, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Writes to stdout. Every stdout write of the CLI goes through here, by
 /// [`outln!`] and [`out!`] (LLM-839), and clippy refuses `println!`.
 ///
 /// `println!` panics when the reader closed the pipe early, as `| head`
 /// does. Here a closed pipe ends the run quietly with exit code 0: the
-/// reader took what it wanted. Any other write error ends the run with
-/// exit code 1 and a message on stderr.
+/// reader took what it wanted. Any other write error, such as a full disk,
+/// ends the run with exit code 1 and the error on stderr.
 pub fn write_stdout(bytes: &[u8]) {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
     if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        stdout_failed(&e);
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let message = format!("cannot write to stdout: {e}");
+        if JSON_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
+            write_stderr(
+                format!(
+                    "{}\n",
+                    crate::error_body(llmtodo_api_types::ErrorCode::Internal, &message)
+                )
+                .as_bytes(),
+            );
+        } else {
+            write_stderr(format!("error: {message}\n").as_bytes());
+        }
+        std::process::exit(1);
     }
 }
 
-/// Ends the run after a failed stdout write. See [`write_stdout`].
-fn stdout_failed(e: &std::io::Error) -> ! {
-    if e.kind() == std::io::ErrorKind::BrokenPipe {
-        std::process::exit(0);
-    }
-    let _ = std::io::Write::write_all(
-        &mut std::io::stderr(),
-        format!("error: cannot write to stdout: {e}\n").as_bytes(),
-    );
-    std::process::exit(1);
+/// Writes to stderr, and ignores a failure. `eprintln!` panics when stderr
+/// is a closed pipe, as in `2>&1 | head`, and stderr has no better place to
+/// report its own failure.
+pub fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(bytes).and_then(|()| stderr.flush());
 }
 
 /// `print!` that ends the run quietly on a closed pipe. See [`write_stdout`].
@@ -52,7 +73,23 @@ macro_rules! outln {
     }};
 }
 
-pub(crate) use {out, outln};
+/// `eprint!` that never panics. See [`write_stderr`].
+macro_rules! err {
+    ($($arg:tt)*) => {
+        $crate::output::write_stderr(format!($($arg)*).as_bytes())
+    };
+}
+
+/// `eprintln!` that never panics. See [`write_stderr`].
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::output::write_stderr(line.as_bytes())
+    }};
+}
+
+pub(crate) use {err, errln, out, outln};
 
 #[derive(Debug, Clone)]
 pub struct Out {

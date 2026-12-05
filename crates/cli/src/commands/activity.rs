@@ -3,7 +3,7 @@
 use clap::Args;
 use llmtodo_api_types::*;
 
-use crate::output::outln;
+use crate::output::{errln, outln};
 use crate::{App, CliError, CliResult};
 
 #[derive(Args)]
@@ -60,7 +60,7 @@ where
         })
     };
     let warn = |w: llmtodo_client::live::Warning| {
-        eprintln!("{}", serde_json::json!({ "warning": w.to_string() }));
+        errln!("{}", serde_json::json!({ "warning": w.to_string() }));
     };
     llmtodo_client::live::follow(first, connect, q, Default::default(), warn, each)
         .await

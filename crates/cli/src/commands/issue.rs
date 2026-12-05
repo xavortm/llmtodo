@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use llmtodo_api_types::*;
 
-use crate::output::outln;
+use crate::output::{errln, outln};
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -274,7 +274,7 @@ impl QueryArgs {
             && self.text.is_some()
             && let Some(p) = projects.first()
         {
-            eprintln!(
+            errln!(
                 "note: searching project {p} only, the default from .llmtodo.toml; pass --all-projects to search every project"
             );
         }
@@ -702,10 +702,10 @@ async fn update_issue(app: &App, c: &llmtodo_client::Client, mut a: Box<UpdateAr
 async fn claim_issue(app: &App, c: &llmtodo_client::Client, key: &str, steal: bool) -> CliResult {
     let r = c.claim(key, &ClaimRequest { steal }).await?;
     for w in &r.warnings {
-        eprintln!("warning: {w}");
+        errln!("warning: {w}");
     }
     if !r.changed {
-        eprintln!(
+        errln!(
             "warning: this session already holds {}; another agent that shares this session may be working on it. Give each subagent its own LLMTODO_SESSION.",
             r.issue.key
         );
@@ -734,7 +734,7 @@ async fn claim_issue(app: &App, c: &llmtodo_client::Client, key: &str, steal: bo
 async fn analyze_issue(app: &App, c: &llmtodo_client::Client, key: &str, done: bool) -> CliResult {
     let r = c.analyze(key, &AnalyzeRequest { done }).await?;
     for w in &r.warnings {
-        eprintln!("warning: {w}");
+        errln!("warning: {w}");
     }
     if app.out.json {
         app.out.ser(&r);
