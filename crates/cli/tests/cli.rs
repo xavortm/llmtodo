@@ -1913,3 +1913,78 @@ async fn non_utf8_text_is_a_bad_request() {
     assert_eq!(body["error"]["message"], "stdin is not valid UTF-8 text");
     t.stop().await;
 }
+
+/// A `.llmtodo.toml` that cannot be read, or that has an unknown key, gets
+/// a warning that names the file (LLM-870). `--team` with a team the
+/// default project is not in does not use that project.
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_config_problems_warn() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["team", "create", "XYZ", "Other"]);
+    t.json(
+        "s1",
+        &[
+            "project", "create", "Alpha", "--slug", "alpha", "--team", "ABC",
+        ],
+    );
+    let cfg = t.dir.path().join(".llmtodo.toml");
+    let run = |args: &[&str]| {
+        let out = t.cmd("s1", args).output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    std::fs::write(&cfg, "team = \"ABC\nproject = ").unwrap();
+    let (code, _, stderr) = run(&["--json", "issue", "query"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains(".llmtodo.toml: ignoring the file: line 1:"),
+        "{stderr}"
+    );
+
+    std::fs::write(&cfg, [b't', b'e', 0xff]).unwrap();
+    let (_, _, stderr) = run(&["--json", "issue", "query"]);
+    assert!(stderr.contains("is not valid UTF-8 text"), "{stderr}");
+
+    // init refuses it as bad input, not an internal error.
+    let (code, _, stderr) = run(&["--json", "init", "--team", "ABC"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("is not valid UTF-8 text"), "{stderr}");
+
+    std::fs::write(&cfg, "team = \"ABC\"\nprojekt = \"alpha\"\n").unwrap();
+    let (code, stdout, stderr) = run(&["--json", "issue", "create", "-t", "x", "--fields", "key"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("ABC-1"), "{stdout}");
+    assert!(
+        stderr.contains(".llmtodo.toml: unknown key projekt"),
+        "{stderr}"
+    );
+
+    // A good file says nothing.
+    std::fs::write(&cfg, "team = \"ABC\"\nproject = \"alpha\"\n").unwrap();
+    let (_, _, stderr) = run(&["--json", "issue", "query"]);
+    assert!(!stderr.contains("warning"), "{stderr}");
+
+    // --team XYZ: alpha is not in XYZ, so it is left out, with a note.
+    let (code, stdout, stderr) = run(&["--json", "issue", "create", "-t", "y", "--team", "XYZ"]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["key"], "XYZ-1");
+    assert!(v["project"].is_null(), "{v}");
+    assert!(stderr.contains("not using project alpha"), "{stderr}");
+    let (code, stdout, stderr) = run(&[
+        "--json", "issue", "query", "--team", "XYZ", "--fields", "key",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("XYZ-1"), "{stdout}");
+    // The repo's own team keeps the default project.
+    let (_, stdout, stderr) = run(&["--json", "issue", "create", "-t", "z", "--team", "abc"]);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["project"], "alpha", "{v}");
+    assert!(!stderr.contains("note:"), "{stderr}");
+    t.stop().await;
+}

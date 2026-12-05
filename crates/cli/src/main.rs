@@ -332,6 +332,48 @@ impl App {
     pub fn project(&self, flag: Option<String>) -> Option<String> {
         flag.or_else(|| self.detected.repo.project.clone())
     }
+
+    /// Whether the default project from `.llmtodo.toml` may be used with
+    /// the teams given by `--team` (LLM-870). It may when no team is given,
+    /// when they are the repo's own team, or when the project is in one of
+    /// them. Otherwise a note on stderr says it is left out.
+    pub async fn default_project_fits(&self, c: &llmtodo_client::Client, teams: &[String]) -> bool {
+        let Some(project) = &self.detected.repo.project else {
+            return true;
+        };
+        let own = self.detected.repo.team.as_deref();
+        if teams.is_empty()
+            || teams
+                .iter()
+                .all(|t| own.is_some_and(|o| o.eq_ignore_ascii_case(t)))
+        {
+            return true;
+        }
+        let in_project = match c.project(project).await {
+            Ok(p) => {
+                let mut found = false;
+                for t in teams {
+                    let key = match c.team(t).await {
+                        Ok(team) => team.key,
+                        Err(_) => t.clone(),
+                    };
+                    if p.teams.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+            Err(_) => false,
+        };
+        if !in_project {
+            ehprintln!(
+                "note: not using project {project}, the default from .llmtodo.toml: it is not in team {}; pass --project to choose one",
+                teams.join(", ")
+            );
+        }
+        in_project
+    }
 }
 
 /// Reads one line of stdin. Text that is not UTF-8 is a usage error, as in

@@ -634,11 +634,13 @@ pub async fn run(app: &App, cmd: IssueCmd) -> CliResult {
             add_commits(app, &mut d);
             app.out.issue_detail(&d);
         }
-        IssueCmd::Query(a) if a.ids => {
+        IssueCmd::Query(mut a) if a.ids => {
+            a.all_projects |= a.project.is_empty() && !app.default_project_fits(c, &a.team).await;
             let q = a.into_query(app);
             app.out.ser(&c.query_ids(&q).await?);
         }
-        IssueCmd::Query(a) => {
+        IssueCmd::Query(mut a) => {
+            a.all_projects |= a.project.is_empty() && !app.default_project_fits(c, &a.team).await;
             let q = a.into_query(app);
             let items = c.query_all(&q).await?;
             app.out.issues(&items);
@@ -707,6 +709,17 @@ async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> C
             relations.insert(k, v);
         }
     }
+    let project = match a.project {
+        Some(p) => Some(p),
+        None => {
+            let teams: Vec<String> = a.team.iter().cloned().collect();
+            if app.default_project_fits(c, &teams).await {
+                app.project(None)
+            } else {
+                None
+            }
+        }
+    };
     let req = CreateIssue {
         team: app.team(a.team),
         title: a.title,
@@ -715,7 +728,7 @@ async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> C
         priority: a.priority,
         assignee: a.assignee,
         labels: a.label,
-        project: app.project(a.project),
+        project,
         milestone: a.milestone,
         parent: a.parent,
         wanted_executor: a.for_executor,
