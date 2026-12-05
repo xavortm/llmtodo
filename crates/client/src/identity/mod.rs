@@ -161,11 +161,14 @@ pub fn detect(
             .map(|a| a.split('_').next().unwrap_or(a).to_string())
     });
 
+    // `LLMTODO_ACTOR` wins, so a bad repo line matters only without it.
+    let env_actor = env("LLMTODO_ACTOR");
     let repo_actor = repo_actor
+        .filter(|_| env_actor.is_none())
         .map(|a| parse_actor(a).map_err(|e| format!("the actor line of .llmtodo.toml: {e}")))
         .transpose()?;
-    let mut actor = if let Some(a) = env("LLMTODO_ACTOR") {
-        parse_actor(&a)?
+    let mut actor = if let Some(a) = env_actor {
+        parse_actor(&a).map_err(|e| format!("LLMTODO_ACTOR: {e}"))?
     } else if let Some(a) = repo_actor.filter(|a| !detected_agent || a.kind == ActorKind::Agent) {
         a
     } else if detected_agent {
