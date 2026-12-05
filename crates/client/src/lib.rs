@@ -955,7 +955,10 @@ impl Connect {
                     respawns += 1;
                     lost_lock_at = None;
                     spawned_at = std::fs::metadata(&log).map_or(0, |m| m.len());
-                    spawned = spawn_server(bin, &self.data_dir)?;
+                    // A failed restart keeps the wait, as main had none.
+                    if let Ok(again) = spawn_server(bin, &self.data_dir) {
+                        spawned = again;
+                    }
                 }
                 continue;
             }

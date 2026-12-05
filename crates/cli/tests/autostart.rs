@@ -73,8 +73,13 @@ fn a_server_that_lost_the_lock_keeps_the_wait() {
         "it gave up early"
     );
     assert_eq!(out.status.code(), Some(7));
+    // A restarted server still starting at the deadline gives the generic
+    // message instead.
     let message = error_message(&out);
-    assert!(message.contains("which another process held"), "{message}");
+    assert!(
+        message.contains("which another process held") || message.contains("did not answer"),
+        "{message}"
+    );
 }
 
 #[test]
