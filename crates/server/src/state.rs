@@ -258,6 +258,15 @@ pub fn clean_context(client: &mut ClientContext) {
     keep(&mut client.worktree, &|s| {
         absolute_path("worktree", s).is_ok()
     });
+    // The harness name goes into activity events: one short line.
+    if let Some(h) = &client.actor_override {
+        let clean = llmtodo_core::clean_line(h, llmtodo_core::MAX_ACTOR_PART);
+        client.actor_override = Some(if clean.is_empty() {
+            "agent".into()
+        } else {
+            clean
+        });
+    }
     // The host is cleaned, never dropped: a worktree or preview build with
     // no host would look like a local folder to the app.
     if let Some(h) = &client.host
@@ -375,6 +384,9 @@ pub struct Write<'a> {
     /// False when the write changed only bookkeeping, such as a GitHub
     /// poll's poll time. Commit then leaves `sync_dirty` alone.
     count_for_sync: bool,
+    /// What this write changed while a detected agent acted as a human
+    /// (LLM-855): each entity gets one `actor_override` event at commit.
+    overridden: Vec<(EntityType, String, Option<String>)>,
     /// This write's place at the head of `write_queue`. Dropped right after
     /// the transaction ends.
     queue: OwnedMutexGuard<()>,
@@ -389,6 +401,7 @@ pub struct Mark {
     updated: usize,
     deferred: usize,
     touched: usize,
+    overridden: usize,
 }
 
 impl<'a> Write<'a> {
@@ -418,6 +431,7 @@ impl<'a> Write<'a> {
             prefetch,
             catalog_dirty: false,
             touched: Vec::new(),
+            overridden: Vec::new(),
             count_for_sync: true,
             queue,
             _guard: guard,
@@ -457,6 +471,27 @@ impl<'a> Write<'a> {
         old: Option<serde_json::Value>,
         new: Option<serde_json::Value>,
     ) -> ApiResult<()> {
+        // An event in an issue's log marks that issue, once; any other
+        // event marks its own entity, such as a label (LLM-855).
+        if self.ctx.client.actor_override.is_some()
+            && self.ctx.actor.kind == ActorKind::Human
+            && field != ActivityField::ActorOverride
+            // The server's own conflict record, made while it replays
+            // an offline write, is not the caller's change.
+            && field != ActivityField::SyncConflict
+        {
+            let mark = match issue_id {
+                Some(i) => (EntityType::Issue, i.to_string(), Some(i.to_string())),
+                None => (entity_type.clone(), entity_id.to_string(), None),
+            };
+            if !self
+                .overridden
+                .iter()
+                .any(|(t, id, _)| *t == mark.0 && *id == mark.1)
+            {
+                self.overridden.push(mark);
+            }
+        }
         self.pending.push(store::activity::NewEvent {
             id: crate::db::new_id(),
             entity_type: entity_type.as_str().to_string(),
@@ -510,6 +545,7 @@ impl<'a> Write<'a> {
             updated: self.updated.len(),
             deferred: self.deferred.len(),
             touched: self.touched.len(),
+            overridden: self.overridden.len(),
         })
     }
 
@@ -535,6 +571,7 @@ impl<'a> Write<'a> {
         self.updated.truncate(mark.updated);
         self.deferred.truncate(mark.deferred);
         self.touched.truncate(mark.touched);
+        self.overridden.truncate(mark.overridden);
         Ok(())
     }
 
@@ -695,6 +732,36 @@ impl<'a> Write<'a> {
     }
 
     pub async fn commit(mut self) -> ApiResult<()> {
+        // A detected agent that acts as a human leaves a mark on each
+        // thing it changed, an issue or anything else (LLM-855).
+        if let Some(harness) = self.ctx.client.actor_override.clone() {
+            let mut marks = std::mem::take(&mut self.overridden);
+            // A write that changed rows but recorded no event still leaves
+            // a mark: on each issue it touched, such as an analyze refresh,
+            // else on the settings, such as a prune of old revisions.
+            if marks.is_empty() && self.ctx.actor.kind == ActorKind::Human && self.tx.changes() > 0
+            {
+                marks = self
+                    .touched
+                    .iter()
+                    .map(|id| (EntityType::Issue, id.clone(), Some(id.clone())))
+                    .collect();
+                if marks.is_empty() {
+                    marks.push((EntityType::Settings, "actor_override".to_string(), None));
+                }
+            }
+            for (kind, id, issue) in marks {
+                self.event(
+                    kind,
+                    &id,
+                    issue.as_deref(),
+                    ActivityField::ActorOverride,
+                    None,
+                    Some(serde_json::json!(harness)),
+                )
+                .await?;
+            }
+        }
         // The statements that end every write. On Postgres the ones that
         // need nothing back run as one statement with the activity insert
         // and the notice, so they cost one round trip (LLM-469). SQLite
