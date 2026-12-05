@@ -491,6 +491,7 @@ Gap review additions:
 | 10 | Patch matched zero times or more than once |
 | 11 | Forbidden, such as prune by an agent |
 | 12 | Needs the shared database, while the server works offline (LLM-471) |
+| 13 | A wait with `--timeout` ended with nothing, such as `issue review wait` (LLM-871) |
 
 ### Config
 

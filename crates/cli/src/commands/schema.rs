@@ -67,7 +67,8 @@ pub fn schema() -> Value {
         "4": "claim held by another session", "5": "stale version on a description or document write",
         "6": "validation failed, or a conflict", "7": "server unreachable and could not start, or its shared database unreachable", "8": "input needed, but --no-input is set",
         "9": "this machine is not the primary", "10": "patch matched zero times or more than once", "11": "forbidden, such as prune by an agent",
-        "12": "needs the shared database: the server works offline on its local copy"
+        "12": "needs the shared database: the server works offline on its local copy",
+        "13": "a wait with --timeout ended with nothing"
     });
     let error_codes: serde_json::Map<String, Value> = llmtodo_api_types::ErrorCode::ALL
         .iter()

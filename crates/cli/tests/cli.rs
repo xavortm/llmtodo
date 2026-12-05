@@ -690,6 +690,10 @@ async fn json_error_contract() {
     assert_eq!(schema["error_codes"]["input_needed"], 8);
     assert_eq!(schema["error_codes"]["unreachable"], 7);
     assert_eq!(schema["error_codes"]["bad_request"], 2);
+    // Every exit code an error code uses is described (LLM-871).
+    for code in schema["error_codes"].as_object().unwrap().values() {
+        assert!(schema["exit_codes"][code.to_string()].is_string(), "{code}");
+    }
     t.stop().await;
 }
 
@@ -1011,6 +1015,19 @@ async fn review_set_answer_and_wait() {
     assert_eq!(heard["round"], 1);
     assert_eq!(heard["status"], "In Progress");
     assert_eq!(heard["waiting_on"], "agent");
+
+    // LLM-871: a wait that ends with nothing is a timeout, exit 13.
+    let out = t
+        .bare_cmd(
+            "s2",
+            &["--json", "issue", "review", "wait", "--timeout", "1"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(13));
+    let body: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(body["error"]["code"], "timeout", "{body}");
+    assert_eq!(body["error"]["message"], "no review answer within 1 second");
     t.stop().await;
 }
 
@@ -2455,5 +2472,12 @@ async fn file_get_to_a_pipe_still_runs() {
     let p = path.to_str().unwrap();
     assert_eq!(t.code("s1", &["file", "get", &hash, "-o", p]), 0);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    // LLM-871: an empty hash is a usage error, not a missing endpoint.
+    let out = t.bare_cmd("s1", &["file", "get", ""]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the file hash is empty"),
+        "{out:?}"
+    );
     t.stop().await;
 }

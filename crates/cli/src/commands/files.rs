@@ -32,6 +32,11 @@ fn check_stdout(output: &Option<PathBuf>, terminal: bool) -> CliResult<()> {
 pub async fn run(app: &App, cmd: FileCmd) -> CliResult {
     match cmd {
         FileCmd::Get { hash, output } => {
+            if hash.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "the file hash is empty; pass the hash of a stored file".into(),
+                ));
+            }
             check_stdout(&output, std::io::stdout().is_terminal())?;
             let c = app.client().await?;
             let bytes = c.file(&hash).await?;

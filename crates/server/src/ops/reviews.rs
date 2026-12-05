@@ -133,10 +133,24 @@ pub async fn submit(w: &mut Write<'_>, r: &str, req: SubmitReview) -> ApiResult<
         ));
     }
     if req.verdict == ReviewVerdict::Passed && !status.agent_review() {
+        // Name the team's own reviewer status, which need not be In Review
+        // (LLM-871).
+        let agent_statuses: Vec<String> = w
+            .team_statuses(&status.team_id)
+            .await?
+            .into_iter()
+            .filter(|s| s.agent_review())
+            .map(|s| s.name)
+            .collect();
+        let where_ = match agent_statuses.as_slice() {
+            [] => "in a status where a reviewer agent reviews, which this team has none of"
+                .to_string(),
+            names => format!("in {}", names.join(" or ")),
+        };
         return Err(refuse(
             "not_agent_review",
             format!(
-                "{key} is in {}, where the owner reviews. Pass is the reviewer agent's answer, in a status such as In Review",
+                "{key} is in {}, where the owner reviews. Pass is the reviewer agent's answer, {where_}",
                 status.name
             ),
         ));

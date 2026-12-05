@@ -31,6 +31,9 @@ pub async fn update(w: &mut Write<'_>, req: UpdateSettings) -> ApiResult<()> {
     w.catalog_changed();
     if let Some(v) = &req.workspace_name {
         let v = llmtodo_core::single_line("workspace name", v, llmtodo_core::MAX_NAME)?;
+        if v.is_empty() {
+            return Err(ApiError::validation("the workspace name is empty"));
+        }
         db::set_setting(w.c(), "workspace_name", v).await?;
     }
     if let Some(v) = &req.default_team {
@@ -51,9 +54,20 @@ pub async fn update(w: &mut Write<'_>, req: UpdateSettings) -> ApiResult<()> {
         db::set_setting(w.c(), "github_poll_seconds", &v.to_string()).await?;
     }
     if let Some(v) = &req.sync_folder {
-        db::set_setting(w.c(), "sync_folder", v.trim()).await?;
+        // Empty clears it. Sync resolves `~/` itself, and a relative path
+        // would depend on where the server started (LLM-871).
+        let v = v.trim();
+        if !v.is_empty() && !v.starts_with("~/") && !std::path::Path::new(v).is_absolute() {
+            return Err(ApiError::validation(format!(
+                "the sync folder must be an absolute path, such as ~/Dropbox/llmtodo, not {v:?}"
+            )));
+        }
+        db::set_setting(w.c(), "sync_folder", v).await?;
     }
     if let Some(new) = &req.model_prices {
+        if new.keys().any(|m| m.trim().is_empty()) {
+            return Err(ApiError::validation("a model price needs a model name"));
+        }
         if new.values().any(|p| !p.in_range()) {
             return Err(ApiError::validation(format!(
                 "prices must be from 0 to {MAX_MODEL_PRICE} USD per million tokens"
