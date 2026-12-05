@@ -62,8 +62,8 @@ pub async fn run(app: &App, cmd: ViewCmd) -> CliResult {
     Ok(())
 }
 
-/// The filters a view sets, as `key=value` pairs, with list values joined
-/// by commas. Empty, false and null ones are left out.
+/// The filters a view sets, as `key=value` pairs split by `; `, with list
+/// values joined by commas. Empty, false and null ones are left out.
 fn filters(q: &IssueQuery) -> String {
     let Ok(serde_json::Value::Object(m)) = serde_json::to_value(q) else {
         return "-".into();
@@ -105,6 +105,6 @@ fn filters(q: &IssueQuery) -> String {
     if set.is_empty() {
         "-".into()
     } else {
-        set.join(" ")
+        set.join("; ")
     }
 }

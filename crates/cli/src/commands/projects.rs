@@ -96,7 +96,7 @@ pub async fn run(app: &App, cmd: ProjectCmd) -> CliResult {
         let names: Vec<&str> = llmtodo_core::project_style::icon_names()
             .filter(|n| n.contains(filter.as_str()))
             .collect();
-        if app.out.json {
+        if app.out.json || app.out.fields.is_some() {
             app.out.ser(&names);
         } else if names.is_empty() {
             outln!("No icons match.");
