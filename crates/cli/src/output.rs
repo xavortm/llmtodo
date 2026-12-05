@@ -537,8 +537,8 @@ fn pickable(v: &Value) -> Vec<&Map<String, Value>> {
 
 /// Whether `path`, such as `status.name`, names a field of `o`. An empty
 /// segment names nothing. Past a list, the rest of the path must name a
-/// field of one of its objects. Past null or a plain value it counts, as
-/// [`pick`] keeps the value whole.
+/// field of one of its objects, so a typo there is caught, though [`pick`]
+/// keeps the list whole. Past null or a plain value it counts.
 fn has_path(o: &Map<String, Value>, path: &str) -> bool {
     let (first, rest) = path.split_once('.').unwrap_or((path, ""));
     if first.is_empty() || (path.contains('.') && rest.is_empty()) {
@@ -575,9 +575,15 @@ fn warn_unknown_fields(v: &Value, fields: &[String]) {
     let unknown: Vec<&str> = fields
         .iter()
         .filter(|f| !objects.iter().any(|o| has_path(o, f)))
-        .filter(|f| !page.is_some_and(|p| has_path(p, f)))
+        .filter(|f| {
+            !page.is_some_and(|p| {
+                f.as_str() != "items" && !f.starts_with("items.") && has_path(p, f)
+            })
+        })
         .map(String::as_str)
         .collect();
+    let mut seen = std::collections::HashSet::new();
+    let unknown: Vec<&str> = unknown.into_iter().filter(|f| seen.insert(*f)).collect();
     if unknown.is_empty() {
         return;
     }
