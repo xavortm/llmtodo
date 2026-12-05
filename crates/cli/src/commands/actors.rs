@@ -2,6 +2,7 @@
 
 use clap::Subcommand;
 
+use crate::output::wire;
 use crate::{App, CliResult};
 
 #[derive(Subcommand)]
@@ -14,7 +15,18 @@ pub enum ActorCmd {
 pub async fn run(app: &App, cmd: ActorCmd) -> CliResult {
     let c = app.client().await?;
     match cmd {
-        ActorCmd::List => app.out.ser(&c.actors().await?.actors),
+        ActorCmd::List => app.out.list(
+            &c.actors().await?.actors,
+            &["KIND", "OWNER", "NAME"],
+            |a| {
+                [
+                    wire(&a.kind),
+                    if a.is_owner { "yes" } else { "-" }.into(),
+                    a.name.clone(),
+                ]
+            },
+            "No actors.",
+        ),
         ActorCmd::Me => {
             let me = c.me().await?;
             app.out.value(
