@@ -33,7 +33,12 @@ pub enum ViewCmd {
 pub async fn run(app: &App, cmd: ViewCmd) -> CliResult {
     let c = app.client().await?;
     match cmd {
-        ViewCmd::List => app.out.ser(&c.views().await?),
+        ViewCmd::List => app.out.list(
+            &c.views().await?,
+            &["NAME", "FILTERS"],
+            |v| [v.name.clone(), filters(&v.query)],
+            "No saved views.",
+        ),
         ViewCmd::Create { name, query } => {
             let mut q = query.into_query(app);
             q.limit = None;
@@ -55,4 +60,31 @@ pub async fn run(app: &App, cmd: ViewCmd) -> CliResult {
         ViewCmd::Delete { view } => app.out.ser(&c.delete_view(&view).await?),
     }
     Ok(())
+}
+
+/// The filters a view sets, as `key=value` pairs. Empty, false and null
+/// ones are left out.
+fn filters(q: &IssueQuery) -> String {
+    let Ok(serde_json::Value::Object(m)) = serde_json::to_value(q) else {
+        return "-".into();
+    };
+    let set: Vec<String> = m
+        .into_iter()
+        .filter(|(_, v)| match v {
+            serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+            serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::String(s) => !s.is_empty(),
+            _ => true,
+        })
+        .map(|(k, v)| match v {
+            serde_json::Value::String(s) => format!("{k}={s}"),
+            serde_json::Value::Bool(true) => k,
+            other => format!("{k}={other}"),
+        })
+        .collect();
+    if set.is_empty() {
+        "-".into()
+    } else {
+        set.join(" ")
+    }
 }

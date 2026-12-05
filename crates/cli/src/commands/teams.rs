@@ -41,7 +41,12 @@ pub async fn run(app: &App, cmd: TeamCmd) -> CliResult {
         })
     };
     match cmd {
-        TeamCmd::List => app.out.ser(&c.teams().await?),
+        TeamCmd::List => app.out.list(
+            &c.teams().await?,
+            &["KEY", "NAME", "STATUSES"],
+            |t| [t.key.clone(), t.name.clone(), t.statuses.len().to_string()],
+            "No teams.",
+        ),
         TeamCmd::View { team } => app.out.ser(&c.team(&team).await?),
         TeamCmd::Create { key, name } => app
             .out
