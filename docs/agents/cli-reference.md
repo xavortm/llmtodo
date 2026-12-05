@@ -117,7 +117,7 @@ List issues that match filters. Sorted by priority, then last update
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
 - `--updated-after <updated_after>`
-- `--limit <limit>`: Stop after this many issues. All pages are fetched otherwise
+- `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
 ### `llmtodo issue create`
@@ -655,7 +655,7 @@ Save the filters of `issue query` under a name
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
 - `--updated-after <updated_after>`
-- `--limit <limit>`: Stop after this many issues. All pages are fetched otherwise
+- `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
 ### `llmtodo view update`
@@ -688,7 +688,7 @@ Save the filters of `issue query` under a name
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
 - `--updated-after <updated_after>`
-- `--limit <limit>`: Stop after this many issues. All pages are fetched otherwise
+- `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
 ### `llmtodo view delete`

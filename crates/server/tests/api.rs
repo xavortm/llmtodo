@@ -5788,6 +5788,247 @@ async fn search_finds_words_inside_unspaced_text() {
     assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
 }
 
+/// LLM-858: a reply's parent is a live comment on the same issue, and
+/// deleting a comment moves its replies to the top level.
+#[tokio::test]
+async fn replies_need_a_live_parent_on_the_same_issue() {
+    let t = T::new().await;
+    let o = owner();
+    let a = t.issue("A", json!({})).await;
+    let b = t.issue("B", json!({})).await;
+    let add = |k: &str| format!("/v1/issues/{k}/comments");
+    let p = t
+        .ok(&o, "POST", &add(&a), json!({ "body": "parent" }))
+        .await;
+    let pid = p["id"].as_str().unwrap().to_string();
+    let r = t
+        .ok(
+            &o,
+            "POST",
+            &add(&a),
+            json!({ "body": "reply", "parent_id": pid }),
+        )
+        .await;
+    assert_eq!(r["parent_id"], pid.as_str());
+
+    // A parent on another issue is refused.
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            &add(&b),
+            json!({ "body": "cross", "parent_id": pid }),
+        )
+        .await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["error"]["details"]["reason"], "other_issue", "{v}");
+
+    // Deleting the parent keeps the reply, at the top level.
+    t.ok(&o, "DELETE", &format!("/v1/comments/{pid}"), Value::Null)
+        .await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{a}"), Value::Null)
+        .await;
+    let comments = v["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 1, "{v}");
+    assert_eq!(comments[0]["body"], "reply");
+    assert_eq!(comments[0]["parent_id"], Value::Null);
+
+    // A deleted parent, or one that never existed, is refused.
+    for parent in [
+        pid.clone(),
+        "01a00000-0000-7000-8000-000000000000".to_string(),
+    ] {
+        let (s, v) = t
+            .call(
+                &o,
+                "POST",
+                &add(&a),
+                json!({ "body": "orphan", "parent_id": parent }),
+            )
+            .await;
+        assert_eq!(s, 422, "{v}");
+        assert_eq!(v["error"]["details"]["reason"], "deleted", "{v}");
+    }
+    t.stop().await;
+}
+
+/// LLM-863: an unknown status is refused as an unknown label is, a saved
+/// view's filters are checked, a view does not start from another view,
+/// and a limit of 0 is refused.
+#[tokio::test]
+async fn query_and_view_filters_are_checked() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(
+        &o,
+        "POST",
+        "/v1/teams",
+        json!({ "key": "XYZ", "name": "Other" }),
+    )
+    .await;
+    // A status only XYZ has.
+    t.ok(
+        &o,
+        "POST",
+        "/v1/teams/XYZ/statuses",
+        json!({ "name": "Parked", "type": "backlog" }),
+    )
+    .await;
+    t.issue("A", json!({ "team": "ABC" })).await;
+    let q = async |body: Value| t.call(&owner(), "POST", "/v1/issues/query", body).await;
+
+    let (s, v) = q(json!({ "statuses": ["Nope"] })).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (404, Some("not_found")),
+        "{v}"
+    );
+    assert_eq!(v["error"]["details"]["kind"], "status");
+    // Known names, any case, still work.
+    let (s, v) = q(json!({ "statuses": ["todo"] })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    // A status any team has is fine, with or without a team filter.
+    let (s, _) = q(json!({ "statuses": ["Parked"] })).await;
+    assert_eq!(s, 200);
+    let (s, _) = q(json!({ "teams": ["ABC", "XYZ"], "statuses": ["Parked"] })).await;
+    assert_eq!(s, 200);
+    // The app sends every team's names for a status type with one team.
+    let (s, v) = q(json!({ "teams": ["ABC"], "statuses": ["Todo", "Parked"] })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+
+    let (s, v) = q(json!({ "limit": 0 })).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (400, Some("bad_request")),
+        "{v}"
+    );
+    // The IDs query has no pages and ignores a limit, as before.
+    let (s, v) = t
+        .call(&o, "POST", "/v1/issues/query/ids", json!({ "limit": 0 }))
+        .await;
+    assert_eq!(s, 200, "{v}");
+
+    // Views are checked when they are saved.
+    let code = t
+        .err(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Bad", "query": { "statuses": ["Nope"] } }),
+        )
+        .await;
+    assert_eq!(code, "not_found");
+    let code = t
+        .err(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Bad", "query": { "labels": ["zzz"] } }),
+        )
+        .await;
+    assert_eq!(code, "not_found");
+    t.ok(
+        &o,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Mine", "query": { "statuses": ["Todo"] } }),
+    )
+    .await;
+    // A view stores no limit, so a limit of 0 there is dropped.
+    let v = t
+        .ok(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Paged", "query": { "limit": 0 } }),
+        )
+        .await;
+    assert!(v["query"]["limit"].is_null(), "{v}");
+    let code = t
+        .err(
+            &o,
+            "POST",
+            "/v1/views",
+            json!({ "name": "Nested", "query": { "view": "Mine" } }),
+        )
+        .await;
+    assert_eq!(code, "bad_request");
+    let code = t
+        .err(
+            &o,
+            "PATCH",
+            "/v1/views/Mine",
+            json!({ "query": { "view": "Mine" } }),
+        )
+        .await;
+    assert_eq!(code, "bad_request");
+    let code = t
+        .err(
+            &o,
+            "PATCH",
+            "/v1/views/Mine",
+            json!({ "query": { "statuses": ["Nope"] } }),
+        )
+        .await;
+    assert_eq!(code, "not_found");
+    // The view is unchanged and still runs.
+    let (s, v) = q(json!({ "view": "Mine" })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    // A status renamed after the view was saved does not break it.
+    let parked = t.ok(&o, "GET", "/v1/teams/XYZ", json!(null)).await["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Parked")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    t.ok(
+        &o,
+        "POST",
+        "/v1/views",
+        json!({ "name": "Parked", "query": { "statuses": ["Parked"] } }),
+    )
+    .await;
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/statuses/{parked}"),
+        json!({ "name": "On hold" }),
+    )
+    .await;
+    let (s, v) = q(json!({ "view": "Parked" })).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            "/v1/issues/query/ids",
+            json!({ "view": "Parked" }),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    // An ID with spaces around it matches as the ID does.
+    let todo = t.ok(&o, "GET", "/v1/teams/ABC", json!(null)).await["statuses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Todo")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, v) = q(json!({ "statuses": [format!(" {todo} ")] })).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    t.stop().await;
+}
+
 /// LLM-854: a read does not store a new actor, and a wanted executor names
 /// known fields once, with a `kind` of agent or human.
 #[tokio::test]
