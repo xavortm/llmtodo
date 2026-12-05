@@ -763,6 +763,172 @@ async fn a_long_cycle_keeps_the_message_short() {
     t.stop().await;
 }
 
+/// LLM-857: an agent's status change that would end another session's
+/// claim needs `force`, as release does. The holder, the owner and a move
+/// that keeps the claim are not blocked.
+#[tokio::test]
+async fn a_status_change_keeps_another_sessions_claim() {
+    let t = T::new().await;
+    let k = t.issue("Work", json!({})).await;
+    let path = format!("/v1/issues/{k}");
+    let claim = format!("/v1/issues/{k}/claim");
+    t.ok(&agent("s1"), "POST", &claim, json!({})).await;
+    for status in ["Done", "Canceled", "In Review"] {
+        assert_eq!(
+            t.err(&agent("s2"), "PATCH", &path, json!({ "status": status }))
+                .await,
+            "claim_held",
+            "{status}"
+        );
+    }
+    // A new assignee in the same update does not get around it.
+    assert_eq!(
+        t.err(
+            &agent("s2"),
+            "PATCH",
+            &path,
+            json!({ "status": "Done", "assignee": "owner" })
+        )
+        .await,
+        "claim_held"
+    );
+    // Other edits, and a move that keeps the claim, still work.
+    let v = t
+        .ok(
+            &agent("s2"),
+            "PATCH",
+            &path,
+            json!({ "status": "Todo", "title": "Work 2" }),
+        )
+        .await;
+    assert_eq!(v["claim"]["session_id"], "s1", "{v}");
+    let v = t
+        .ok(
+            &agent("s2"),
+            "PATCH",
+            &path,
+            json!({ "status": "Done", "force": true }),
+        )
+        .await;
+    assert_eq!(v["status"]["name"], "Done", "{v}");
+    assert_eq!(v["claim"], Value::Null, "{v}");
+
+    // A duplicate relation moves the issue to Duplicate, so it needs the
+    // claim gone first.
+    let k = t.issue("Dup", json!({})).await;
+    let orig = t.issue("Original", json!({})).await;
+    t.ok(
+        &agent("s1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        t.err(
+            &agent("s2"),
+            "POST",
+            &format!("/v1/issues/{k}/relations"),
+            json!({ "type": "duplicate", "issue": orig }),
+        )
+        .await,
+        "claim_held"
+    );
+
+    // An agent with no session of its own makes a new one per call, and
+    // still moves what its actor claimed.
+    let sessionless = |s: &str| {
+        let mut c = agent(s).0;
+        c.session_generated = true;
+        Who(c)
+    };
+    let k = t.issue("Sessionless", json!({})).await;
+    t.ok(
+        &sessionless("gen-1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    let v = t
+        .ok(
+            &sessionless("gen-2"),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "status": "Done" }),
+        )
+        .await;
+    assert_eq!(v["status"]["name"], "Done", "{v}");
+    // A sessionless call by the same actor cannot end a real session's
+    // claim.
+    let k = t.issue("Real session", json!({})).await;
+    t.ok(
+        &agent("s1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        t.err(
+            &sessionless("gen-3"),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "status": "Done" }),
+        )
+        .await,
+        "claim_held"
+    );
+
+    // The session that holds the claim, and the owner, move it freely.
+    for who in [agent("s1"), owner()] {
+        let k = t.issue("More", json!({})).await;
+        t.ok(
+            &agent("s1"),
+            "POST",
+            &format!("/v1/issues/{k}/claim"),
+            json!({}),
+        )
+        .await;
+        let v = t
+            .ok(
+                &who,
+                "PATCH",
+                &format!("/v1/issues/{k}"),
+                json!({ "status": "Done" }),
+            )
+            .await;
+        assert_eq!(v["status"]["name"], "Done", "{v}");
+    }
+    // Nor does a move to another team, where the status is that team's.
+    let k = t.issue("Moving", json!({})).await;
+    t.ok(
+        &agent("s1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    t.ok(
+        &owner(),
+        "POST",
+        "/v1/teams",
+        json!({ "key": "XYZ", "name": "Other" }),
+    )
+    .await;
+    assert_eq!(
+        t.err(
+            &agent("s2"),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "status": "Done", "assignee": "owner", "team": "XYZ" })
+        )
+        .await,
+        "claim_held"
+    );
+    t.stop().await;
+}
+
 #[tokio::test]
 async fn claims_and_work_log() {
     let t = T::new().await;

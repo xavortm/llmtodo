@@ -96,7 +96,7 @@ pub async fn run(app: &App, a: InitArgs) -> CliResult {
     let interactive = app.interactive();
 
     let existing: Option<RepoConfig> = if path.is_file() {
-        let text = std::fs::read_to_string(&path)?;
+        let text = crate::read_text(None, Some(path.clone()))?.unwrap_or_default();
         Some(
             toml::from_str(&text)
                 .map_err(|e| CliError::Usage(format!("cannot read {}: {e}", path.display())))?,

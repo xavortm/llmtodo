@@ -69,6 +69,13 @@ pub async fn add(w: &mut Write<'_>, this: &str, kind: RelationInput, other: &str
         let dup = issues::row(w.c(), &from).await?;
         let statuses = teams::statuses(w.c(), Some(&dup.team_id)).await?;
         if let Some(s) = statuses.iter().find(|s| is_duplicate_status(s)) {
+            // The move to Duplicate ends a claim, so an agent may not end
+            // another session's this way either (LLM-857).
+            let how = format!(
+                "release it first with `llmtodo issue release {} --force`",
+                dup.key
+            );
+            super::issues::guard_claim_end(w, &dup, s, &how).await?;
             set_status(w, &dup, s).await?;
         }
     }
