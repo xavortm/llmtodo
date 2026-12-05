@@ -4804,3 +4804,59 @@ async fn projects_keep_the_order_the_owner_sets() {
     );
     t.stop().await;
 }
+
+/// LLM-868: a word of a script written without spaces, such as Japanese, or
+/// an emoji, is found inside a longer run of text, on both backends.
+/// Combining marks stay in their word. Postgres also drops them, so a plain
+/// word finds the marked one.
+#[tokio::test]
+async fn search_finds_words_inside_unspaced_text() {
+    let t = T::new().await;
+    let o = owner();
+    let a = t
+        .issue("Привет мир 日本語のタスク über Straße", json!({}))
+        .await;
+    let b = t
+        .issue("Quiet issue", json!({ "description": "Ship it 🚀 today." }))
+        .await;
+    let c = t.issue("Z̷̢a̶l̸g̵o", json!({})).await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{b}/comments"),
+        json!({ "body": "中文评论内容" }),
+    )
+    .await;
+    t.ok(
+        &o,
+        "POST",
+        "/v1/projects",
+        json!({ "name": "Notebook", "teams": ["ABC"] }),
+    )
+    .await;
+    t.ok(
+        &o,
+        "POST",
+        "/v1/documents",
+        json!({ "project": "notebook", "title": "会議のメモ", "body": "議事録\n" }),
+    )
+    .await;
+
+    assert_eq!(search_keys(&t, "text", "日本語").await, [a.as_str()]);
+    assert_eq!(search_keys(&t, "text", "タスク").await, [a.as_str()]);
+    assert_eq!(search_keys(&t, "text", "Привет").await, [a.as_str()]);
+    // Every word must still appear, of either kind.
+    assert_eq!(search_keys(&t, "text", "タスク über").await, [a.as_str()]);
+    assert!(search_keys(&t, "text", "タスク zebra").await.is_empty());
+    assert!(search_keys(&t, "text", "日本人").await.is_empty());
+    // LIKE wildcards in a word are plain characters.
+    assert!(search_keys(&t, "text", "日_語").await.is_empty());
+    assert_eq!(search_keys(&t, "text", "🚀").await, [b.as_str()]);
+    assert_eq!(search_keys(&t, "text", "评论").await, [b.as_str()]);
+    assert_eq!(search_keys(&t, "text", "Z̷̢a̶l̸g̵o").await, [c.as_str()]);
+    if llmtodo_server::testing_postgres() {
+        assert_eq!(search_keys(&t, "text", "Zalgo").await, [c.as_str()]);
+    }
+    let encoded: String = "メモ".bytes().map(|b| format!("%{b:02X}")).collect();
+    assert_eq!(doc_titles(&t, &encoded).await, ["会議のメモ"]);
+}

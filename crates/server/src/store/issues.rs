@@ -476,55 +476,117 @@ pub async fn links(
     Ok(ids.iter().filter_map(|id| map.remove(id)).collect())
 }
 
-/// The words of free text that a search uses: runs of letters, digits, `_`
-/// and inner `-`, with at least `min_len` characters.
+/// Combining marks from the blocks that hold marks for any script, such as
+/// U+0301 COMBINING ACUTE ACCENT. A mark belongs to the letter before it, so
+/// it never splits a word (LLM-868).
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+/// Letters of scripts written without spaces between words, such as Chinese
+/// and Japanese, and emoji. The tokenizers of both backends take a whole run
+/// of them as one word, or skip emoji, so a word inside such a run is found
+/// as a substring instead (LLM-868). Korean is here too, since its particles
+/// join the word before them.
+fn is_unspaced(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0EFF // Thai, Lao
+            | 0x1000..=0x109F // Myanmar
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x1780..=0x17FF // Khmer
+            | 0x2600..=0x27BF // symbols and dingbats, with the older emoji
+            | 0x2E80..=0x2FDF // CJK and Kangxi radicals
+            | 0x3040..=0x30FF // Hiragana, Katakana
+            | 0x3100..=0x31FF // Bopomofo, Hangul Jamo, Katakana extensions
+            | 0x3400..=0x4DBF // Han extension A
+            | 0x4E00..=0x9FFF // Han
+            | 0xA960..=0xA97F // Hangul Jamo extension A
+            | 0xAC00..=0xD7FF // Hangul syllables, Hangul Jamo extension B
+            | 0xF900..=0xFAFF // Han compatibility
+            | 0xFF66..=0xFF9F // halfwidth Katakana
+            | 0x1F000..=0x1FAFF // emoji
+            | 0x20000..=0x323AF // Han extensions B to H
+    )
+}
+
+/// The words of free text that a search uses: runs of letters, digits,
+/// combining marks, `_`, inner `-`, and the characters of [`is_unspaced`],
+/// with at least `min_len` characters that are not marks.
 pub fn search_words(text: &str, min_len: usize) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .map(|w| w.trim_matches('-'))
-        .filter(|w| w.chars().count() >= min_len)
+    let word_char = |c: char| {
+        c.is_alphanumeric() || c == '_' || c == '-' || is_combining_mark(c) || is_unspaced(c)
+    };
+    text.split(|c: char| !word_char(c))
+        .map(|w| {
+            w.trim_start_matches(|c: char| c == '-' || is_combining_mark(c))
+                .trim_end_matches('-')
+        })
+        .filter(|w| w.chars().filter(|c| !is_combining_mark(*c)).count() >= min_len)
         .map(str::to_string)
         .collect()
 }
 
-/// Turns free text into an FTS5 query of quoted terms, so punctuation in the
-/// text never breaks the query syntax.
-pub fn fts_terms(text: &str, min_len: usize, joiner: &str) -> Option<String> {
-    let terms: Vec<String> = search_words(text, min_len)
+/// Quotes each word as an FTS5 term, so punctuation in a word never breaks
+/// the query syntax.
+fn fts_query(words: &[String], joiner: &str) -> Option<String> {
+    let terms: Vec<String> = words
         .iter()
         .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
         .collect();
     (!terms.is_empty()).then(|| terms.join(joiner))
 }
 
+/// Turns free text into an FTS5 query of quoted terms.
+#[cfg(test)]
+fn fts_terms(text: &str, min_len: usize, joiner: &str) -> Option<String> {
+    fts_query(&search_words(text, min_len), joiner)
+}
+
 /// A search the user asked for, as each backend runs it (LLM-455).
 pub struct Search {
-    /// SQLite: the FTS5 query. Postgres: the words, space-separated, for
-    /// `plainto_tsquery`, or each word on its own for duplicate search.
-    fts: String,
+    /// SQLite: the FTS5 query, or None when every word is a substring.
+    fts: Option<String>,
+    /// Postgres: the words for `plainto_tsquery`, or each word on its own
+    /// for duplicate search.
     words: Vec<String>,
+    /// Text search: the words of [`is_unspaced`] characters. Each must
+    /// appear inside the title or the body (LLM-868).
+    substrings: Vec<String>,
 }
 
 impl Search {
     /// Full-text search: every word must appear.
     pub fn text(text: &str) -> Option<Self> {
+        let (substrings, words): (Vec<String>, Vec<String>) = search_words(text, 1)
+            .into_iter()
+            .partition(|w| w.chars().any(is_unspaced));
+        if words.is_empty() && substrings.is_empty() {
+            return None;
+        }
         Some(Search {
-            fts: fts_terms(text, 1, " ")?,
-            words: search_words(text, 1),
+            fts: fts_query(&words, " "),
+            words,
+            substrings,
         })
     }
 
     /// Duplicate search: any word of 3 or more characters may appear inside
     /// a longer word.
     pub fn similar(text: &str) -> Option<Self> {
+        let words = search_words(text, 3);
         Some(Search {
-            fts: fts_terms(text, 3, " OR ")?,
-            words: search_words(text, 3),
+            fts: Some(fts_query(&words, " OR ")?),
+            words,
+            substrings: Vec::new(),
         })
     }
 }
 
-/// Escapes `LIKE` wildcards. The words hold only letters, digits, `_` and
-/// `-`, so only `_` needs it.
+/// Escapes `LIKE` wildcards and the escape character, `\`.
 fn like_pattern(word: &str) -> String {
     format!(
         "%{}%",
@@ -536,7 +598,8 @@ fn like_pattern(word: &str) -> String {
 
 /// Pushes the `fts` common table for full-text search over `search_fts`,
 /// with `key` as its first column and a score that is higher for better
-/// matches. `filter` adds a condition on the matched rows.
+/// matches. `filter` adds a condition on the matched rows. A search of
+/// substrings only scores every row the same, so the newest comes first.
 pub fn push_text_matches(
     b: &mut QueryBuilder,
     backend: Backend,
@@ -544,23 +607,49 @@ pub fn push_text_matches(
     s: &Search,
     filter: &str,
 ) {
-    match backend {
+    let like = match backend {
         Backend::Sqlite => {
-            b.push(format_args!(
-                "WITH fts AS MATERIALIZED (SELECT {key}, -rank AS score FROM search_fts WHERE search_fts MATCH "
-            ))
-            .push_bind(s.fts.clone())
-            .push(format_args!("{filter}) "));
+            match &s.fts {
+                Some(fts) => {
+                    b.push(format_args!(
+                        "WITH fts AS MATERIALIZED (SELECT {key}, -rank AS score FROM search_fts WHERE search_fts MATCH "
+                    ))
+                    .push_bind(fts.clone());
+                }
+                None => {
+                    b.push(format_args!(
+                        "WITH fts AS MATERIALIZED (SELECT {key}, 0.0 AS score FROM search_fts WHERE 1 = 1"
+                    ));
+                }
+            }
+            "LIKE"
         }
         Backend::Postgres => {
-            b.push(format_args!(
-                "WITH fts AS MATERIALIZED (SELECT {key}, CAST(ts_rank(tsv, q) AS DOUBLE PRECISION) AS score \
-                 FROM search_fts, plainto_tsquery('simple', "
-            ))
-            .push_bind(s.words.join(" "))
-            .push(format_args!(") q WHERE tsv @@ q{filter}) "));
+            if s.words.is_empty() {
+                b.push(format_args!(
+                    "WITH fts AS MATERIALIZED (SELECT {key}, CAST(0 AS DOUBLE PRECISION) AS score \
+                     FROM search_fts WHERE 1 = 1"
+                ));
+            } else {
+                b.push(format_args!(
+                    "WITH fts AS MATERIALIZED (SELECT {key}, CAST(ts_rank(tsv, q) AS DOUBLE PRECISION) AS score \
+                     FROM search_fts, plainto_tsquery('simple', search_fold("
+                ))
+                .push_bind(s.words.join(" "))
+                .push(")) q WHERE tsv @@ q");
+            }
+            "ILIKE"
         }
+    };
+    for w in &s.substrings {
+        let pattern = like_pattern(w);
+        b.push(format_args!(" AND (title {like} "))
+            .push_bind(pattern.clone())
+            .push(format_args!(" ESCAPE '\\' OR body {like} "))
+            .push_bind(pattern)
+            .push(" ESCAPE '\\')");
     }
+    b.push(format_args!("{filter}) "));
 }
 
 /// Pushes the `fts` common table for duplicate search over `issues_trgm`.
@@ -570,7 +659,7 @@ fn push_similar_matches(b: &mut QueryBuilder, backend: Backend, s: &Search) {
     match backend {
         Backend::Sqlite => {
             b.push("WITH fts AS MATERIALIZED (SELECT issue_id, -rank AS score FROM issues_trgm WHERE issues_trgm MATCH ")
-                .push_bind(s.fts.clone())
+                .push_bind(s.fts.clone().unwrap_or_default())
                 .push(") ");
         }
         Backend::Postgres => {
@@ -1733,5 +1822,32 @@ mod tests {
             "\"defg\""
         );
         assert!(super::fts_terms("  ", 1, " ").is_none());
+    }
+
+    /// LLM-868: combining marks stay in their word, and words of scripts
+    /// written without spaces, or emoji, are matched as substrings.
+    #[test]
+    fn search_words_keep_marks_and_find_unspaced_runs() {
+        assert_eq!(
+            super::search_words("Z\u{337}a\u{336}lgo, nai\u{308}ve", 1),
+            ["Z\u{337}a\u{336}lgo", "nai\u{308}ve"]
+        );
+        // A mark with no letter before it starts no word.
+        assert_eq!(super::search_words("\u{301}abc -x-", 1), ["abc", "x"]);
+        assert_eq!(
+            super::search_words("日本語。タスク 🚀", 1),
+            ["日本語", "タスク", "🚀"]
+        );
+        // Marks do not count toward the length.
+        assert!(super::search_words("ab\u{301}", 3).is_empty());
+
+        let s = super::Search::text("Straße 日本語 🚀").unwrap();
+        assert_eq!(s.fts.as_deref(), Some("\"Straße\""));
+        assert_eq!(s.words, ["Straße"]);
+        assert_eq!(s.substrings, ["日本語", "🚀"]);
+        let s = super::Search::text("タスク").unwrap();
+        assert_eq!(s.fts, None);
+        assert!(s.words.is_empty());
+        assert!(super::Search::text("!!").is_none());
     }
 }
