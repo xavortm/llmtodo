@@ -81,7 +81,8 @@ pub enum IssueCmd {
     /// task of the step before it is done.
     #[command(subcommand)]
     Order(super::order::OrderCmd),
-    /// Attach a URL, a PR link or a local path.
+    /// Attach an http(s) link, a PR link, a file:// URL or a local path.
+    /// A relative path that exists is made absolute. Each URL once.
     Attach {
         key: String,
         url: String,
@@ -440,7 +441,8 @@ pub struct UpdateArgs {
     /// name is stored with it.
     #[arg(long)]
     pub worktree: Option<String>,
-    /// The PR URL for the git panel, or `none` to clear. It is also attached.
+    /// The PR URL for the git panel, or `none` to clear. It is also
+    /// attached, in place of the previous PR.
     #[arg(long)]
     pub pr: Option<String>,
     /// The built app of the branch, for Try it, or `none` to clear. Needs

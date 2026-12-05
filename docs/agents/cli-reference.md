@@ -166,7 +166,7 @@ Change an issue. Only the flags you pass change
 - `-w, --waiting-on <waiting_on>`: `agent`, `owner`, `reviewer`, or `none` to clear
 - `--branch <branch>`: The git branch for the git panel, or `none` to clear
 - `--worktree <worktree>`: The worktree path for the git panel, or `none` to clear. A relative path is resolved from the current folder. This machine's host name is stored with it
-- `--pr <pr>`: The PR URL for the git panel, or `none` to clear. It is also attached
+- `--pr <pr>`: The PR URL for the git panel, or `none` to clear. It is also attached, in place of the previous PR
 - `--preview-build <preview_build>`: The built app of the branch, for Try it, or `none` to clear. Needs --preview-commit. `scripts/preview-build` sets both
 - `--preview-commit <preview_commit>`: The full commit hash the preview build was built from
 - `--git-here` (one of: true, false): Set --branch and --worktree from the current git checkout
@@ -297,7 +297,7 @@ Take every sub-issue of an epic out of the order
 
 ### `llmtodo issue attach`
 
-Attach a URL, a PR link or a local path
+Attach an http(s) link, a PR link, a file:// URL or a local path. A relative path that exists is made absolute. Each URL once
 
 - `<key>`
 - `<url>`

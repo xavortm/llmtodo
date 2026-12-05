@@ -511,12 +511,25 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
                     "the PR must be a web URL, got {url:?}"
                 )));
             }
+        }
+        if new != pr {
+            // The new PR replaces the old one, so GitHub sync stops
+            // following a PR the issue no longer uses (LLM-856).
+            if let Some(old) = &pr
+                && let Some(old_id) = store::attachments::id_by_url(w.c(), id, old).await?
+            {
+                super::attachments::detach(w, &old_id).await?;
+            }
+        }
+        if let Some(url) = &new {
+            // Only a real GitHub PR URL is a pull request; any other web
+            // URL is a link.
             attach(
                 w,
                 id,
                 url,
                 None,
-                Some(AttachmentKind::PullRequest),
+                Some(store::attachments::guess_kind(url)),
                 "manual",
                 serde_json::Value::Object(Default::default()),
             )

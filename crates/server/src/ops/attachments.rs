@@ -10,11 +10,50 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::Write;
 use crate::store::{self, attachments, issues};
 
+/// The longest attachment URL, in characters.
+const MAX_URL: usize = 4096;
+
+/// Checks a URL a person attaches: an http or https link, a `file://` URL,
+/// or an absolute path. Other schemes, such as `javascript:` or `data:`,
+/// and bare words are refused, since the app opens these links (LLM-856).
+pub fn check_url(url: &str) -> ApiResult<()> {
+    let url = llmtodo_core::single_line("attachment URL", url, MAX_URL)?;
+    if url.is_empty() {
+        return Err(ApiError::validation("attachment URL is empty"));
+    }
+    let scheme = url.split_once(':').map(|(s, _)| s).filter(|s| {
+        s.len() > 1
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    let ok = match scheme {
+        Some(s) => ["http", "https", "file"].contains(&s.to_ascii_lowercase().as_str()),
+        None => url.starts_with('/') || url.starts_with("~/"),
+    };
+    if !ok {
+        return Err(ApiError::validation(format!(
+            "attachment URL must be an http or https link, a file:// URL or an absolute path, got {url:?}"
+        ))
+        .with_details(json!({ "field": "url", "rule": "url_scheme" })));
+    }
+    Ok(())
+}
+
 pub async fn add(w: &mut Write<'_>, r: &str, req: CreateAttachment) -> ApiResult<String> {
     let row = issues::resolve_live(w.c(), r).await?;
     let url = req.url.trim().to_string();
-    if url.is_empty() {
-        return Err(ApiError::validation("attachment URL is empty"));
+    check_url(&url)?;
+    // A URL is attached once per issue. A replayed offline add of one that
+    // is already there is done.
+    if let Some(id) = store::attachments::id_by_url(w.c(), &row.id, &url).await? {
+        if crate::offline::replaying() {
+            return Ok(id);
+        }
+        return Err(ApiError::conflict(format!(
+            "{} already has an attachment with the URL {url:?}",
+            row.key
+        ))
+        .with_details(json!({ "reason": "duplicate", "entity": "attachment", "field": "url", "value": url, "id": id })));
     }
     let id = attach(
         w,

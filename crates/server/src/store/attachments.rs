@@ -53,10 +53,31 @@ pub async fn attachment_by_id(conn: &mut Conn, id: &str) -> ApiResult<(String, A
     Ok((issue_id, attachment(r)))
 }
 
+/// The number of a GitHub pull request URL, such as
+/// `https://github.com/o/r/pull/12`, or None for any other URL (LLM-856).
+pub fn pr_number(url: &str) -> Option<u64> {
+    let u = url.trim();
+    let rest = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))?;
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let rest = rest.strip_prefix("github.com/")?;
+    let mut parts = rest.splitn(5, '/');
+    let (owner, repo, pull, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if owner.is_empty() || repo.is_empty() || pull != "pull" {
+        return None;
+    }
+    let digits = number.split(['?', '#']).next().unwrap_or_default();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// Guesses the kind of an attachment from its URL.
 pub fn guess_kind(url: &str) -> AttachmentKind {
     let u = url.trim();
-    if u.contains("github.com/") && u.contains("/pull/") {
+    if pr_number(u).is_some() {
         AttachmentKind::PullRequest
     } else if u.contains("github.com/") && u.contains("/commit/") {
         AttachmentKind::Commit
@@ -138,4 +159,20 @@ pub async fn delete(c: &mut Conn, id: &str) -> ApiResult<()> {
         .execute(&mut *c)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_github_pull_urls_have_a_pr_number() {
+        assert_eq!(pr_number("https://github.com/o/r/pull/12"), Some(12));
+        assert_eq!(pr_number("https://github.com/o/r/pull/12/files"), Some(12));
+        assert_eq!(pr_number("https://www.github.com/o/r/pull/3#x"), Some(3));
+        assert_eq!(pr_number("https://evil.example/pull/1"), None);
+        assert_eq!(pr_number("https://github.com/o/r/issues/1"), None);
+        assert_eq!(pr_number("https://github.com/o/r/pull/abc"), None);
+        assert_eq!(pr_number("https://notgithub.com/o/r/pull/1"), None);
+    }
 }
