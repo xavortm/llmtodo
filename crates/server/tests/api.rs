@@ -762,6 +762,53 @@ async fn a_status_change_keeps_another_sessions_claim() {
     assert_eq!(v["status"]["name"], "Done", "{v}");
     assert_eq!(v["claim"], Value::Null, "{v}");
 
+    // A duplicate relation moves the issue to Duplicate, so it needs the
+    // claim gone first.
+    let k = t.issue("Dup", json!({})).await;
+    let orig = t.issue("Original", json!({})).await;
+    t.ok(
+        &agent("s1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        t.err(
+            &agent("s2"),
+            "POST",
+            &format!("/v1/issues/{k}/relations"),
+            json!({ "type": "duplicate", "issue": orig }),
+        )
+        .await,
+        "claim_held"
+    );
+
+    // An agent with no session of its own makes a new one per call, and
+    // still moves what its actor claimed.
+    let sessionless = |s: &str| {
+        let mut c = agent(s).0;
+        c.session_generated = true;
+        Who(c)
+    };
+    let k = t.issue("Sessionless", json!({})).await;
+    t.ok(
+        &sessionless("gen-1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    let v = t
+        .ok(
+            &sessionless("gen-2"),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "status": "Done" }),
+        )
+        .await;
+    assert_eq!(v["status"]["name"], "Done", "{v}");
+
     // The session that holds the claim, and the owner, move it freely.
     for who in [agent("s1"), owner()] {
         let k = t.issue("More", json!({})).await;

@@ -658,7 +658,7 @@ pub async fn apply_fields(
     if let Some(s) = &req.status {
         let status = w.status_by_name(&row.team_id, s).await?;
         if !creating && !req.description.force {
-            guard_claim_end(w, &row, &status).await?;
+            guard_claim_end(w, &row, &status, "pass --force to move it anyway").await?;
         }
         // No step above changes the status, and a team move reads the row
         // again, so `row` holds the current one.
@@ -681,11 +681,14 @@ pub async fn apply_fields(
 /// needs `force`, as `issue release` does (LLM-857). A move to a closed or
 /// review status ends the claim. A human, such as the owner in the app, is
 /// not blocked, nor is the session that holds the claim, nor an offline
-/// write that replays.
-async fn guard_claim_end(
+/// write that replays. An agent with no session of its own (a new `gen-`
+/// session each call) still moves a ticket its own actor claimed. `how`
+/// tells the caller how to go ahead anyway.
+pub(crate) async fn guard_claim_end(
     w: &mut Write<'_>,
     row: &IssueRow,
     status: &teams::StatusRow,
+    how: &str,
 ) -> ApiResult<()> {
     let ends_claim = !status.kind().is_open() || status.review;
     if w.ctx.actor.kind != ActorKind::Agent
@@ -695,16 +698,24 @@ async fn guard_claim_end(
     {
         return Ok(());
     }
-    let Some((_, _, holder_session)) = live_claim(w, &row.id).await? else {
+    let Some((_, holder_actor, holder_session)) = live_claim(w, &row.id).await? else {
         return Ok(());
     };
-    if w.ctx.session() == Some(holder_session.as_str()) {
+    let generated = w.ctx.client.session_generated;
+    if w.ctx.session() == Some(holder_session.as_str())
+        || (generated && holder_actor == w.ctx.actor_id())
+    {
         return Ok(());
     }
+    let tip = if generated {
+        ". Set LLMTODO_SESSION so your calls share one session"
+    } else {
+        ""
+    };
     Err(ApiError::new(
         ErrorCode::ClaimHeld,
         format!(
-            "{} is claimed by another session ({holder_session}), and moving it to {} would end that claim; pass --force to move it anyway",
+            "{} is claimed by another session ({holder_session}), and moving it to {} would end that claim; {how}{tip}",
             row.key, status.name
         ),
     )
