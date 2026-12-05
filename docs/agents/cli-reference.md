@@ -117,7 +117,7 @@ List issues that match filters. Sorted by priority, then last update
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
 - `--updated-after <updated_after>`
-- `--limit <limit>`: Stop after this many issues. All pages are fetched otherwise
+- `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
 ### `llmtodo issue create`
@@ -166,7 +166,7 @@ Change an issue. Only the flags you pass change
 - `-w, --waiting-on <waiting_on>`: `agent`, `owner`, `reviewer`, or `none` to clear
 - `--branch <branch>`: The git branch for the git panel, or `none` to clear
 - `--worktree <worktree>`: The worktree path for the git panel, or `none` to clear. A relative path is resolved from the current folder. This machine's host name is stored with it
-- `--pr <pr>`: The PR URL for the git panel, or `none` to clear. It is also attached
+- `--pr <pr>`: The PR URL for the git panel, or `none` to clear. It is also attached, in place of the previous PR
 - `--preview-build <preview_build>`: The built app of the branch, for Try it, or `none` to clear. Needs --preview-commit. `scripts/preview-build` sets both
 - `--preview-commit <preview_commit>`: The full commit hash the preview build was built from
 - `--git-here` (one of: true, false): Set --branch and --worktree from the current git checkout
@@ -297,7 +297,7 @@ Take every sub-issue of an epic out of the order
 
 ### `llmtodo issue attach`
 
-Attach a URL, a PR link or a local path
+Attach an http(s) link, a PR link, a file:// URL or a local path. A relative path that exists is made absolute. Each URL once
 
 - `<key>`
 - `<url>`
@@ -655,7 +655,7 @@ Save the filters of `issue query` under a name
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
 - `--updated-after <updated_after>`
-- `--limit <limit>`: Stop after this many issues. All pages are fetched otherwise
+- `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
 ### `llmtodo view update`
@@ -688,7 +688,7 @@ Save the filters of `issue query` under a name
 - `--view <view>`: Start from a saved view
 - `--description` (one of: true, false): Include descriptions in the output
 - `--updated-after <updated_after>`
-- `--limit <limit>`: Stop after this many issues. All pages are fetched otherwise
+- `--limit <limit>`: Stop after this many issues, 1 or more. All pages are fetched otherwise
 - `--ids` (one of: true, false): Print only the IDs of every match, as one list, in one request
 
 ### `llmtodo view delete`
@@ -849,7 +849,7 @@ Copy issues, comments, relations, attachments, labels, projects, documents and m
 
 ### `llmtodo file get`
 
-Save a stored file. Writes to stdout without --output
+Save a stored file. Without --output it writes the raw bytes to stdout, which must then be a pipe or a file, not a terminal
 
 - `<hash>`
 - `-o, --output <output>`
