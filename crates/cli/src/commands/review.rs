@@ -7,7 +7,7 @@ use clap::Subcommand;
 use llmtodo_api_types::*;
 use serde_json::{Value, json};
 
-use crate::output::outln;
+use crate::output::{hprintln, safe};
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -18,10 +18,12 @@ pub enum ReviewCmd {
     /// one. Use short steps, one action per line, and no reasoning.
     Set {
         key: String,
-        /// One step to reproduce. Repeat it for each step, in order.
+        /// One step to reproduce, on one line. Repeat it for each step, in
+        /// order. A blank or multi-line step fails with exit code 6.
         #[arg(long = "step", required = true)]
         steps: Vec<String>,
-        /// One thing to check. Repeat it for each check.
+        /// One thing to check, on one line. Repeat it for each check. A blank
+        /// or multi-line check fails with exit code 6.
         #[arg(long = "check", required = true)]
         checks: Vec<String>,
     },
@@ -75,6 +77,7 @@ pub async fn run(app: &App, c: &llmtodo_client::Client, cmd: ReviewCmd) -> CliRe
     match cmd {
         ReviewCmd::Show { key } => show(app, &c.review(&key).await?),
         ReviewCmd::Set { key, steps, checks } => {
+            llmtodo_core::review::check_items(&steps, &checks).map_err(CliError::Validation)?;
             let req = UpdateIssue {
                 description: BodyChange {
                     patches: vec![Patch::UpsertCollapsible {
@@ -161,7 +164,7 @@ async fn queue(app: &App, c: &llmtodo_client::Client, project: Option<String>) -
         return Ok(());
     }
     if rows.is_empty() {
-        outln!("Nothing waits on the reviewer.");
+        hprintln!("Nothing waits on the reviewer.");
         return Ok(());
     }
     let cell = |v: &Value| v.as_str().unwrap_or("-").to_string();
@@ -225,25 +228,25 @@ fn show(app: &App, r: &ReviewState) {
         app.out.ser(r);
         return;
     }
-    outln!("{} {} ({})", r.key, r.title, r.status);
+    hprintln!("{} {} ({})", r.key, safe(&r.title), r.status);
     match &r.section {
-        None => outln!("No review section."),
+        None => hprintln!("No review section."),
         Some(s) => {
-            outln!("Steps to reproduce:");
+            hprintln!("Steps to reproduce:");
             for (ix, step) in s.steps.iter().enumerate() {
-                outln!("  {}. {step}", ix + 1);
+                hprintln!("  {}. {step}", ix + 1);
             }
-            outln!("What to check:");
+            hprintln!("What to check:");
             for check in &s.checks {
-                outln!("  - {check}");
+                hprintln!("  - {check}");
             }
         }
     }
     for a in &r.answers {
         let who = a.author.as_ref().map_or("someone", |a| a.name.as_str());
-        outln!("Round {}: {} by {who}", a.round, a.verdict.as_str());
+        hprintln!("Round {}: {} by {who}", a.round, a.verdict.as_str());
         if !a.feedback.is_empty() {
-            outln!("  {}", a.feedback);
+            hprintln!("  {}", a.feedback);
         }
     }
 }

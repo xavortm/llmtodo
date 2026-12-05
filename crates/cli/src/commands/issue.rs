@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use llmtodo_api_types::*;
 
-use crate::output::{errln, outln};
+use crate::output::{ehprintln, hprintln};
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -274,7 +274,7 @@ impl QueryArgs {
             && self.text.is_some()
             && let Some(p) = projects.first()
         {
-            errln!(
+            ehprintln!(
                 "note: searching project {p} only, the default from .llmtodo.toml; pass --all-projects to search every project"
             );
         }
@@ -356,8 +356,21 @@ pub struct CreateArgs {
     #[arg(long)]
     pub estimate_minutes: Option<u32>,
     /// Estimated token cost in USD. A claim needs this.
-    #[arg(long)]
+    #[arg(long, value_parser = usd)]
     pub estimate_cost: Option<f64>,
+}
+
+/// A finite dollar amount. JSON has no NaN or infinity, so serde would send
+/// them as null, and the estimate would be dropped with no error (LLM-850).
+pub fn usd(s: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() => Ok(n),
+        Ok(n) if n.is_nan() || s.trim().to_ascii_lowercase().contains("inf") => {
+            Err(format!("{s:?} is not a finite number"))
+        }
+        Ok(_) => Err(format!("{s:?} is too large")),
+        Err(_) => Err(format!("{s:?} is not a number")),
+    }
 }
 
 #[derive(Args)]
@@ -459,7 +472,7 @@ pub struct UpdateArgs {
     pub estimate_minutes: Option<u32>,
     /// Estimated token cost in USD. Changing a set estimate needs
     /// --estimate-reason.
-    #[arg(long)]
+    #[arg(long, value_parser = usd)]
     pub estimate_cost: Option<f64>,
     /// The spec change that justifies changing a set estimate.
     #[arg(long)]
@@ -702,10 +715,10 @@ async fn update_issue(app: &App, c: &llmtodo_client::Client, mut a: Box<UpdateAr
 async fn claim_issue(app: &App, c: &llmtodo_client::Client, key: &str, steal: bool) -> CliResult {
     let r = c.claim(key, &ClaimRequest { steal }).await?;
     for w in &r.warnings {
-        errln!("warning: {w}");
+        ehprintln!("warning: {w}");
     }
     if !r.changed {
-        errln!(
+        ehprintln!(
             "warning: this session already holds {}; another agent that shares this session may be working on it. Give each subagent its own LLMTODO_SESSION.",
             r.issue.key
         );
@@ -713,7 +726,7 @@ async fn claim_issue(app: &App, c: &llmtodo_client::Client, key: &str, steal: bo
     if app.out.json {
         app.out.ser(&r);
     } else {
-        outln!(
+        hprintln!(
             "{} {} by {}",
             r.issue.key,
             if r.changed {
@@ -734,7 +747,7 @@ async fn claim_issue(app: &App, c: &llmtodo_client::Client, key: &str, steal: bo
 async fn analyze_issue(app: &App, c: &llmtodo_client::Client, key: &str, done: bool) -> CliResult {
     let r = c.analyze(key, &AnalyzeRequest { done }).await?;
     for w in &r.warnings {
-        errln!("warning: {w}");
+        ehprintln!("warning: {w}");
     }
     if app.out.json {
         app.out.ser(&r);
@@ -745,7 +758,7 @@ async fn analyze_issue(app: &App, c: &llmtodo_client::Client, key: &str, done: b
             (true, true) => "no longer analyzing",
             (true, false) => "had no analyzing mark from this session",
         };
-        outln!("{} {what}", r.issue.key);
+        hprintln!("{} {what}", r.issue.key);
     }
     Ok(())
 }
@@ -871,7 +884,7 @@ async fn ask_question(
             "waiting_on": d.issue.waiting_on,
         }));
     } else if let Some(q) = asked {
-        outln!("{} {}: {}", d.issue.key, q.id, q.text);
+        hprintln!("{} {}: {}", d.issue.key, q.id, q.text);
     }
     Ok(())
 }
@@ -913,7 +926,7 @@ fn print_answer_result(app: &App, d: &IssueDetail, id: &str) {
             "waiting_on": d.issue.waiting_on,
         }));
     } else {
-        outln!(
+        hprintln!(
             "{} {}: {} ({open} open)",
             d.issue.key,
             q.map_or(id, |q| q.id.as_str()),
@@ -945,15 +958,15 @@ async fn list_questions(
     if app.out.json {
         app.out.ser(&rows);
     } else if rows.is_empty() {
-        outln!("No questions.");
+        hprintln!("No questions.");
     } else {
         for r in &rows {
-            outln!("{} {}  {}", r.key, r.question.id, r.question.text);
+            hprintln!("{} {}  {}", r.key, r.question.id, r.question.text);
             for o in &r.question.options {
-                outln!("    {}) {}", o.letter, o.text);
+                hprintln!("    {}) {}", o.letter, o.text);
             }
             if let Some(a) = &r.question.answer {
-                outln!("    Answer: {a}");
+                hprintln!("    Answer: {a}");
             }
         }
     }
