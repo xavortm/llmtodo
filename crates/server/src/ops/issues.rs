@@ -449,7 +449,7 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         let new = wt
             .map(|wt| llmtodo_core::absolute_path("worktree", wt))
             .transpose()?
-            .filter(|wt| !wt.is_empty())
+            .filter(|wt| !wt.trim().is_empty())
             .map(str::to_string);
         let new_host = new.as_ref().and(w.ctx.client.host.clone());
         if new != worktree || new_host != host {

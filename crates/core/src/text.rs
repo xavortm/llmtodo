@@ -57,7 +57,7 @@ impl fmt::Display for LineError {
         match self {
             LineError::ControlCharacter { field } => write!(
                 f,
-                "{field} must be one line, with no newlines, tabs or other control characters"
+                "{field} must be one line, with no newlines, tabs, other control characters or bidi overrides"
             ),
             LineError::RelativePath { field, value } => {
                 write!(f, "{field} must be an absolute path, got {value:?}")
@@ -102,10 +102,16 @@ pub fn single_line<'a>(field: &str, value: &'a str, max: usize) -> Result<&'a st
 }
 
 /// [`single_line`] for a path that must also be absolute, such as a
-/// worktree. An empty value passes.
+/// worktree. A path is not trimmed: a space at its end is part of a folder
+/// name. A blank value passes.
 pub fn absolute_path<'a>(field: &str, value: &'a str) -> Result<&'a str, LineError> {
-    let value = single_line(field, value, MAX_PATH)?;
-    if !value.is_empty() && !std::path::Path::new(value).is_absolute() {
+    if value.chars().any(breaks_a_line) {
+        return Err(LineError::ControlCharacter {
+            field: field.to_string(),
+        });
+    }
+    single_line(field, value, MAX_PATH)?;
+    if !value.trim().is_empty() && !std::path::Path::new(value).is_absolute() {
         return Err(LineError::RelativePath {
             field: field.to_string(),
             value: value.to_string(),
@@ -159,7 +165,11 @@ mod tests {
 
     #[test]
     fn paths_must_be_absolute() {
-        assert_eq!(absolute_path("worktree", " /tmp/wt "), Ok("/tmp/wt"));
+        assert_eq!(
+            absolute_path("worktree", "/tmp/my disk "),
+            Ok("/tmp/my disk ")
+        );
+        assert!(absolute_path("worktree", "/tmp/wt\n").is_err());
         assert_eq!(absolute_path("worktree", ""), Ok(""));
         let e = absolute_path("worktree", "rel/path").unwrap_err();
         assert_eq!(e.rule(), "absolute_path");

@@ -585,28 +585,19 @@ async fn single_line_fields_refuse_newlines_control_characters_and_length() {
         .await;
     assert_eq!(s, 422, "{v}");
 
-    // The branch and worktree a claim records follow the same rules.
+    // A claim copies the context's branch and worktree to the git panel.
+    // A bad one is dropped there, and the request still works.
+    let c = t.issue("Claimed", json!({})).await;
     let mut bad = agent("bad-git");
     bad.0.branch = Some("a\nb".into());
-    let (s, v) = t
-        .call(&bad, "POST", &format!("/v1/issues/{k}/claim"), json!({}))
-        .await;
-    assert_eq!(
-        (s, &v["error"]["details"]["field"]),
-        (422, &json!("branch")),
-        "{v}"
-    );
-    let mut bad = agent("bad-git");
     bad.0.worktree = Some("rel/path".into());
-    let (s, v) = t
-        .call(&bad, "POST", &format!("/v1/issues/{k}/claim"), json!({}))
+    t.ok(&bad, "POST", &format!("/v1/issues/{c}/claim"), json!({}))
         .await;
-    assert_eq!(
-        (s, &v["error"]["details"]["rule"]),
-        (422, &json!("absolute_path")),
-        "{v}"
-    );
-
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{c}"), Value::Null)
+        .await;
+    assert_eq!(v["git"]["branch"], Value::Null, "{}", v["git"]);
+    assert_eq!(v["git"]["worktree"], Value::Null, "{}", v["git"]);
     // A long model ID, such as a Bedrock ARN, fits.
     let mut arn = agent("arn");
     arn.0.actor.model = Some(format!("arn:aws:bedrock:{}", "x".repeat(130)));

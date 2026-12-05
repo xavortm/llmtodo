@@ -237,8 +237,7 @@ pub async fn create(
 ) -> ApiResult<String> {
     let key =
         llmtodo_core::normalize_team_key(key).map_err(|e| ApiError::validation(e.to_string()))?;
-    let name = name.trim();
-    if name.is_empty() {
+    if name.trim().is_empty() {
         return Err(ApiError::validation("team name is empty"));
     }
     let id = new_id();

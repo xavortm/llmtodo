@@ -422,7 +422,7 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub branch: Option<String>,
     /// The worktree path for the git panel, or `none` to clear. A relative
-    /// path is made absolute from the current folder. This machine's host
+    /// path is resolved from the current folder. This machine's host
     /// name is stored with it.
     #[arg(long)]
     pub worktree: Option<String>,
@@ -589,7 +589,10 @@ fn preview_change(
 fn worktree_change(path: Option<String>) -> Result<Change<String>, CliError> {
     Ok(match text_change(path) {
         Change::Set(p) if !p.trim().is_empty() => {
-            let p = std::path::absolute(p.trim())
+            // The real path when it exists, so `..` and links resolve as
+            // git reports them; else the path made absolute as typed.
+            let p = std::fs::canonicalize(&p)
+                .or_else(|_| std::path::absolute(&p))
                 .map_err(|e| CliError::Usage(format!("--worktree: {e}")))?;
             Change::Set(p.to_string_lossy().into_owned())
         }
