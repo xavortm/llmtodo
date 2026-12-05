@@ -280,7 +280,11 @@ impl QueryArgs {
     /// Leaves out the default project when `--team` names a team it is not
     /// in (LLM-870).
     pub async fn check_default_project(&mut self, app: &App, c: &llmtodo_client::Client) {
-        if self.uses_default_project() && !app.default_project_fits(c, &self.team).await {
+        // A milestone lives in a project, so with one the project stays.
+        if self.uses_default_project()
+            && self.milestone.is_none()
+            && !app.default_project_fits(c, &self.team).await
+        {
             self.all_projects = true;
         }
     }
@@ -735,7 +739,8 @@ async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> C
         Some(p) => Some(p),
         None => {
             let teams: Vec<String> = a.team.iter().cloned().collect();
-            if app.default_project_fits(c, &teams).await {
+            // A milestone lives in a project, so with one the project stays.
+            if a.milestone.is_some() || app.default_project_fits(c, &teams).await {
                 app.project(None)
             } else {
                 None

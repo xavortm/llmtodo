@@ -2189,6 +2189,23 @@ async fn repo_config_problems_warn() {
     ]);
     assert!(stdout.contains("XYZ-1"), "{stdout}");
     assert!(stderr.contains("it is not in team XYZ;"), "{stderr}");
+    // A milestone lives in the project, so with one the project stays.
+    t.json("s1", &["milestone", "create", "v1", "--project", "alpha"]);
+    let (code, stdout, stderr) = run(&[
+        "--json",
+        "issue",
+        "create",
+        "-t",
+        "m",
+        "--team",
+        "XYZ",
+        "--milestone",
+        "v1",
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["project"], "alpha", "{v}");
+    assert!(!stderr.contains("note:"), "{stderr}");
     // A project with no teams fits every team.
     t.json("s1", &["project", "create", "Shared", "--slug", "shared"]);
     std::fs::write(&cfg, "team = \"ABC\"\nproject = \"shared\"\n").unwrap();
