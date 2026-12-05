@@ -5529,6 +5529,7 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
         "https:",
         "https://",
         "file:/tmp/f.txt",
+        "//evil.example/x",
     ] {
         let (s, v) = t.call(&o, "POST", &attach, json!({ "url": bad })).await;
         assert_eq!(s, 422, "{bad}: {v}");
@@ -5591,5 +5592,29 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
     let v = t.ok(&o, "GET", &path, Value::Null).await;
     assert!(kinds(&v).is_empty(), "{v}");
     assert_eq!(v["git"]["pr"], Value::Null);
+
+    // A PR a person attached stays when --pr moves on.
+    let hand = "https://github.com/o/r/pull/9";
+    t.ok(&o, "POST", &attach, json!({ "url": hand })).await;
+    t.ok(&o, "PATCH", &path, json!({ "pr": hand })).await;
+    let v = t
+        .ok(
+            &o,
+            "PATCH",
+            &path,
+            json!({ "pr": "HTTPS://GitHub.com/o/r/pull/10" }),
+        )
+        .await;
+    assert_eq!(
+        kinds(&v),
+        [
+            ("pull_request".to_string(), hand.to_string()),
+            (
+                "pull_request".to_string(),
+                "HTTPS://GitHub.com/o/r/pull/10".to_string()
+            )
+        ],
+        "{v}"
+    );
     t.stop().await;
 }

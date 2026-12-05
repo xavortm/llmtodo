@@ -1173,8 +1173,9 @@ pub struct UpdateIssue {
     /// it clears both.
     pub worktree: Change<String>,
     #[serde(default, skip_serializing_if = "Change::is_keep")]
-    /// The PR URL. It is also attached, so the GitHub sync follows it.
-    /// Clearing it clears the link but keeps the attachment.
+    /// The PR URL. It is also attached, so the GitHub sync follows it, in
+    /// place of the attachment the previous PR URL made. Clearing it removes
+    /// that attachment; one a person or the sync attached stays.
     pub pr: Change<String>,
     #[serde(default, skip_serializing_if = "Change::is_keep")]
     /// The preview build of the branch. The caller's host is stored with it.

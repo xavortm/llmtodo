@@ -1500,7 +1500,7 @@ async fn import_attachment(
         return Ok(());
     }
     let kind = match a["sourceType"].as_str() {
-        Some("github") if url.contains("/pull/") => "pull_request",
+        Some("github") if crate::store::attachments::pr_number(&url).is_some() => "pull_request",
         Some("github") if url.contains("/commit/") => "commit",
         _ => crate::store::attachments::guess_kind(&url).as_str(),
     };

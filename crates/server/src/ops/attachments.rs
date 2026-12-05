@@ -33,7 +33,8 @@ pub fn check_url(url: &str) -> ApiResult<()> {
             ["http", "https", "file"].contains(&s.to_ascii_lowercase().as_str())
                 && rest.strip_prefix("//").is_some_and(|t| !t.is_empty())
         }
-        None => url.starts_with('/') || url.starts_with("~/"),
+        // `//host/x` is a URL with no scheme, not a path.
+        None => (url.starts_with('/') && !url.starts_with("//")) || url.starts_with("~/"),
     };
     if !ok {
         return Err(ApiError::validation(format!(

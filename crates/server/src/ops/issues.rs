@@ -506,17 +506,25 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
         let new = p.map(str::to_string);
         if let Some(url) = &new {
             llmtodo_core::single_line("pr", url, llmtodo_core::MAX_PATH)?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
+            let web = url
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                || url
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+            if !web {
                 return Err(ApiError::validation(format!(
                     "the PR must be a web URL, got {url:?}"
                 )));
             }
+            super::attachments::check_url(url)?;
         }
         if new != pr {
-            // The new PR replaces the old one, so GitHub sync stops
-            // following a PR the issue no longer uses (LLM-856).
+            // The new PR replaces the attachment the old `--pr` made, so
+            // the issue no longer lists it (LLM-856). One a person or the
+            // GitHub sync attached stays.
             if let Some(old) = &pr
-                && let Some(old_id) = store::attachments::id_by_url(w.c(), id, old).await?
+                && let Some(old_id) = store::attachments::pr_attachment(w.c(), id, old).await?
             {
                 super::attachments::detach(w, &old_id).await?;
             }
@@ -530,7 +538,7 @@ async fn apply_git(w: &mut Write<'_>, id: &str, req: &UpdateIssue) -> ApiResult<
                 url,
                 None,
                 Some(store::attachments::guess_kind(url)),
-                "manual",
+                "pr",
                 serde_json::Value::Object(Default::default()),
             )
             .await?;
