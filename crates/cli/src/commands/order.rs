@@ -3,7 +3,7 @@
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
-use crate::output::outln;
+use crate::output::{hprintln, safe};
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -97,9 +97,9 @@ fn show(app: &App, v: &OrderView) {
         return app.out.ser(v);
     }
     if v.steps.is_empty() {
-        outln!("{} has no order.", v.parent);
+        hprintln!("{} has no order.", v.parent);
     } else {
-        outln!("Order of {}:", v.parent);
+        hprintln!("Order of {}:", v.parent);
         for s in &v.steps {
             for (i, l) in s.issues.iter().enumerate() {
                 let dot = match (i, s.done) {
@@ -107,14 +107,14 @@ fn show(app: &App, v: &OrderView) {
                     (0, false) => format!("{:>3} ○", s.step),
                     _ => "    │".to_string(),
                 };
-                outln!("{dot} {}  [{}]  {}", l.key, l.status.name, l.title);
+                hprintln!("{dot} {}  [{}]  {}", l.key, l.status.name, safe(&l.title));
             }
         }
     }
     if !v.unordered.is_empty() {
-        outln!("\nNo step:");
+        hprintln!("\nNo step:");
         for l in &v.unordered {
-            outln!("      {}  [{}]  {}", l.key, l.status.name, l.title);
+            hprintln!("      {}  [{}]  {}", l.key, l.status.name, safe(&l.title));
         }
     }
 }

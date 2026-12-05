@@ -16,7 +16,7 @@ use clap::{Args, Parser, Subcommand};
 use llmtodo_client::ClientError;
 use llmtodo_client::types::ErrorCode;
 
-use crate::output::{Out, err, errln};
+use crate::output::{Out, ehprintln, err, errln};
 
 #[derive(Parser)]
 #[command(
@@ -315,7 +315,7 @@ impl App {
                 "{question} Pass -y to confirm without a prompt."
             )));
         }
-        err!("{question} [y/N] ");
+        err!("{} [y/N] ", crate::output::safe(question));
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -422,7 +422,7 @@ fn main() -> ExitCode {
                     .as_str()
                     .unwrap_or("error")
                     .to_string();
-                errln!("error: {msg}");
+                ehprintln!("error: {msg}");
             }
             ExitCode::from(e.exit_code() as u8)
         }
