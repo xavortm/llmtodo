@@ -1096,8 +1096,101 @@ async fn only_the_owner_approves() {
     assert_eq!(v["error"]["details"]["reason"], "owner_only", "{v}");
     let (_, v) = t.answer(&k, "pass", "").await;
     assert_eq!(v["error"]["details"]["reason"], "not_agent_review", "{v}");
-    let (s, _) = t.answer(&k, "approved", "").await;
-    assert!(s < 300);
+    // LLM-855: another human, such as `LLMTODO_ACTOR=human:Mallory`, cannot
+    // approve either: only the owner can.
+    let mallory = ClientContext {
+        actor: ActorInput {
+            kind: ActorKind::Human,
+            name: Some("Mallory".into()),
+            harness: None,
+            model: None,
+            effort: None,
+        },
+        session_id: Some("mallory".into()),
+        ..Default::default()
+    };
+    let review = format!("/v1/issues/{k}/review");
+    let (s, v) = t
+        .call(
+            &mallory,
+            "POST",
+            &review,
+            json!({ "verdict": "approved", "feedback": "" }),
+        )
+        .await;
+    assert_eq!(s, 422, "{v}");
+    assert_eq!(v["error"]["details"]["reason"], "owner_only", "{v}");
+    // An agent that sends the override field gets no mark: only a human
+    // actor inside a harness is an override.
+    let odd_agent = ClientContext {
+        actor_override: Some("claude-code".into()),
+        ..agent("a9")
+    };
+    t.ok(
+        &odd_agent,
+        "PATCH",
+        &format!("/v1/issues/{k}"),
+        json!({ "title": "Renamed by an agent" }),
+    )
+    .await;
+    // An agent harness that names the owner still approves, and the
+    // activity log records the override.
+    let overridden = ClientContext {
+        actor_override: Some("claude-code".into()),
+        ..owner()
+    };
+    let (s, v) = t
+        .call(
+            &overridden,
+            "POST",
+            &review,
+            json!({ "verdict": "approved", "feedback": "" }),
+        )
+        .await;
+    assert!(s < 300, "{v}");
+    let page = t
+        .ok(
+            &owner(),
+            "GET",
+            &format!("/v1/activity?issue={k}"),
+            json!(null),
+        )
+        .await;
+    let marks: Vec<&Value> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override")
+        .collect();
+    assert_eq!(marks.len(), 1, "{page}");
+    assert_eq!(marks[0]["new"], "claude-code", "{page}");
+    // A relation changes two issues, and each gets one mark.
+    let other = t.issue(SECTION).await;
+    t.ok(
+        &overridden,
+        "POST",
+        &format!("/v1/issues/{other}/relations"),
+        json!({ "type": "blocks", "issue": k }),
+    )
+    .await;
+    for key in [&other, &k] {
+        let page = t
+            .ok(
+                &owner(),
+                "GET",
+                &format!("/v1/activity?issue={key}"),
+                json!(null),
+            )
+            .await;
+        let n = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["field"] == "actor_override")
+            .count();
+        assert_eq!(n, if key == &k { 2 } else { 1 }, "{key}: {page}");
+    }
+    assert_eq!(marks[0]["actor"]["is_owner"], true, "{page}");
     t.stop().await;
 }
 
@@ -1417,5 +1510,42 @@ async fn review_statuses_are_started_and_one_agent() {
     )
     .await;
     t.ok(&owner(), "DELETE", &in_review, json!({})).await;
+    t.stop().await;
+}
+
+/// LLM-855: a write that records no event of its own, such as a prune of
+/// old revisions, still leaves one override mark.
+#[tokio::test]
+async fn a_prune_by_an_overriding_agent_is_marked() {
+    let t = T::new().await;
+    let k = t.issue(SECTION).await;
+    for text in ["one", "two"] {
+        t.ok(
+            &owner(),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "body": text, "force": true }),
+        )
+        .await;
+    }
+    let overridden = ClientContext {
+        actor_override: Some("claude-code".into()),
+        ..owner()
+    };
+    t.ok(
+        &overridden,
+        "POST",
+        "/v1/prune",
+        json!({ "revisions_before": "2100-01-01T00:00:00Z" }),
+    )
+    .await;
+    let page = t.ok(&owner(), "GET", "/v1/activity", json!(null)).await;
+    let marks = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["field"] == "actor_override")
+        .count();
+    assert_eq!(marks, 1, "{page}");
     t.stop().await;
 }
