@@ -351,6 +351,22 @@ pub async fn delete(w: &mut Write<'_>, r: &str) -> ApiResult<String> {
     // their step.
     super::order::leave(w, &row).await?;
     store::issues::trash(w.c(), &row.id).await?;
+    // LLM-866: the live children move to the top level, each with an entry
+    // in its own activity. A restore attaches them again.
+    for child_id in store::issues::live_children(w.c(), &row.id).await? {
+        let child = issues::row(w.c(), &child_id).await?;
+        super::order::leave(w, &child).await?;
+        store::issues::set_parent(w.c(), None, &child_id).await?;
+        w.event(
+            EntityType::Issue,
+            &child_id,
+            Some(&child_id),
+            ActivityField::Parent,
+            j(&row.key),
+            None,
+        )
+        .await?;
+    }
     if let Some((claim_id, _, _)) = live_claim(w, &row.id).await? {
         end_claim(w, &row.id, &claim_id, "deleted").await?;
     }
@@ -380,6 +396,26 @@ pub async fn restore(w: &mut Write<'_>, r: &str, req: RestoreRequest) -> ApiResu
                 )));
             }
             store::issues::untrash(w.c(), &id).await?;
+            // LLM-866: the children the trash moved to the top level come
+            // back when they still have no parent and no cycle forms.
+            if let Some(since) = &row.deleted_at {
+                let key = serde_json::Value::String(row.key.clone()).to_string();
+                for child_id in store::issues::detached_by_trash(w.c(), &key, since).await? {
+                    if child_id == id || issues::is_ancestor(w.c(), &child_id, &id).await? {
+                        continue;
+                    }
+                    store::issues::set_parent(w.c(), Some(id.clone()), &child_id).await?;
+                    w.event(
+                        EntityType::Issue,
+                        &child_id,
+                        Some(&child_id),
+                        ActivityField::Parent,
+                        None,
+                        j(&row.key),
+                    )
+                    .await?;
+                }
+            }
             // The task came back with no step, so the order stays as it
             // is. The rewrite keeps the parent's order edges exact anyway.
             if let Some(parent) = &row.parent_id {

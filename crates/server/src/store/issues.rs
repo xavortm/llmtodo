@@ -1780,6 +1780,38 @@ pub async fn move_team(
     Ok(())
 }
 
+/// The IDs of an issue's live children.
+pub async fn live_children(c: &mut Conn, parent_id: &str) -> ApiResult<Vec<String>> {
+    Ok(backend::query_scalar(
+        "SELECT id FROM issues WHERE parent_id = ? AND deleted_at IS NULL ORDER BY number",
+    )
+    .bind(parent_id)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
+/// Live, top-level issues whose parent was cleared from `parent_key` (a
+/// JSON string, as the activity stores it) at or after `since`: the
+/// children a trash moved to the top level (LLM-866).
+pub async fn detached_by_trash(
+    c: &mut Conn,
+    parent_key: &str,
+    since: &str,
+) -> ApiResult<Vec<String>> {
+    Ok(backend::query_scalar(
+        "SELECT i.id FROM issues i
+         WHERE i.parent_id IS NULL AND i.deleted_at IS NULL
+           AND EXISTS (SELECT 1 FROM activity a
+                       WHERE a.issue_id = i.id AND a.entity_id = i.id AND a.field = 'parent'
+                         AND a.old = ? AND a.new IS NULL AND a.created_at >= ?)
+         ORDER BY i.number",
+    )
+    .bind(parent_key)
+    .bind(since)
+    .fetch_all(&mut *c)
+    .await?)
+}
+
 pub async fn trash(c: &mut Conn, id: &str) -> ApiResult<()> {
     backend::query("UPDATE issues SET deleted_at = ?, updated_at = ? WHERE id = ?")
         .bind(now())

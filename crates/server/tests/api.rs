@@ -6114,3 +6114,63 @@ async fn reads_store_no_actor_and_executors_are_checked() {
     );
     t.stop().await;
 }
+
+/// LLM-866: trashing a parent moves its live children to the top level, and
+/// restoring it attaches again the ones that still have no parent.
+#[tokio::test]
+async fn a_trashed_parent_lets_its_children_go_and_takes_them_back() {
+    let t = T::new().await;
+    let o = owner();
+    let parent = t.issue("Parent", json!({})).await;
+    let kept = t.issue("Kept", json!({ "parent": parent })).await;
+    let moved = t.issue("Moved", json!({ "parent": parent })).await;
+    let trashed = t.issue("Trashed", json!({ "parent": parent })).await;
+    let other = t.issue("Other", json!({})).await;
+    let parent_of = |v: &Value| v["parent"].clone();
+    let get = |k: String| {
+        let t = &t;
+        let o = owner();
+        async move { t.ok(&o, "GET", &format!("/v1/issues/{k}"), json!({})).await }
+    };
+    t.ok(&o, "DELETE", &format!("/v1/issues/{trashed}"), json!({}))
+        .await;
+    t.ok(&o, "DELETE", &format!("/v1/issues/{parent}"), json!({}))
+        .await;
+    for k in [&kept, &moved] {
+        assert!(parent_of(&get(k.clone()).await).is_null(), "{k}");
+    }
+    let history = t
+        .ok(&o, "GET", &format!("/v1/issues/{kept}/history"), json!({}))
+        .await;
+    assert!(
+        history["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["field"] == "parent" && e["old"] == json!(parent)),
+        "{history}"
+    );
+    // A child given another parent meanwhile stays there.
+    t.ok(
+        &o,
+        "PATCH",
+        &format!("/v1/issues/{moved}"),
+        json!({ "parent": other }),
+    )
+    .await;
+    t.ok(
+        &o,
+        "POST",
+        &format!("/v1/issues/{parent}/restore"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(parent_of(&get(kept.clone()).await), json!(parent));
+    assert_eq!(parent_of(&get(moved.clone()).await), json!(other));
+    // The trashed child kept its parent all along.
+    let (_, v) = t
+        .call(&o, "GET", &format!("/v1/issues/{trashed}"), json!({}))
+        .await;
+    assert_eq!(v["parent"], json!(parent), "{v}");
+    t.stop().await;
+}
