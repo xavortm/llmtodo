@@ -543,22 +543,21 @@ fn has_path(o: &Map<String, Value>, path: &str) -> bool {
     }
 }
 
-/// Warns on stderr about each `--fields` name that no item has, so a typo
-/// does not pass as an empty answer (LLM-852). An empty list says nothing,
-/// since it has no fields to check.
+/// Warns on stderr when no `--fields` name matches any item, so a typo does
+/// not pass as an empty answer (LLM-852). It stays quiet when one name
+/// matches: the API leaves out optional fields that have no value, such as
+/// `estimate_minutes`, so a missing name alone is no typo. An empty list
+/// says nothing, since it has no fields to check.
 fn warn_unknown_fields(v: &Value, fields: &[String]) {
     let objects = pickable(v);
-    if objects.is_empty() {
+    if objects.is_empty()
+        || fields
+            .iter()
+            .any(|f| objects.iter().any(|o| has_path(o, f)))
+    {
         return;
     }
-    let unknown: Vec<&str> = fields
-        .iter()
-        .filter(|f| !objects.iter().any(|o| has_path(o, f)))
-        .map(String::as_str)
-        .collect();
-    if unknown.is_empty() {
-        return;
-    }
+    let unknown: Vec<&str> = fields.iter().map(String::as_str).collect();
     let mut known: Vec<&str> = objects
         .iter()
         .flat_map(|o| o.keys().map(String::as_str))
@@ -566,7 +565,7 @@ fn warn_unknown_fields(v: &Value, fields: &[String]) {
     known.sort_unstable();
     known.dedup();
     ehprintln!(
-        "warning: --fields names no field of this output: {}. Its fields: {}",
+        "warning: --fields matched no field of this output: {}. Empty optional fields are left out. Its fields: {}",
         unknown.join(", "),
         known.join(", ")
     );

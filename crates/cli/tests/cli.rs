@@ -1694,8 +1694,8 @@ async fn list_commands_print_tables_for_people() {
     t.stop().await;
 }
 
-/// `--fields` with a name the output lacks warns on stderr and names it
-/// (LLM-852).
+/// `--fields` that matches no field of the output warns on stderr and
+/// names the fields (LLM-852).
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_fields_warn() {
     let t = T::new().await;
@@ -1709,10 +1709,10 @@ async fn unknown_fields_warn() {
             String::from_utf8(out.stderr).unwrap(),
         )
     };
-    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "version,key"]);
-    assert_eq!(stdout.trim(), r#"{"key":"LLM-1"}"#);
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "version"]);
+    assert_eq!(stdout.trim(), "{}");
     assert!(
-        stderr.contains("warning: --fields names no field"),
+        stderr.contains("warning: --fields matched no field"),
         "{stderr}"
     );
     assert!(stderr.contains(": version."), "{stderr}");
@@ -1724,12 +1724,15 @@ async fn unknown_fields_warn() {
     let (_, stderr) = run(&["issue", "view", "LLM-1", "--fields", "nonexistent,also.not"]);
     assert!(stderr.contains("nonexistent, also.not"), "{stderr}");
 
-    // Known fields, nested ones and lists stay quiet.
-    let (_, stderr) = run(&["issue", "query", "--fields", "key,status.name"]);
-    assert!(stderr.is_empty(), "{stderr}");
+    // Known fields, nested ones and lists stay quiet. So does an optional
+    // field that is empty here, next to one that matches.
+    for fields in ["key,status.name", "key,score,cost_usd"] {
+        let (_, stderr) = run(&["issue", "query", "--fields", fields]);
+        assert!(!stderr.contains("--fields"), "{fields}: {stderr}");
+    }
     let (_, stderr) = run(&["issue", "query", "--status", "Done", "--fields", "nope"]);
     assert!(
-        !stderr.contains("warning"),
+        !stderr.contains("--fields"),
         "an empty list has no fields: {stderr}"
     );
     t.stop().await;
