@@ -324,7 +324,7 @@ Answer an owner question, such as `issue answer LLM-12 Q1 b`. A single option le
 
 - `<key>`
 - `<id>`: `Q1`, or just `1`
-- `<answer>`: The answer. It may run over several lines, but outside a code fence no line may be a `### Q<n>.` heading or a `+++` or `+++ Title` line, no code fence may stay open, and no line may end in a lone carriage return. An empty answer fails: `issue undo-answer` opens an answered question again
+- `<answer>`: The answer. It may run over several lines, but outside a code fence no line may be a `### Q<n>.` heading or a `+++` or `+++ Title` line, no code fence may stay open, and the answer may not hold a lone carriage return (`\r`). An empty answer fails: `issue undo-answer` opens an answered question again
 
 ### `llmtodo issue undo-answer`
 
