@@ -21,13 +21,18 @@ pub fn check_url(url: &str) -> ApiResult<()> {
     if url.is_empty() {
         return Err(ApiError::validation("attachment URL is empty"));
     }
-    let scheme = url.split_once(':').map(|(s, _)| s).filter(|s| {
+    let scheme = url.split_once(':').filter(|(s, _)| {
         s.len() > 1
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
     });
+    // An allowed scheme also needs `//` and something after it, so
+    // `https:` or `file:/etc/passwd` are refused.
     let ok = match scheme {
-        Some(s) => ["http", "https", "file"].contains(&s.to_ascii_lowercase().as_str()),
+        Some((s, rest)) => {
+            ["http", "https", "file"].contains(&s.to_ascii_lowercase().as_str())
+                && rest.strip_prefix("//").is_some_and(|t| !t.is_empty())
+        }
         None => url.starts_with('/') || url.starts_with("~/"),
     };
     if !ok {

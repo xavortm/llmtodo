@@ -5525,6 +5525,10 @@ async fn attachment_urls_are_checked_and_a_pr_replaces_the_last() {
         "rel/path",
         "ftp://example.com/f",
         "https://a.example/\nx",
+        "http:foo",
+        "https:",
+        "https://",
+        "file:/tmp/f.txt",
     ] {
         let (s, v) = t.call(&o, "POST", &attach, json!({ "url": bad })).await;
         assert_eq!(s, 422, "{bad}: {v}");
