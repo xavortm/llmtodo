@@ -453,6 +453,38 @@ async fn upsert_section_cannot_break_out() {
     t.stop().await;
 }
 
+/// LLM-846: `review set` refuses blank or multi-line steps and checks at
+/// once, not at the later move to a review status.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_set_refuses_blank_items() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "Work"]);
+    let set = |step: &str, check: &str| {
+        t.cmd(
+            "s1",
+            &[
+                "issue", "review", "set", "ABC-1", "--step", step, "--check", check,
+            ],
+        )
+        .output()
+        .unwrap()
+    };
+    let out = set("", "");
+    assert_eq!(out.status.code(), Some(6));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("step 1 is empty"), "{err}");
+    assert_eq!(set("Open it.", "  ").status.code(), Some(6));
+    assert_eq!(set("a\nb", "ok").status.code(), Some(6));
+    let v = t.json(
+        "s1",
+        &["issue", "view", "ABC-1", "--fields", "description_version"],
+    );
+    assert_eq!(v["description_version"], 1);
+    assert!(set("Open it.", "It opens.").status.success());
+    t.stop().await;
+}
+
 /// Every error prints the JSON error body with a code that matches the
 /// exit code, including errors that do not come from the server's handlers.
 #[tokio::test(flavor = "multi_thread")]
