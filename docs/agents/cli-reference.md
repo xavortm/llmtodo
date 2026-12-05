@@ -140,6 +140,7 @@ Create an issue
 - `--blocks <blocks>` (repeatable)
 - `--blocked-by <blocked_by>` (repeatable)
 - `--related <related>` (repeatable)
+- `--duplicate-of <duplicate_of>`: The original of this issue. The server adds a duplicate relation to it, which moves the new issue to the team's Duplicate status when the team has one. `--status Duplicate` needs this flag
 - `--estimate-minutes <estimate_minutes>`: Estimated agent working time in minutes. A claim needs this
 - `--estimate-cost <estimate_cost>`: Estimated token cost in USD. A claim needs this
 
