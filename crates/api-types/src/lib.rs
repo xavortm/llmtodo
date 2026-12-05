@@ -171,6 +171,12 @@ pub struct ClientContext {
     /// The server gives what is new to the ticket being written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_seconds: Option<u64>,
+    /// The agent harness the client detected, such as `claude-code`, when
+    /// `LLMTODO_ACTOR` still names a human. The call acts as that human,
+    /// and the server records an `actor_override` event on each issue or
+    /// other entity it changes (LLM-855).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -214,6 +220,11 @@ pub struct Actor {
 /// few round trips to a shared database, so the app's snapshot reads big
 /// pages: 50,000 issues take 10 (LLM-465).
 pub const MAX_ISSUE_PAGE: u32 = 5000;
+
+/// The highest model price, in USD per million tokens. A sanity cap, well
+/// below the point where a cost overflows f64 to infinity, which JSON sends
+/// as null (LLM-875).
+pub const MAX_MODEL_PRICE: f64 = 1_000_000.0;
 
 /// One page of a list. Pass `next_cursor` back as `cursor` for the next page.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1580,6 +1591,48 @@ pub struct ActorList {
 mod tests {
     use super::*;
 
+    /// LLM-840: sums saturate, and a count no request can use is caught.
+    #[test]
+    fn token_sums_saturate() {
+        let big = TokenUsage {
+            requests: 1,
+            input: u64::MAX,
+            output: u64::MAX,
+            ..TokenUsage::default()
+        };
+        let mut sum = big;
+        sum.add(&big);
+        assert_eq!((sum.requests, sum.input), (2, u64::MAX));
+        assert_eq!(sum.total(), u64::MAX);
+        assert!(!big.is_plausible());
+        let fine = TokenUsage {
+            requests: 2,
+            input: 2 * TokenUsage::MAX_PER_REQUEST,
+            ..TokenUsage::default()
+        };
+        assert!(fine.is_plausible());
+        assert!(TokenUsage::default().is_plausible());
+
+        // Two models' totals saturate too, as rows an older build stored can
+        // hold such counts.
+        let by_model = BTreeMap::from([("a".to_string(), big), ("b".to_string(), big)]);
+        let s = UsageSummary::build(by_model, &BTreeMap::new());
+        assert_eq!((s.total_tokens, s.requests), (u64::MAX, 2));
+    }
+
+    #[test]
+    fn model_prices_have_a_range() {
+        let p = |x: f64| ModelPrice {
+            output: x,
+            ..Default::default()
+        };
+        assert!(p(0.0).in_range());
+        assert!(p(MAX_MODEL_PRICE).in_range());
+        for bad in [-1.0, MAX_MODEL_PRICE * 2.0, 1e308, f64::INFINITY, f64::NAN] {
+            assert!(!p(bad).in_range(), "{bad}");
+        }
+    }
+
     #[test]
     fn error_codes_are_stable() {
         assert_eq!(ErrorCode::ClaimHeld.exit_code(), 4);
@@ -1736,17 +1789,41 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// The most tokens of one kind that one API request can use. A count
+    /// above it comes from a damaged or made-up transcript line (LLM-840).
+    pub const MAX_PER_REQUEST: u64 = 10_000_000;
+
+    /// The sums saturate, so a bad count can never overflow (LLM-840).
     pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_write_5m + self.cache_write_1h + self.cache_read
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+            .saturating_add(self.cache_read)
     }
 
     pub fn add(&mut self, o: &TokenUsage) {
-        self.requests += o.requests;
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_write_5m += o.cache_write_5m;
-        self.cache_write_1h += o.cache_write_1h;
-        self.cache_read += o.cache_read;
+        self.requests = self.requests.saturating_add(o.requests);
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_write_5m = self.cache_write_5m.saturating_add(o.cache_write_5m);
+        self.cache_write_1h = self.cache_write_1h.saturating_add(o.cache_write_1h);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+    }
+
+    /// Whether every count fits its requests: at most
+    /// [`Self::MAX_PER_REQUEST`] tokens of each kind per request.
+    pub fn is_plausible(&self) -> bool {
+        let max = self.requests.saturating_mul(Self::MAX_PER_REQUEST);
+        [
+            self.input,
+            self.output,
+            self.cache_write_5m,
+            self.cache_write_1h,
+            self.cache_read,
+        ]
+        .iter()
+        .all(|&n| n <= max)
     }
 
     /// `self - o`, or None when any count went down, such as after a new
@@ -1778,6 +1855,19 @@ pub struct ModelPrice {
 }
 
 impl ModelPrice {
+    /// Whether every price is from 0 to [`MAX_MODEL_PRICE`].
+    pub fn in_range(&self) -> bool {
+        [
+            self.input,
+            self.output,
+            self.cache_write_5m,
+            self.cache_write_1h,
+            self.cache_read,
+        ]
+        .iter()
+        .all(|x| (0.0..=MAX_MODEL_PRICE).contains(x))
+    }
+
     pub fn cost(&self, u: &TokenUsage) -> f64 {
         (u.input as f64 * self.input
             + u.output as f64 * self.output
@@ -1816,8 +1906,14 @@ impl UsageSummary {
             }
         }
         Self {
-            total_tokens: by_model.values().map(TokenUsage::total).sum(),
-            requests: by_model.values().map(|u| u.requests).sum(),
+            total_tokens: by_model
+                .values()
+                .map(TokenUsage::total)
+                .fold(0, u64::saturating_add),
+            requests: by_model
+                .values()
+                .map(|u| u.requests)
+                .fold(0, u64::saturating_add),
             cost_usd: cost.map(|c: f64| (c * 10_000.0).round() / 10_000.0),
             unpriced_models: unpriced,
             by_model,

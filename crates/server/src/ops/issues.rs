@@ -206,7 +206,8 @@ pub async fn create(
     let t = now();
     let completed = (!status.kind().is_open()).then(|| t.clone());
     let priority = req.priority.unwrap_or(Priority::None).as_number() as i64;
-    let wanted_executor = serde_json::to_string(&req.wanted_executor.clone().unwrap_or_default())?;
+    let wanted = executor(req.wanted_executor.clone().unwrap_or_default())?;
+    let wanted_executor = serde_json::to_string(&wanted)?;
     store::issues::insert(
         w.c(),
         &id,
@@ -927,8 +928,25 @@ pub(crate) async fn wait_on_review(
     Ok(())
 }
 
+/// A wanted executor as stored: checked and normalized (LLM-854). A change
+/// queued offline before the check, which it would refuse, replays as it
+/// was sent.
+fn executor(we: WantedExecutor) -> ApiResult<WantedExecutor> {
+    match we.normalized() {
+        Ok(n) => Ok(n),
+        Err(_) if crate::offline::replaying() => Ok(we),
+        Err(e) => Err(ApiError::validation(e)),
+    }
+}
+
 async fn apply_executor(w: &mut Write<'_>, row: &IssueRow, we: &WantedExecutor) -> ApiResult<bool> {
     let old = row.executor();
+    // Sending the stored value again is no change, even one stored before
+    // the check.
+    if *we == old {
+        return Ok(false);
+    }
+    let we = &executor(we.clone())?;
     if *we != old {
         store::issues::set_executor(w.c(), serde_json::to_string(we)?, &row.id).await?;
         w.event(

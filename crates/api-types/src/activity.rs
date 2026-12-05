@@ -139,6 +139,7 @@ open_enum!(
         Claimed => "claimed",
         Ended => "ended",
         Actor => "actor",
+        ActorOverride => "actor_override",
         RelationAdded => "relation_added",
         RelationRemoved => "relation_removed",
         CommentAdded => "comment_added",

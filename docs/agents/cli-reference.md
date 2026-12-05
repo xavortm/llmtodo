@@ -704,7 +704,7 @@ Save the filters of `issue query` under a name
 - `--default-team <default_team>`: Team key, or `none`
 - `--github-poll-seconds <github_poll_seconds>`
 - `--sync-folder <sync_folder>`: Folder for `sync push` and `sync pull`, such as a Dropbox folder
-- `--model-price <model_price>` (repeatable): USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`. Cache prices default to 1.25x, 2x and 0.1x input. Repeat for several
+- `--model-price <model_price>` (repeatable): USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`. Cache prices default to 1.25x, 2x and 0.1x input. Each price is from 0 to 1000000, so without cache prices the input is at most 500000. Repeat for several
 
 ### `llmtodo actor list`
 
