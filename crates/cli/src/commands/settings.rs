@@ -20,7 +20,8 @@ pub enum SettingsCmd {
         #[arg(long)]
         sync_folder: Option<String>,
         /// USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`.
-        /// Cache prices default to 1.25x, 2x and 0.1x input. Repeat for several.
+        /// Cache prices default to 1.25x, 2x and 0.1x input. Each price is at most
+        /// 1000000. Repeat for several.
         #[arg(long)]
         model_price: Vec<String>,
     },
@@ -61,13 +62,20 @@ pub async fn run(app: &App, cmd: SettingsCmd) -> CliResult {
                     cache_write_1h: at(3, n[0] * 2.0),
                     cache_read: at(4, n[0] * 0.1),
                 };
-                // A huge input price makes the default cache prices infinite.
+                // A huge price makes costs overflow, and the default cache
+                // prices grow from the input price (LLM-875).
+                let max = llmtodo_api_types::MAX_MODEL_PRICE;
+                if n.iter().any(|x| *x > max) {
+                    return Err(CliError::Usage(format!(
+                        "prices must be from 0 to {max} USD per million tokens: {p:?}"
+                    )));
+                }
                 if [price.cache_write_5m, price.cache_write_1h]
                     .iter()
-                    .any(|x| !x.is_finite())
+                    .any(|x| *x > max)
                 {
                     return Err(CliError::Usage(format!(
-                        "the input price is too large for the default cache prices: {p:?}"
+                        "the input price is too large for the default cache prices, which must be at most {max} USD per million tokens: {p:?}"
                     )));
                 }
                 prices.insert(model.trim().to_string(), price);

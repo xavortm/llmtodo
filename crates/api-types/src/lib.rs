@@ -215,6 +215,10 @@ pub struct Actor {
 /// pages: 50,000 issues take 10 (LLM-465).
 pub const MAX_ISSUE_PAGE: u32 = 5000;
 
+/// The highest model price, in USD per million tokens. A higher one makes
+/// a cost overflow to infinity, which JSON sends as null (LLM-875).
+pub const MAX_MODEL_PRICE: f64 = 1_000_000.0;
+
 /// One page of a list. Pass `next_cursor` back as `cursor` for the next page.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Page<T> {

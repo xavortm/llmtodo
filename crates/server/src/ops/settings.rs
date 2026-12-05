@@ -63,9 +63,11 @@ pub async fn update(w: &mut Write<'_>, req: UpdateSettings) -> ApiResult<()> {
                 p.cache_read,
             ]
             .iter()
-            .any(|x| !x.is_finite() || *x < 0.0)
+            .any(|x| !x.is_finite() || *x < 0.0 || *x > MAX_MODEL_PRICE)
         }) {
-            return Err(ApiError::validation("prices must be zero or more"));
+            return Err(ApiError::validation(format!(
+                "prices must be from 0 to {MAX_MODEL_PRICE} USD per million tokens"
+            )));
         }
         let raw: Option<String> = store::settings::model_prices_raw(w.c()).await?;
         let mut stored: std::collections::BTreeMap<String, ModelPrice> = raw
