@@ -1598,6 +1598,12 @@ mod tests {
         };
         assert!(fine.is_plausible());
         assert!(TokenUsage::default().is_plausible());
+
+        // Two models' totals saturate too, as rows an older build stored can
+        // hold such counts.
+        let by_model = BTreeMap::from([("a".to_string(), big), ("b".to_string(), big)]);
+        let s = UsageSummary::build(by_model, &BTreeMap::new());
+        assert_eq!((s.total_tokens, s.requests), (u64::MAX, 2));
     }
 
     #[test]
@@ -1860,8 +1866,14 @@ impl UsageSummary {
             }
         }
         Self {
-            total_tokens: by_model.values().map(TokenUsage::total).sum(),
-            requests: by_model.values().map(|u| u.requests).sum(),
+            total_tokens: by_model
+                .values()
+                .map(TokenUsage::total)
+                .fold(0, u64::saturating_add),
+            requests: by_model
+                .values()
+                .map(|u| u.requests)
+                .fold(0, u64::saturating_add),
             cost_usd: cost.map(|c: f64| (c * 10_000.0).round() / 10_000.0),
             unpriced_models: unpriced,
             by_model,
