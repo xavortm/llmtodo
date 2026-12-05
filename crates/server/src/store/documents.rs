@@ -93,14 +93,19 @@ pub async fn search_documents(
 /// the project's slug, ID or name, as everywhere else (LLM-864).
 pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<DocRow> {
     let r = r.trim();
-    let row = if let Some((project, slug)) = r.split_once('/') {
+    // A document slug never holds a `/`, so the last one splits, and a
+    // project name may hold one. Names are not unique: an ID, then a slug
+    // wins over a name, as in `projects::resolve`.
+    let row = if let Some((project, slug)) = r.rsplit_once('/') {
         backend::query_as::<DocRow>(crate::sql!(
-            "{D_SELECT} WHERE (p.slug = ? COLLATE NOCASE OR p.id = ? OR p.name = ? COLLATE NOCASE) AND d.slug = ? COLLATE NOCASE ORDER BY p.deleted_at IS NOT NULL LIMIT 1"
+            "{D_SELECT} WHERE (p.slug = ? COLLATE NOCASE OR p.id = ? OR p.name = ? COLLATE NOCASE) AND d.slug = ? COLLATE NOCASE ORDER BY p.deleted_at IS NOT NULL, (p.id = ?) DESC, (p.slug = ? COLLATE NOCASE) DESC LIMIT 1"
         ))
         .bind(project)
         .bind(project)
         .bind(project)
         .bind(slug)
+        .bind(project)
+        .bind(project)
         .fetch_optional(&mut *conn)
         .await?
     } else {

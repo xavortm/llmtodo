@@ -560,7 +560,7 @@ Read a document by ID, `project/slug`, or a bare slug in the default project fro
 
 ### `llmtodo doc update`
 
-Change a title, replace the body, or patch one section
+Change a title, replace the body, or patch one section. The document is named as for `view`
 
 - `<doc>`
 - `--title <title>`
@@ -576,14 +576,20 @@ Change a title, replace the body, or patch one section
 
 ### `llmtodo doc delete`
 
+Move a document to the trash. Named as for `view`
+
 - `<doc>`
 
 ### `llmtodo doc history`
+
+A document's revisions. Named as for `view`
 
 - `<doc>`
 - `--bodies` (one of: true, false): Include the full text of every revision
 
 ### `llmtodo doc restore`
+
+Restore a trashed document, or an older revision. Named as for `view`
 
 - `<doc>`
 - `--revision <revision>`

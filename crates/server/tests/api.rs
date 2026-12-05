@@ -1773,6 +1773,56 @@ async fn documents_and_views() {
         )
         .await;
     assert_eq!(by_slug["id"], n["id"]);
+    // A slug wins over another project's name; a name may hold a `/`.
+    t.ok(
+        &owner(),
+        "POST",
+        "/v1/projects",
+        json!({ "name": "notebook", "slug": "nb2", "teams": ["ABC"] }),
+    )
+    .await;
+    t.ok(
+        &owner(),
+        "POST",
+        "/v1/documents",
+        json!({ "project": "nb2", "title": "Game Rules", "body": "other" }),
+    )
+    .await;
+    for _ in 0..3 {
+        let g = t
+            .ok(
+                &owner(),
+                "GET",
+                "/v1/documents/notebook%2Fgame-rules",
+                json!(null),
+            )
+            .await;
+        assert!(g["body"].as_str().unwrap().contains("Two points."), "{g}");
+    }
+    t.ok(
+        &owner(),
+        "POST",
+        "/v1/projects",
+        json!({ "name": "Client/Internal", "slug": "ci", "teams": ["ABC"] }),
+    )
+    .await;
+    let ci = t
+        .ok(
+            &owner(),
+            "POST",
+            "/v1/documents",
+            json!({ "project": "ci", "title": "Spec", "body": "x" }),
+        )
+        .await;
+    let g = t
+        .ok(
+            &owner(),
+            "GET",
+            "/v1/documents/Client%2FInternal%2Fspec",
+            json!(null),
+        )
+        .await;
+    assert_eq!(g["id"], ci["id"]);
     // LLM-53: text search finds a term that only a document holds.
     t.ok(&owner(), "POST", "/v1/documents", json!({ "project": "notebook", "title": "Architecture", "body": "The server owns the websocket fanout.\n" })).await;
     let found = t

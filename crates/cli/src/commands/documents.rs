@@ -22,9 +22,7 @@ pub enum DocCmd {
     },
     /// Read a document by ID, `project/slug`, or a bare slug in the default
     /// project from `.llmtodo.toml`.
-    View {
-        doc: String,
-    },
+    View { doc: String },
     Create {
         title: String,
         #[arg(long)]
@@ -36,7 +34,8 @@ pub enum DocCmd {
         #[arg(long)]
         body_file: Option<PathBuf>,
     },
-    /// Change a title, replace the body, or patch one section.
+    /// Change a title, replace the body, or patch one section. The document
+    /// is named as for `view`.
     Update {
         doc: String,
         #[arg(long)]
@@ -63,15 +62,17 @@ pub enum DocCmd {
         #[arg(long, requires = "replace")]
         with: Option<String>,
     },
-    Delete {
-        doc: String,
-    },
+    /// Move a document to the trash. Named as for `view`.
+    Delete { doc: String },
+    /// A document's revisions. Named as for `view`.
     History {
         doc: String,
         /// Include the full text of every revision.
         #[arg(long)]
         bodies: bool,
     },
+    /// Restore a trashed document, or an older revision. Named as for
+    /// `view`.
     Restore {
         doc: String,
         #[arg(long)]
