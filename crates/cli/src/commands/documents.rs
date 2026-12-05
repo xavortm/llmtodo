@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use llmtodo_api_types::*;
 
+use crate::output::outln;
 use crate::{App, CliError, CliResult, read_text};
 
 #[derive(Subcommand)]
@@ -93,7 +94,7 @@ pub async fn run(app: &App, cmd: DocCmd) -> CliResult {
             if app.out.json {
                 app.out.ser(&d);
             } else {
-                println!(
+                outln!(
                     "{}/{}  {}  ·  version {}\n\n{}",
                     d.project,
                     d.slug,

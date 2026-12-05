@@ -3,6 +3,7 @@
 use clap::Args;
 use llmtodo_api_types::*;
 
+use crate::output::{errln, outln};
 use crate::{App, CliError, CliResult};
 
 #[derive(Args)]
@@ -32,7 +33,7 @@ pub async fn run(app: &App, a: ActivityArgs) -> CliResult {
         return Ok(());
     }
     follow(app, q, |e| {
-        println!("{}", serde_json::to_string(e).unwrap_or_default());
+        outln!("{}", serde_json::to_string(e).unwrap_or_default());
         false
     })
     .await
@@ -59,7 +60,7 @@ where
         })
     };
     let warn = |w: llmtodo_client::live::Warning| {
-        eprintln!("{}", serde_json::json!({ "warning": w.to_string() }));
+        errln!("{}", serde_json::json!({ "warning": w.to_string() }));
     };
     llmtodo_client::live::follow(first, connect, q, Default::default(), warn, each)
         .await

@@ -7,6 +7,7 @@ use clap::Subcommand;
 use llmtodo_api_types::*;
 use serde_json::{Value, json};
 
+use crate::output::outln;
 use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
@@ -160,7 +161,7 @@ async fn queue(app: &App, c: &llmtodo_client::Client, project: Option<String>) -
         return Ok(());
     }
     if rows.is_empty() {
-        println!("Nothing waits on the reviewer.");
+        outln!("Nothing waits on the reviewer.");
         return Ok(());
     }
     let cell = |v: &Value| v.as_str().unwrap_or("-").to_string();
@@ -224,25 +225,25 @@ fn show(app: &App, r: &ReviewState) {
         app.out.ser(r);
         return;
     }
-    println!("{} {} ({})", r.key, r.title, r.status);
+    outln!("{} {} ({})", r.key, r.title, r.status);
     match &r.section {
-        None => println!("No review section."),
+        None => outln!("No review section."),
         Some(s) => {
-            println!("Steps to reproduce:");
+            outln!("Steps to reproduce:");
             for (ix, step) in s.steps.iter().enumerate() {
-                println!("  {}. {step}", ix + 1);
+                outln!("  {}. {step}", ix + 1);
             }
-            println!("What to check:");
+            outln!("What to check:");
             for check in &s.checks {
-                println!("  - {check}");
+                outln!("  - {check}");
             }
         }
     }
     for a in &r.answers {
         let who = a.author.as_ref().map_or("someone", |a| a.name.as_str());
-        println!("Round {}: {} by {who}", a.round, a.verdict.as_str());
+        outln!("Round {}: {} by {who}", a.round, a.verdict.as_str());
         if !a.feedback.is_empty() {
-            println!("  {}", a.feedback);
+            outln!("  {}", a.feedback);
         }
     }
 }
