@@ -11,7 +11,7 @@
 //! The view sends nothing itself: an answer goes through
 //! the workspace, which updates the app's copy and the server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
@@ -132,8 +132,29 @@ pub struct AnswerInputs {
     /// Feedback fields to empty on their next draw, after the server took
     /// the answer. Emptying a field needs the window.
     clear_feedback: std::collections::HashSet<IssueId>,
+    /// The answers on their way to the server, oldest first, so a refused
+    /// one can come back to its field (LLM-881).
+    sent: VecDeque<SentAnswer>,
+    /// The text of a refused answer, put back in its field on the field's
+    /// next draw. Setting a field's text needs the window.
+    restore: HashMap<(IssueId, u32), String>,
+    /// Why a question's last answer was refused, shown under its card until
+    /// the owner edits the field or answers again.
+    errors: HashMap<(IssueId, u32), SharedString>,
     /// Drops fields the app no longer shows whenever the store changes.
     _store: Subscription,
+}
+
+/// An answer the server has not taken yet. Writes to one issue come back
+/// in the order they were sent, so the oldest one of a key is the one a
+/// result is about.
+struct SentAnswer {
+    key: SharedString,
+    issue: IssueId,
+    number: u32,
+    /// The typed text. `None` for a picked option, which has no text to
+    /// put back.
+    typed: Option<String>,
 }
 
 impl AnswerInputs {
@@ -151,6 +172,9 @@ impl AnswerInputs {
             inputs: HashMap::new(),
             feedback: HashMap::new(),
             clear_feedback: Default::default(),
+            sent: VecDeque::new(),
+            restore: HashMap::new(),
+            errors: HashMap::new(),
             _store: store,
         }
     }
@@ -179,6 +203,12 @@ impl AnswerInputs {
         let feedback = &self.feedback;
         self.clear_feedback
             .retain(|issue| feedback.contains_key(issue));
+        // A refused answer's question is open again only once the server's
+        // copy comes, after the refusal. So its text and error stay while
+        // the issue does.
+        let kept = |&(issue, _): &(IssueId, u32)| store.get(issue).is_some_and(|i| !i.deleted);
+        self.restore.retain(|k, _| kept(k));
+        self.errors.retain(|k, _| kept(k));
     }
 
     /// How many answer fields and feedback fields it holds, for tests.
@@ -198,7 +228,9 @@ impl AnswerInputs {
     ) -> Entity<InputState> {
         let number = q.number;
         if let Some((input, _)) = self.inputs.get(&(issue, number)) {
-            return input.clone();
+            let input = input.clone();
+            self.put_back(issue, number, &input, window, cx);
+            return input;
         }
         let placeholder = if q.is_choice() {
             "Or type your own answer"
@@ -207,7 +239,13 @@ impl AnswerInputs {
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let events = self.events.clone();
-        let sub = cx.subscribe_in(&input, window, move |_, state, event, window, cx| {
+        let sub = cx.subscribe_in(&input, window, move |this, state, event, window, cx| {
+            // An edit answers the error, so it goes.
+            if let InputEvent::Change = event
+                && this.errors.remove(&(issue, number)).is_some()
+            {
+                cx.notify();
+            }
             if let InputEvent::PressEnter { .. } = event {
                 let text = state.read(cx).value().to_string();
                 let events = events.clone();
@@ -227,7 +265,87 @@ impl AnswerInputs {
             }
         });
         self.inputs.insert((issue, number), (input.clone(), sub));
+        self.put_back(issue, number, &input, window, cx);
         input
+    }
+
+    /// Puts a refused answer's text back in its field, unless the owner
+    /// typed something new there meanwhile.
+    fn put_back(
+        &mut self,
+        issue: IssueId,
+        number: u32,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = self.restore.remove(&(issue, number)) else {
+            return;
+        };
+        if input.read(cx).value().trim().is_empty() {
+            input.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
+    }
+
+    /// Notes an answer on its way to the server under `key`. `typed` is the
+    /// text the owner typed, or `None` for a picked option.
+    pub fn sending(
+        &mut self,
+        key: SharedString,
+        issue: IssueId,
+        number: u32,
+        typed: Option<String>,
+    ) {
+        self.errors.remove(&(issue, number));
+        self.restore.remove(&(issue, number));
+        self.sent.push_back(SentAnswer {
+            key,
+            issue,
+            number,
+            typed,
+        });
+    }
+
+    /// The server took the oldest answer sent under `key`.
+    pub fn taken(&mut self, key: &str) {
+        self.take_sent(key);
+    }
+
+    /// The server refused the oldest answer sent under `key`. Its typed
+    /// text goes back to its field, and `error` shows under its card.
+    pub fn refused(&mut self, key: &str, error: SharedString, cx: &mut Context<Self>) {
+        let Some(sent) = self.take_sent(key) else {
+            return;
+        };
+        let at = (sent.issue, sent.number);
+        if let Some(text) = sent.typed {
+            self.restore.insert(at, text);
+        }
+        self.errors.insert(at, error);
+        cx.notify();
+    }
+
+    /// Shows `error` under the card of question `number` of `issue`, for an
+    /// answer the app refused before sending it.
+    pub fn set_error(
+        &mut self,
+        issue: IssueId,
+        number: u32,
+        error: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.errors.insert((issue, number), error);
+        cx.notify();
+    }
+
+    /// Why the last answer to question `number` of `issue` was refused.
+    pub fn error(&self, issue: IssueId, number: u32) -> Option<SharedString> {
+        self.errors.get(&(issue, number)).cloned()
+    }
+
+    fn take_sent(&mut self, key: &str) -> Option<SentAnswer> {
+        let ix = self.sent.iter().position(|s| s.key.as_ref() == key)?;
+        self.sent.remove(ix)
     }
 
     /// The review feedback field of `issue`, made on first use.
@@ -374,6 +492,7 @@ pub fn question_card(
     issue: IssueId,
     q: &Question,
     input: Option<Entity<InputState>>,
+    error: Option<SharedString>,
     selected: bool,
     events: ViewEvents,
     cx: &App,
@@ -503,6 +622,16 @@ pub fn question_card(
             )
         })
         .children(free_text)
+        .when_some(error, |d, error| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!("{id_base}-error")))
+                    .test_support()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(error),
+            )
+        })
         .into_any_element()
 }
 
@@ -835,10 +964,12 @@ impl Render for InboxView {
                 self.answers
                     .update(cx, |a, cx| a.input(e.issue, &e.question, window, cx)),
             );
+            let error = self.answers.read(cx).error(e.issue, e.question.number);
             rows.push(question_card(
                 e.issue,
                 &e.question,
                 input,
+                error,
                 selected == Some(ix),
                 self.events.clone(),
                 cx,

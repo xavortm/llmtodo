@@ -1028,3 +1028,72 @@ fn a_structure_breaking_answer_stays_open(cx: &mut TestAppContext) {
     let message = cx.read(|cx| view.read(cx).message().to_string());
     assert!(message.contains("would start a new question"), "{message}");
 }
+
+/// LLM-881: an answer the server refuses comes back to its field when the
+/// server's copy reopens the question, with the reason under the card. An
+/// edit to the field takes the reason away.
+#[gpui_kit::test]
+fn a_refused_answer_keeps_its_text_and_says_why(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    let issue = cx.read(|cx| view.read(cx).issue_by_key("LLM-111", cx).id);
+    let input = format!("q-{issue}-1-input");
+    let error = format!("q-{issue}-1-error");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |this, cx| this.run_command("inbox", window, cx));
+        window.render_frame(cx);
+        window.click(input.clone(), cx);
+        for key in ["n", "o", "enter"] {
+            window.press(key, cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(answers(&mut requests).len(), 1);
+    assert_eq!(inbox_keys(&view, cx), ["LLM-103 Q1"]);
+
+    view.update(cx, |this, cx| {
+        this.apply_event(
+            crate::model::backend::Event::WriteFailed {
+                key: "LLM-111".into(),
+                kind: WriteKind::Answer,
+                message: "the answer would start a new question".into(),
+                stale: false,
+                summary: None,
+            },
+            cx,
+        );
+    });
+    // The server's copy undoes the app's early answer.
+    let mut server = cx.read(|cx| view.read(cx).issue_by_key("LLM-111", cx).clone());
+    server.description = crate::model::demo::issues(&crate::model::demo::catalog())
+        .into_iter()
+        .find(|i| i.key.as_ref() == "LLM-111")
+        .unwrap()
+        .description;
+    server.open_questions = 1;
+    view.update(cx, |this, cx| this.receive_issue(server, cx));
+    assert_eq!(inbox_keys(&view, cx), ["LLM-111 Q1", "LLM-103 Q1"]);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let field = view.read(cx).answers().read(cx).get(issue, 1).unwrap();
+        assert_eq!(field.read(cx).value().as_ref(), "no");
+        assert!(window.find(error.clone()).visible());
+        assert_eq!(
+            view.read(cx).answers().read(cx).error(issue, 1).as_deref(),
+            Some("Could not answer: the answer would start a new question")
+        );
+        window.click(input.clone(), cx);
+        window.press("end", cx);
+        window.press("w", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let field = view.read(cx).answers().read(cx).get(issue, 1).unwrap();
+        assert_eq!(field.read(cx).value().as_ref(), "now");
+        assert_eq!(view.read(cx).answers().read(cx).error(issue, 1), None);
+        assert!(window.try_find(error.clone()).is_none());
+    })
+    .unwrap();
+}

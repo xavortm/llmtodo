@@ -3915,8 +3915,18 @@ impl Workspace {
             let key = self.store.read(cx).get(issue).map(|i| i.key.clone());
             let key = key.as_deref().unwrap_or("the issue");
             self.show_message(format!("Could not answer {key} {id}: {e}"), cx);
+            self.answers.update(cx, |a, cx| {
+                a.set_error(issue, number, format!("Could not answer: {e}").into(), cx)
+            });
             return;
         }
+        // Typed text, not a picked option, comes back to the field if the
+        // server refuses it (LLM-881).
+        let typed = self
+            .answers
+            .read(cx)
+            .get(issue, number)
+            .is_some_and(|i| i.read(cx).value().trim() == answer);
         let has_text = self
             .store
             .read(cx)
@@ -3973,6 +3983,13 @@ impl Workspace {
                 }
                 self.message = message.clone().into();
                 self.offer_answer_undo(issue, number, message, cx);
+                if self.backend.is_some()
+                    && let Some(key) = self.store.read(cx).get(issue).map(|i| i.key.clone())
+                {
+                    let typed = typed.then(|| answer.clone());
+                    self.answers
+                        .update(cx, |a, _| a.sending(key, issue, number, typed));
+                }
                 let update = llmtodo_client::types::UpdateIssue {
                     description: llmtodo_client::types::BodyChange {
                         patches: vec![llmtodo_core::Patch::AnswerQuestion { id, answer }],
