@@ -2300,3 +2300,19 @@ async fn repo_config_problems_warn() {
     assert!(!stderr.contains("note:"), "{stderr}");
     t.stop().await;
 }
+
+/// `file get` refuses a terminal (LLM-876), but a pipe still gets the file.
+/// Tests run with stdout piped, so the request goes on to the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn file_get_to_a_pipe_still_runs() {
+    let t = T::new().await;
+    let hash = "0".repeat(64);
+    assert_eq!(t.code("s1", &["--json", "file", "get", &hash]), 3);
+    let out = t.dir.path().join("out.bin");
+    let out = out.to_str().unwrap();
+    assert_eq!(
+        t.code("s1", &["--json", "file", "get", &hash, "-o", out]),
+        3
+    );
+    t.stop().await;
+}
