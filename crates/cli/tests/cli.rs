@@ -1547,6 +1547,28 @@ async fn human_output_escapes_control_characters() {
 
     let v = t.json("s1", &["issue", "view", "LLM-1"]);
     assert!(v["description"].as_str().unwrap().contains(evil), "{v}");
+
+    // Pretty JSON for a person: serde leaves C1 controls such as CSI as
+    // they are.
+    let out = t
+        .cmd(
+            "s1",
+            &[
+                "--human",
+                "issue",
+                "comment",
+                "add",
+                "LLM-1",
+                "-b",
+                "x\u{9b}31m",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains('\u{9b}'), "{text}");
+    assert!(text.contains("x\\u{9b}31m"), "{text}");
     t.stop().await;
 }
 
