@@ -463,13 +463,15 @@ pub async fn poll(st: &AppState, api: &impl GithubApi) -> ApiResult<GithubReport
 }
 
 pub async fn poll_with_gh(st: &AppState) -> ApiResult<GithubReport> {
-    let repos: i64 = store::github::repo_count(&mut st.pool().acquire().await?).await?;
+    let (repos, trashed) = store::github::repo_count(&mut st.pool().acquire().await?).await?;
     if repos == 0 {
+        let paused = if trashed > 0 {
+            "every linked repo is in a trashed project; restore it with `llmtodo project restore <project>`"
+        } else {
+            "no linked repos; run `llmtodo project link-repo <owner/name>`"
+        };
         let r = GithubReport {
-            paused: Some(
-                "no linked repos outside the trash; run `llmtodo project link-repo <owner/name>` or restore the project"
-                    .into(),
-            ),
+            paused: Some(paused.into()),
             last_poll_at: Some(Timestamp::now()),
             ..Default::default()
         };

@@ -96,9 +96,23 @@ async fn set_color(w: &mut Write<'_>, id: &str, old: Option<&str>, color: &str) 
 pub(crate) async fn live(w: &mut Write<'_>, r: &str) -> ApiResult<projects::ProjectRow> {
     let p = projects::resolve(w.c(), r).await?;
     if !crate::offline::replaying() {
-        projects::refuse_trashed(&p)?;
+        refuse_trashed(&p)?;
     }
     Ok(p)
+}
+
+/// Refuses a write into a trashed project with not_found and `trashed:
+/// true`, as for issues (LLM-859).
+pub(crate) fn refuse_trashed(p: &projects::ProjectRow) -> ApiResult<()> {
+    if p.deleted_at.is_none() {
+        return Ok(());
+    }
+    Err(ApiError::not_found("project", &p.slug)
+        .with_details(serde_json::json!({ "kind": "project", "ref": p.slug, "trashed": true }))
+        .with_message(format!(
+            "project {} is in the trash: restore it with `llmtodo project restore {}` first",
+            p.slug, p.slug
+        )))
 }
 
 /// A trashed project keeps its slug, so a new one cannot take it. The

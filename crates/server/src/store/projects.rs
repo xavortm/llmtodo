@@ -43,20 +43,6 @@ pub async fn resolve(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {
     resolve_preferring(conn, r, false).await
 }
 
-/// Refuses a write into a trashed project with not_found and `trashed:
-/// true`, as for issues (LLM-859).
-pub fn refuse_trashed(p: &ProjectRow) -> ApiResult<()> {
-    if p.deleted_at.is_none() {
-        return Ok(());
-    }
-    Err(ApiError::not_found("project", &p.slug)
-        .with_details(serde_json::json!({ "kind": "project", "ref": p.slug, "trashed": true }))
-        .with_message(format!(
-            "project {} is in the trash: restore it with `llmtodo project restore {}` first",
-            p.slug, p.slug
-        )))
-}
-
 /// Resolves a project to restore: a trashed one before a live one when a
 /// name matches both.
 pub async fn resolve_trashed(conn: &mut Conn, r: &str) -> ApiResult<ProjectRow> {

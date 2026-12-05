@@ -73,9 +73,10 @@ pub async fn save_poll(
     Ok(())
 }
 
-pub async fn repo_count(c: &mut Conn) -> ApiResult<i64> {
-    Ok(backend::query_scalar(
-        "SELECT count(*) FROM project_repos r JOIN projects p ON p.id = r.project_id WHERE p.deleted_at IS NULL",
+/// The linked repos: (in live projects, in trashed ones).
+pub async fn repo_count(c: &mut Conn) -> ApiResult<(i64, i64)> {
+    Ok(backend::query_as(
+        "SELECT coalesce(sum(CASE WHEN p.deleted_at IS NULL THEN 1 ELSE 0 END), 0), coalesce(sum(CASE WHEN p.deleted_at IS NULL THEN 0 ELSE 1 END), 0) FROM project_repos r JOIN projects p ON p.id = r.project_id",
     )
         .fetch_one(&mut *c)
         .await?)
