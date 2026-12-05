@@ -131,15 +131,14 @@ pub fn safe_text(s: &str) -> Cow<'_, str> {
 }
 
 /// Characters a terminal acts on, or that reorder or break the shown text:
-/// controls, bidi marks, overrides and isolates, and line separators.
+/// controls, bidi overrides and isolates, and line separators. The plain
+/// direction marks (LRM, RLM, ALM) stay: RTL text uses them, and they
+/// cannot reorder text against the writer's intent.
 fn unsafe_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{202a}'..='\u{202e}'
+            '\u{202a}'..='\u{202e}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{2028}'
                 | '\u{2029}'
@@ -571,6 +570,6 @@ mod tests {
         assert_eq!(safe_text("a\r\nb\rc"), "a\r\nb\\rc", "CRLF stays");
         assert_eq!(safe("a\r\n"), "a\\r\\n");
         assert_eq!(safe("x\u{202e}y\u{2028}"), "x\\u{202e}y\\u{2028}");
-        assert_eq!(safe("a\u{200f}b"), "a\\u{200f}b");
+        assert_eq!(safe("a\u{200f}b"), "a\u{200f}b", "RLM stays");
     }
 }
