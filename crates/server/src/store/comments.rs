@@ -57,12 +57,9 @@ pub async fn comments(
 }
 
 pub async fn comment_by_id(conn: &mut Conn, id: &str) -> ApiResult<(String, Comment)> {
-    let issue_id: String =
-        backend::query_scalar("SELECT issue_id FROM comments WHERE id = ? AND deleted_at IS NULL")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| ApiError::not_found("comment", id))?;
+    let issue_id = live_issue_of(conn, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("comment", id))?;
     let actors = actors::all(conn).await?;
     let r = backend::query_as::<CommentRow>(crate::sql!("{C_SELECT} WHERE c.id = ?"))
         .bind(id)
@@ -115,6 +112,15 @@ pub async fn live_issue_of(conn: &mut Conn, id: &str) -> ApiResult<Option<String
             .fetch_optional(&mut *conn)
             .await?,
     )
+}
+
+/// Whether a comment with this ID exists, deleted or not.
+pub async fn exists(conn: &mut Conn, id: &str) -> ApiResult<bool> {
+    let found: Option<String> = backend::query_scalar("SELECT id FROM comments WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(found.is_some())
 }
 
 /// Moves the replies of a comment to the top level.

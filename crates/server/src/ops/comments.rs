@@ -63,7 +63,11 @@ async fn check_parent(
             row.key
         ))
         .with_details(serde_json::json!({ "field": "parent_id", "reason": "other_issue" }))),
-        None if crate::offline::replaying() => Ok(None),
+        // A reply queued offline to a comment deleted meanwhile lands at
+        // the top level. A parent the database never had, such as one
+        // written offline that replayed with a new ID, is refused, so the
+        // outbox shows the failure.
+        None if crate::offline::replaying() && comments::exists(w.c(), &parent).await? => Ok(None),
         None => Err(ApiError::validation(format!(
             "comment {parent} does not exist or is deleted, so it cannot take a reply"
         ))
