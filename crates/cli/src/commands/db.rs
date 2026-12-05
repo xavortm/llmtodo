@@ -170,8 +170,7 @@ fn set_url(app: &App) -> CliResult {
             "Paste the Postgres connection string and press Enter. It shows as you paste, and goes only to the Keychain:"
         );
     }
-    let mut url = String::new();
-    std::io::stdin().read_line(&mut url)?;
+    let url = crate::read_stdin_line()?;
     let url = url.trim();
     dbcfg::check_url(url).map_err(CliError::Validation)?;
     dbcfg::store_keychain_url(url).map_err(CliError::Other)?;

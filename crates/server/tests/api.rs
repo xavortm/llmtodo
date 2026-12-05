@@ -439,6 +439,216 @@ async fn duplicates_name_the_clashing_value() {
     t.stop().await;
 }
 
+/// LLM-847: titles, names, branches, worktrees and actor parts are one
+/// short line. Each refusal is a validation error that names the field and
+/// the rule.
+#[tokio::test]
+async fn single_line_fields_refuse_newlines_control_characters_and_length() {
+    let t = T::new().await;
+    let o = owner();
+    t.ok(&o, "POST", "/v1/projects", json!({ "name": "Proj" }))
+        .await;
+    let k = t.issue("Fine", json!({})).await;
+    let long_title = "A".repeat(501);
+    let long_name = "n".repeat(101);
+    let cases = [
+        (
+            "POST",
+            "/v1/issues".to_string(),
+            json!({ "title": "line1\nline2" }),
+            "title",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/issues".into(),
+            json!({ "title": "ctrl\u{1}\u{7}\u{1b}[31mred" }),
+            "title",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/issues".into(),
+            json!({ "title": long_title }),
+            "title",
+            "max_length",
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{k}"),
+            json!({ "title": "a\rb" }),
+            "title",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/labels".into(),
+            json!({ "name": "nl\nlabel" }),
+            "label name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/labels".into(),
+            json!({ "name": long_name }),
+            "label name",
+            "max_length",
+        ),
+        (
+            "POST",
+            "/v1/projects".into(),
+            json!({ "name": "new\nline" }),
+            "project name",
+            "single_line",
+        ),
+        (
+            "PATCH",
+            "/v1/projects/proj".into(),
+            json!({ "name": "tab\there" }),
+            "project name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/projects/proj/milestones".into(),
+            json!({ "name": "m\n1" }),
+            "milestone name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/teams/ABC/statuses".into(),
+            json!({ "name": "s\nt", "type": "started" }),
+            "status name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/teams".into(),
+            json!({ "key": "XYZ", "name": "a\nb" }),
+            "team name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/views".into(),
+            json!({ "name": "v\nw", "query": {} }),
+            "view name",
+            "single_line",
+        ),
+        (
+            "POST",
+            "/v1/documents".into(),
+            json!({ "project": "proj", "title": "d\x1b", "body": "x" }),
+            "document title",
+            "single_line",
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{k}"),
+            json!({ "branch": "a\nb" }),
+            "branch",
+            "single_line",
+        ),
+        (
+            "PATCH",
+            format!("/v1/issues/{k}"),
+            json!({ "worktree": "relative/path" }),
+            "worktree",
+            "absolute_path",
+        ),
+    ];
+    for (method, path, body, field, rule) in cases {
+        let (s, v) = t.call(&o, method, &path, body.clone()).await;
+        assert_eq!(s, 422, "{method} {path} {body}: {v}");
+        let e = &v["error"];
+        assert_eq!(e["code"], "validation", "{v}");
+        assert_eq!(e["details"]["field"], field, "{body}: {v}");
+        assert_eq!(e["details"]["rule"], rule, "{body}: {v}");
+    }
+
+    // Unicode line separators and bidi overrides break a line too.
+    for title in ["a\u{2028}b", "a\u{2029}b", "a\u{202E}b", "a\u{2066}b"] {
+        let (s, v) = t
+            .call(&o, "POST", "/v1/issues", json!({ "title": title }))
+            .await;
+        assert_eq!(s, 422, "{title:?}: {v}");
+    }
+    // A document needs a slug with letters or digits.
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            "/v1/documents",
+            json!({ "project": "proj", "title": "???", "body": "x" }),
+        )
+        .await;
+    assert_eq!(s, 422, "{v}");
+
+    // A claim copies the context's branch and worktree to the git panel.
+    // A bad one is dropped there, and the request still works.
+    let c = t.issue("Claimed", json!({})).await;
+    let mut bad = agent("bad-git");
+    bad.0.branch = Some("a\nb".into());
+    bad.0.worktree = Some("rel/path".into());
+    t.ok(&bad, "POST", &format!("/v1/issues/{c}/claim"), json!({}))
+        .await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{c}"), Value::Null)
+        .await;
+    assert_eq!(v["git"]["branch"], Value::Null, "{}", v["git"]);
+    assert_eq!(v["git"]["worktree"], Value::Null, "{}", v["git"]);
+    // A bad host is cleaned, so the worktree keeps a host.
+    let c = t.issue("Claimed 2", json!({})).await;
+    let mut bad = agent("bad-host");
+    bad.0.host = Some("h\nx".into());
+    bad.0.worktree = Some("/tmp/wt-host".into());
+    t.ok(&bad, "POST", &format!("/v1/issues/{c}/claim"), json!({}))
+        .await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{c}"), Value::Null)
+        .await;
+    assert_eq!(v["git"]["worktree"], "/tmp/wt-host", "{}", v["git"]);
+    assert_eq!(v["git"]["host"], "hx", "{}", v["git"]);
+    assert_eq!(v["git"]["branch"], "bad-host-branch", "{}", v["git"]);
+    // The workspace name and a PR URL are one line too.
+    let (s, _) = t
+        .call(
+            &o,
+            "PATCH",
+            "/v1/settings",
+            json!({ "workspace_name": "a\nb" }),
+        )
+        .await;
+    assert_eq!(s, 422);
+    let (s, _) = t
+        .call(
+            &o,
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "pr": "https://github.com/o/r/pull/1\nx" }),
+        )
+        .await;
+    assert_eq!(s, 422);
+    // A long model ID, such as a Bedrock ARN, fits.
+    let mut arn = agent("arn");
+    arn.0.actor.model = Some(format!("arn:aws:bedrock:{}", "x".repeat(130)));
+    t.ok(&arn, "GET", "/v1/actors/me", Value::Null).await;
+
+    // An actor part with a newline is cleaned, so the caller still works.
+    let mut odd = agent("odd");
+    odd.0.actor.harness = Some("x\ny".into());
+    let v = t.ok(&odd, "GET", "/v1/actors/me", Value::Null).await;
+    assert_eq!(v["harness"], "xy", "{v}");
+
+    // Good values still work, trimmed, and a 500-character title fits.
+    let v = t
+        .ok(&o, "PATCH", &format!("/v1/issues/{k}"), json!({ "title": format!("  {}  ", "B".repeat(500)), "branch": "llm-1-x", "worktree": "/tmp/wt" }))
+        .await;
+    assert_eq!(v["title"].as_str().unwrap().len(), 500);
+    t.stop().await;
+}
+
 #[tokio::test]
 async fn labels_and_groups() {
     let t = T::new().await;
@@ -2278,6 +2488,27 @@ async fn answer_q1(t: &T, k: &str) -> Value {
     .await
 }
 
+/// LLM-845: an answer needs text. Only undo-answer opens a question again.
+#[tokio::test]
+async fn an_empty_answer_is_refused() {
+    let t = T::new().await;
+    let k = asked(&t).await;
+    answer_q1(&t, &k).await;
+    for blank in ["", "  "] {
+        let (code, body) = t
+            .call(
+                &owner(),
+                "PATCH",
+                &format!("/v1/issues/{k}"),
+                json!({ "patches": [{ "op": "answer_question", "id": "Q1", "answer": blank }] }),
+            )
+            .await;
+        assert_eq!(code, 422, "{body}");
+        assert_eq!(body["error"]["code"], "validation");
+    }
+    t.stop().await;
+}
+
 /// Undo reopens the question and waits on the owner again, and the
 /// description is the same text as before the answer.
 #[tokio::test]
@@ -3364,7 +3595,13 @@ async fn backfill_rebuilds_the_table_and_keeps_answer_authors() {
     // Answered, taken back, then answered by someone else: the newest wins.
     let again = t.issue("Again", json!({ "description": ONE_OPEN })).await;
     answer_as(&t, &a1, &again, "Q1", "one").await;
-    answer_as(&t, &o, &again, "Q1", "").await;
+    t.ok(
+        &a1,
+        "POST",
+        &format!("/v1/issues/{again}/questions/Q1/undo-answer"),
+        json!({}),
+    )
+    .await;
     answer_as(&t, &o, &again, "Q1", "two").await;
 
     // The answer is in the first revision, so no revision shows its author.

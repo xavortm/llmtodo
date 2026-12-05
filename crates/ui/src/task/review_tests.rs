@@ -109,6 +109,32 @@ fn the_panel_shows_steps_checks_and_both_buttons(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// LLM-659: the gap above the feedback field, the gap between it and the
+/// buttons, and the space under the buttons to the panel's bottom edge are
+/// the same.
+#[gpui_kit::test]
+fn the_controls_have_even_vertical_spacing(cx: &mut TestAppContext) {
+    let (handle, view, _) = open(cx);
+    in_review(handle, &view, SECTION, cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let check = window.find(("review-check", 0usize)).bounds();
+        let feedback = window.find("review-feedback").bounds();
+        let approve = window.find("review-approve").bounds();
+        let panel = window.find("review-panel").bounds();
+        let above = feedback.top() - check.bottom();
+        let between = approve.top() - feedback.bottom();
+        let below = panel.bottom() - approve.bottom();
+        let same = |a: gpui_kit::Pixels, b: gpui_kit::Pixels| (a - b).abs() <= gpui_kit::px(0.5);
+        assert!(
+            same(above, between) && same(between, below),
+            "above {above:?}, between {between:?}, below {below:?}"
+        );
+        assert!(between > gpui_kit::px(0.), "{between:?}");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn a_ticket_without_a_section_can_still_be_answered(cx: &mut TestAppContext) {
     let (handle, view, _) = open(cx);
@@ -966,6 +992,38 @@ fn agy_notes_sit_above_the_buttons(cx: &mut TestAppContext) {
         let second = window.find(("review-round", 2usize));
         assert!(approve.bounds().bottom() <= first.bounds().top());
         assert!(first.bounds().bottom() <= second.bounds().top());
+    })
+    .unwrap();
+}
+
+/// LLM-659: with an earlier round under the buttons, the buttons keep the
+/// same 8 px step below them as between the field and the buttons.
+#[gpui_kit::test]
+fn an_earlier_round_keeps_the_step_under_the_buttons(cx: &mut TestAppContext) {
+    let (handle, view, _) = open(cx);
+    let id = in_review(handle, &view, SECTION, cx);
+    set_reviews(
+        &view,
+        id,
+        vec![answer_by(
+            1,
+            ReviewVerdict::ChangesRequested,
+            "1. blocking: x.",
+            agy(),
+        )],
+        cx,
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let feedback = window.find("review-feedback").bounds();
+        let approve = window.find("review-approve").bounds();
+        let round = window.find(("review-round", 1usize)).bounds();
+        let between = approve.top() - feedback.bottom();
+        let below = round.top() - approve.bottom();
+        assert!(
+            (between - below).abs() <= gpui_kit::px(0.5),
+            "between {between:?}, below {below:?}"
+        );
     })
     .unwrap();
 }
