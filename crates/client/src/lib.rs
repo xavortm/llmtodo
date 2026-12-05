@@ -1111,10 +1111,18 @@ pub async fn find_server(data_dir: &Path, context: &ClientContext) -> Option<(Cl
     {
         return None;
     }
-    let found = check_server(&locked, data_dir, context).await?;
+    // A short wait: a server that stopped answering but still holds its
+    // port must not make every lookup wait the full request timeout.
+    let found = tokio::time::timeout(LOCK_RECORD_WAIT, check_server(&locked, data_dir, context))
+        .await
+        .ok()??;
     restore_server_json(data_dir, &locked);
     Some(found)
 }
+
+/// How long `find_server` waits for the health answer of a server named
+/// only in `server.lock`.
+const LOCK_RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// A client for the server that `info` names, and its health, when that
 /// server answers for `data_dir` with the same pid.
@@ -1150,8 +1158,9 @@ fn restore_server_json(data_dir: &Path, info: &ServerInfo) {
         return;
     }
     // Only while the lock still names this server: the server may have
-    // stopped since the lookup, which empties the record, and only the
-    // server that holds the lock writes it, so no newer server runs then.
+    // stopped since the lookup, which empties the record. A server that
+    // stops and another that starts between this check and the rename
+    // leave a stale `server.json`, which lookups check and skip.
     let still = read_lock_info(data_dir).is_some_and(|l| l.pid == info.pid && l.port == info.port);
     if !still || std::fs::rename(&tmp, data_dir.join("server.json")).is_err() {
         let _ = std::fs::remove_file(&tmp);
