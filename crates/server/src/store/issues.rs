@@ -645,10 +645,28 @@ fn like_pattern(word: &str) -> String {
     )
 }
 
+/// The `LIKE` pattern for a substring word. An emoji may come with or
+/// without a variation selector (U+FE0E, U+FE0F), in the text or in the
+/// query, so the pattern leaves them out: a trailing one is dropped, and
+/// one inside a sequence lets anything stand in its place.
+fn substring_pattern(word: &str) -> String {
+    let parts: Vec<String> = word
+        .split(['\u{FE0E}', '\u{FE0F}'])
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        })
+        .collect();
+    format!("%{}%", parts.join("%"))
+}
+
 /// Pushes the `fts` common table for full-text search over `search_fts`,
 /// with `key` as its first column and a score that is higher for better
 /// matches. `filter` adds a condition on the matched rows. A search of
-/// substrings only scores every row the same, so the newest comes first.
+/// substrings only scores every row the same, so the caller's next sort
+/// key orders them.
 pub fn push_text_matches(
     b: &mut QueryBuilder,
     backend: Backend,
@@ -691,7 +709,7 @@ pub fn push_text_matches(
         }
     };
     for w in &s.substrings {
-        let pattern = like_pattern(w);
+        let pattern = substring_pattern(w);
         b.push(format_args!(" AND (title {like} "))
             .push_bind(pattern.clone())
             .push(format_args!(" ESCAPE '\\' OR body {like} "))

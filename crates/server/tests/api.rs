@@ -4981,9 +4981,12 @@ async fn search_finds_words_inside_unspaced_text() {
         .issue("Привет мир 日本語のタスク über Straße", json!({}))
         .await;
     let b = t
-        .issue("Quiet issue", json!({ "description": "Ship it 🚀 today." }))
+        .issue(
+            "Quiet issue",
+            json!({ "description": "Ship it 🚀 today. ☀\u{FE0F}" }),
+        )
         .await;
-    let c = t.issue("Z̷̢a̶l̸g̵o ⭐", json!({})).await;
+    let c = t.issue("Z̷̢a̶l̸g̵o ⭐ ❤", json!({})).await;
     t.ok(
         &o,
         "POST",
@@ -5019,6 +5022,9 @@ async fn search_finds_words_inside_unspaced_text() {
     // An emoji stuck to a word searches both, each its own way.
     assert_eq!(search_keys(&t, "text", "🚀Ship").await, [b.as_str()]);
     assert_eq!(search_keys(&t, "text", "⭐").await, [c.as_str()]);
+    // A variation selector on either side does not count.
+    assert_eq!(search_keys(&t, "text", "❤\u{FE0F}").await, [c.as_str()]);
+    assert_eq!(search_keys(&t, "text", "☀").await, [b.as_str()]);
     assert_eq!(search_keys(&t, "text", "评论").await, [b.as_str()]);
     assert_eq!(search_keys(&t, "text", "Z̷̢a̶l̸g̵o").await, [c.as_str()]);
     if llmtodo_server::testing_postgres() {
