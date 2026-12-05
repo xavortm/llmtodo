@@ -73,6 +73,7 @@ fn filters(q: &IssueQuery) -> String {
         .filter(|(_, v)| match v {
             serde_json::Value::Null | serde_json::Value::Bool(false) => false,
             serde_json::Value::Array(a) => !a.is_empty(),
+            serde_json::Value::Object(o) => !o.is_empty(),
             serde_json::Value::String(s) => !s.is_empty(),
             _ => true,
         })
@@ -85,6 +86,18 @@ fn filters(q: &IssueQuery) -> String {
                     .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
                     .collect();
                 format!("{k}={}", items.join(","))
+            }
+            serde_json::Value::Object(o) => {
+                let pairs: Vec<String> = o
+                    .iter()
+                    .map(|(ok, ov)| {
+                        format!(
+                            "{ok}={}",
+                            ov.as_str().map_or_else(|| ov.to_string(), str::to_string)
+                        )
+                    })
+                    .collect();
+                format!("{k}={}", pairs.join(","))
             }
             other => format!("{k}={other}"),
         })

@@ -63,9 +63,10 @@ pub async fn run(app: &App, cmd: StatusCmd) -> CliResult {
             let all: Vec<Status> = teams.into_iter().flat_map(|t| t.statuses).collect();
             app.out.list(
                 &all,
-                &["TEAM", "POSITION", "NAME", "TYPE", "REVIEW", "COLOR"],
+                &["ID", "TEAM", "POSITION", "NAME", "TYPE", "REVIEW", "COLOR"],
                 |s| {
                     [
+                        s.id.to_string(),
                         s.team.clone(),
                         s.position.to_string(),
                         s.name.clone(),

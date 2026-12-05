@@ -1637,7 +1637,7 @@ async fn list_commands_print_tables_for_people() {
     };
     for (args, header, row) in [
         (&["label", "list"][..], "NAME", "Bug"),
-        (&["status", "list"][..], "TEAM", "In Progress"),
+        (&["status", "list"][..], "ID", "In Progress"),
         (&["team", "list"][..], "KEY", "llmtodo"),
         (&["project", "list"][..], "SLUG", "Tracker"),
         (&["actor", "list"][..], "KIND", "owner"),
