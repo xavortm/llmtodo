@@ -1744,24 +1744,22 @@ async fn unknown_fields_warn() {
     let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "version"]);
     assert_eq!(stdout.trim(), "{}");
     assert!(
-        stderr.contains("warning: --fields matched no field"),
+        stderr.contains("warning: no item of this output has --fields version."),
         "{stderr}"
     );
-    assert!(stderr.contains(": version."), "{stderr}");
     assert!(
         stderr.contains("description_version"),
         "lists the fields: {stderr}"
     );
 
-    let (_, stderr) = run(&["issue", "view", "LLM-1", "--fields", "nonexistent,also.not"]);
-    assert!(stderr.contains("nonexistent, also.not"), "{stderr}");
+    // A typo next to a good name is named too.
+    let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", "key,titel,status.nme"]);
+    assert!(stdout.contains("LLM-1"), "{stdout}");
+    assert!(stderr.contains("--fields titel, status.nme."), "{stderr}");
 
-    // Known fields, nested ones and lists stay quiet. So does an optional
-    // field that is empty here, next to one that matches.
-    for fields in ["key,status.name", "key,score,cost_usd"] {
-        let (_, stderr) = run(&["issue", "query", "--fields", fields]);
-        assert!(!stderr.contains("--fields"), "{fields}: {stderr}");
-    }
+    // Known fields and nested ones stay quiet.
+    let (_, stderr) = run(&["issue", "query", "--fields", "key,status.name"]);
+    assert!(!stderr.contains("--fields"), "{stderr}");
     let (stdout, stderr) = run(&["issue", "view", "LLM-1", "--fields", ","]);
     assert!(
         stdout.contains("\"key\""),

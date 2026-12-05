@@ -535,32 +535,52 @@ fn pickable(v: &Value) -> Vec<&Map<String, Value>> {
     items.iter().filter_map(Value::as_object).collect()
 }
 
-/// Whether `path`, such as `status.name`, names a field of `o`. A path that
-/// goes on past a value that is not an object counts, as [`pick`] keeps it.
+/// Whether `path`, such as `status.name`, names a field of `o`. An empty
+/// segment names nothing. Past a list, the rest of the path must name a
+/// field of one of its objects. Past null or a plain value it counts, as
+/// [`pick`] keeps the value whole.
 fn has_path(o: &Map<String, Value>, path: &str) -> bool {
     let (first, rest) = path.split_once('.').unwrap_or((path, ""));
+    if first.is_empty() || (path.contains('.') && rest.is_empty()) {
+        return false;
+    }
     match o.get(first) {
         None => false,
-        Some(Value::Object(child)) if !rest.is_empty() => has_path(child, rest),
+        Some(_) if rest.is_empty() => true,
+        Some(Value::Object(child)) => has_path(child, rest),
+        Some(Value::Array(items)) => {
+            let objects: Vec<&Map<String, Value>> =
+                items.iter().filter_map(Value::as_object).collect();
+            objects.is_empty() || objects.iter().any(|c| has_path(c, rest))
+        }
         Some(_) => true,
     }
 }
 
-/// Warns on stderr when no `--fields` name matches any item, so a typo does
-/// not pass as an empty answer (LLM-852). It stays quiet when one name
-/// matches: the API leaves out optional fields that have no value, such as
-/// `estimate_minutes`, so a missing name alone is no typo. An empty list
-/// says nothing, since it has no fields to check.
+/// Warns on stderr about each `--fields` name that no item has, so a typo
+/// does not pass as an empty answer (LLM-852). The API leaves out optional
+/// fields that have no value, such as `estimate_minutes`, so the warning
+/// says a correct name can show too. A page's own keys, such as
+/// `next_cursor`, count. An empty list says nothing, since it has no fields
+/// to check.
 fn warn_unknown_fields(v: &Value, fields: &[String]) {
     let objects = pickable(v);
-    if objects.is_empty()
-        || fields
-            .iter()
-            .any(|f| objects.iter().any(|o| has_path(o, f)))
-    {
+    if objects.is_empty() {
         return;
     }
-    let unknown: Vec<&str> = fields.iter().map(String::as_str).collect();
+    let page = match v {
+        Value::Object(o) if o.contains_key("items") && o.contains_key("next_cursor") => Some(o),
+        _ => None,
+    };
+    let unknown: Vec<&str> = fields
+        .iter()
+        .filter(|f| !objects.iter().any(|o| has_path(o, f)))
+        .filter(|f| !page.is_some_and(|p| has_path(p, f)))
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return;
+    }
     let mut known: Vec<&str> = objects
         .iter()
         .flat_map(|o| o.keys().map(String::as_str))
@@ -568,7 +588,7 @@ fn warn_unknown_fields(v: &Value, fields: &[String]) {
     known.sort_unstable();
     known.dedup();
     ehprintln!(
-        "warning: --fields matched no field of this output: {}. Empty optional fields are left out. Its fields: {}",
+        "warning: no item of this output has --fields {}. Empty optional fields are left out, so a correct name can show here too. Fields present: {}",
         unknown.join(", "),
         known.join(", ")
     );
@@ -660,10 +680,16 @@ mod tests {
         assert!(!has_path(o, "version"));
         assert!(
             has_path(o, "labels.name"),
-            "pick keeps a non-object as it is"
+            "a list of plain values stays whole"
         );
+        assert!(!has_path(o, "status."), "an empty segment names nothing");
+        let d = json!({ "children": [{ "key": "A-1" }] });
+        let d = d.as_object().unwrap();
+        assert!(has_path(d, "children.key"));
+        assert!(!has_path(d, "children.kye"));
         let page = json!({ "items": [{ "a": 1 }, { "b": 2 }], "next_cursor": null });
         assert_eq!(pickable(&page).len(), 2);
+        assert!(has_path(page.as_object().unwrap(), "next_cursor"));
         assert!(pickable(&json!([])).is_empty());
     }
 
