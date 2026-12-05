@@ -741,17 +741,17 @@ async fn a_status_change_keeps_another_sessions_claim() {
             "{status}"
         );
     }
-    // A new assignee in the same update does not get around it, with or
-    // without a team.
-    for body in [
-        json!({ "status": "Done", "assignee": "owner" }),
-        json!({ "status": "Done", "assignee": "owner", "team": "ABC" }),
-    ] {
-        assert_eq!(
-            t.err(&agent("s2"), "PATCH", &path, body).await,
-            "claim_held"
-        );
-    }
+    // A new assignee in the same update does not get around it.
+    assert_eq!(
+        t.err(
+            &agent("s2"),
+            "PATCH",
+            &path,
+            json!({ "status": "Done", "assignee": "owner" })
+        )
+        .await,
+        "claim_held"
+    );
     // Other edits, and a move that keeps the claim, still work.
     let v = t
         .ok(
@@ -860,6 +860,32 @@ async fn a_status_change_keeps_another_sessions_claim() {
             .await;
         assert_eq!(v["status"]["name"], "Done", "{v}");
     }
+    // Nor does a move to another team, where the status is that team's.
+    let k = t.issue("Moving", json!({})).await;
+    t.ok(
+        &agent("s1"),
+        "POST",
+        &format!("/v1/issues/{k}/claim"),
+        json!({}),
+    )
+    .await;
+    t.ok(
+        &owner(),
+        "POST",
+        "/v1/teams",
+        json!({ "key": "XYZ", "name": "Other" }),
+    )
+    .await;
+    assert_eq!(
+        t.err(
+            &agent("s2"),
+            "PATCH",
+            &format!("/v1/issues/{k}"),
+            json!({ "status": "Done", "assignee": "owner", "team": "XYZ" })
+        )
+        .await,
+        "claim_held"
+    );
     t.stop().await;
 }
 
