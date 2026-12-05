@@ -2441,7 +2441,6 @@ async fn sync_recovers_from_a_bad_manifest() {
         .ok(&owner(), "POST", "/v1/sync/push", json!({ "force": true }))
         .await;
     assert_eq!(r["manifest"]["generation"], 100);
-    let damaged_generation = 1i64 << 40;
     b.ok(
         &owner(),
         "POST",
@@ -2452,15 +2451,18 @@ async fn sync_recovers_from_a_bad_manifest() {
     let v = b.ok(&owner(), "GET", "/v1/issues/ABC-1", Value::Null).await;
     assert_eq!(v["title"], "Written on A");
 
-    // After `push --release` no machine is the primary. A damaged manifest
-    // then is still replaced, and a huge generation saturates.
-    b.ok(
-        &owner(),
-        "POST",
-        "/v1/sync/push",
-        json!({ "folder": folder, "release": true }),
-    )
-    .await;
+    // After `push --release` no machine is the primary. A manifest with a
+    // generation out of range counts as damaged, and is still replaced, but
+    // not with --release: the lock must name the machine that replaced it.
+    let r = b
+        .ok(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder, "release": true }),
+        )
+        .await;
+    let released = r["manifest"]["generation"].as_i64().unwrap();
     std::fs::write(
         &manifest,
         r#"{"client_version":"x","db_bytes":1,"generation":9223372036854775807,"owner_host":null,"pushed_at":"2026-12-05T06:51:02Z","pushed_by":"x","schema_version":1}"#,
@@ -2476,6 +2478,16 @@ async fn sync_recovers_from_a_bad_manifest() {
         .await,
         "not_primary"
     );
+    assert_eq!(
+        b.err(
+            &owner(),
+            "POST",
+            "/v1/sync/push",
+            json!({ "folder": folder, "force": true, "release": true })
+        )
+        .await,
+        "validation"
+    );
     let r = b
         .ok(
             &owner(),
@@ -2484,8 +2496,7 @@ async fn sync_recovers_from_a_bad_manifest() {
             json!({ "folder": folder, "force": true }),
         )
         .await;
-    // The huge generation is ignored: the push builds on the sane range.
-    assert_eq!(r["manifest"]["generation"], damaged_generation + 1);
+    assert_eq!(r["manifest"]["generation"], released + 1);
     assert_eq!(r["manifest"]["owner_host"], "mac-b");
 
     // A is still the primary, but B took the lock: A's status says so.

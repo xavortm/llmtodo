@@ -21,8 +21,9 @@ use crate::store::backend;
 const DB_FILE: &str = "llmtodo.db.gz";
 const MANIFEST: &str = "manifest.json";
 
-/// The highest generation a push builds on. A push a second for a
-/// thousand years stays below it; a larger one comes from a damaged file.
+/// The highest valid generation. A push a second for a thousand years
+/// stays below it; a larger one, or a negative one, comes from a damaged
+/// file, and such a manifest counts as not valid.
 const MAX_GENERATION: i64 = 1 << 40;
 
 async fn folder(st: &AppState, over: Option<&str>) -> ApiResult<PathBuf> {
@@ -60,13 +61,24 @@ fn expand_home(p: &str) -> PathBuf {
 fn read_manifest(folder: &Path) -> ApiResult<Option<SyncManifest>> {
     let path = folder.join(MANIFEST);
     match std::fs::read(&path) {
-        Ok(raw) => Ok(Some(serde_json::from_slice(&raw).map_err(|e| {
+        Ok(raw) => Ok(Some(
+            serde_json::from_slice::<SyncManifest>(&raw)
+                .map_err(|e| e.to_string())
+                .and_then(|m| {
+                    if (0..=MAX_GENERATION).contains(&m.generation) {
+                        Ok(m)
+                    } else {
+                        Err(format!("generation {} is out of range", m.generation))
+                    }
+                })
+                .map_err(|e| {
             ApiError::validation(format!(
                 "the sync manifest {} is not valid ({e}); if the sync folder is not still syncing it, run `llmtodo sync push --force` on the machine with the newest data to replace it",
                 path.display()
             ))
             .with_details(json!({ "path": path.display().to_string() }))
-        })?)),
+        })?,
+        )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ApiError::internal(format!(
             "read the sync manifest {}: {e}",
@@ -295,7 +307,9 @@ fn stranded_writes(
     is_primary: bool,
     local_generation: i64,
 ) -> Option<String> {
-    if !is_primary {
+    // A machine that never pushed or pulled is the primary by default:
+    // it has nothing stranded, and the folder's copy is the one to pull.
+    if !is_primary || local_generation == 0 {
         return None;
     }
     let what = match remote.owner_host.as_deref() {
@@ -307,7 +321,7 @@ fn stranded_writes(
         _ => return None,
     };
     Some(format!(
-        "{what}, so writes made here cannot be pushed; run `llmtodo sync pull --take --force` to get that copy and drop them, or `llmtodo sync push --force` to keep this machine's copy instead"
+        "{what}, so writes made here cannot be pushed; run `llmtodo sync pull --take --force` to get that copy and drop them (a backup is written first)"
     ))
 }
 
@@ -327,6 +341,15 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
     let local_gen = local_generation(st).await?;
     // With --force, a manifest that cannot be read is replaced.
     let remote = match read_manifest(&f) {
+        // The damaged file's generation is lost, so another machine may
+        // hold a higher one. Keeping the lock here makes its next push
+        // stop at the lock instead of replacing this copy.
+        Err(e) if req.force && e.code == ErrorCode::Validation && req.release => {
+            return Err(ApiError::validation(format!(
+                "{} Replace it with `llmtodo sync push --force` without --release first, so the lock names this machine",
+                e.message
+            )));
+        }
         Err(e) if req.force && e.code == ErrorCode::Validation => None,
         r => r?,
     };
@@ -368,13 +391,9 @@ pub async fn push(st: &AppState, req: SyncPushRequest) -> ApiResult<SyncReport> 
         blocking(move || copy_missing(&from, &to).map_err(io_err("copy files"))).await?
     };
 
-    // A damaged manifest can name any generation. One past the sane range
-    // is ignored, so later pushes still compare generations.
-    let remote_gen = remote
-        .as_ref()
-        .map_or(0, |r| r.generation)
-        .clamp(0, MAX_GENERATION);
-    let generation = local_gen.max(remote_gen).saturating_add(1);
+    let generation = local_gen
+        .max(remote.as_ref().map_or(0, |r| r.generation))
+        .saturating_add(1);
     let manifest = SyncManifest {
         owner_host: (!req.release).then(|| st.host.clone()),
         pushed_by: st.host.clone(),
