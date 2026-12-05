@@ -300,15 +300,15 @@ pub fn refuse_empty(data_dir: &Path) -> anyhow::Result<()> {
             b.display()
         ),
         None if wal_pages => {
-            "stop every llmtodo server and move it aside with its -wal and -shm files, keeping them"
+            "stop every llmtodo server and move it aside with its -wal and -shm files, and keep them"
                 .to_string()
         }
         None => return Ok(()),
     };
     let why = if wal_pages {
-        "its -wal file still holds pages, which opening it would delete"
+        "a -wal file lies beside it, which opening it would delete; the -wal may hold changes newer than any backup"
     } else {
-        "backups exist, so its data is lost"
+        "backups exist, so its data may be lost"
     };
     anyhow::bail!(
         "{} is empty (0 bytes) while {why}; {restore}. To start an empty tracker instead, only move the files aside",
@@ -792,7 +792,7 @@ mod tests {
         assert!(refuse_empty(dir.path()).is_err(), "a WAL with a backup");
         std::fs::remove_dir_all(&backups).unwrap();
         let e = refuse_empty(dir.path()).unwrap_err().to_string();
-        assert!(e.contains("-wal file still holds pages"), "{e}");
+        assert!(e.contains("a -wal file lies beside it"), "{e}");
         std::fs::write(&wal, b"").unwrap();
         assert!(refuse_empty(dir.path()).is_ok(), "an empty WAL, no backups");
         std::fs::write(db_path(dir.path()), b"SQLite format 3").unwrap();
