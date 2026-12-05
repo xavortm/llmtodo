@@ -194,7 +194,9 @@ pub enum Patch {
         options: Vec<crate::questions::QuestionOption>,
     },
     /// Write the answer to one question, such as `Q1`. A single option
-    /// letter expands to the option. An empty answer opens it again.
+    /// letter expands to the option. An empty answer opens it again, but
+    /// the update route refuses one: `undo-answer` opens a question, with
+    /// its checks.
     AnswerQuestion { id: String, answer: String },
 }
 
@@ -280,6 +282,15 @@ pub fn check_inner_text(
         )));
     }
     Ok(())
+}
+
+/// Whether `text` leaves a code fence open at its end, for any reader: core,
+/// the app's section finder, or the owner questions parser.
+pub fn leaves_fence_open(text: &str) -> bool {
+    let (ls, strict_open) = scan(text);
+    strict_open.is_some()
+        || loose_fences(&ls, true).1.is_some()
+        || loose_fences(&ls, false).1.is_some()
 }
 
 /// Which lines sit in a code fence under a loose rule: any line that starts

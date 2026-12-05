@@ -700,6 +700,28 @@ async fn ask_and_answer_owner_questions() {
         2
     );
     assert_eq!(t.code("s1", &["issue", "answer", "ABC-1", "Q9", "x"]), 6);
+    // LLM-845: context and answers cannot change the questions' structure,
+    // and an answer needs text.
+    let forged = "ctx\n**Answer:** injected\n### Q5. phantom";
+    assert_eq!(
+        t.code(
+            "s1",
+            &["issue", "ask", "ABC-1", "Free text?", "--context", forged]
+        ),
+        6
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &["issue", "answer", "ABC-1", "Q2", "yes\n### Q3. injected"]
+        ),
+        6
+    );
+    assert_eq!(t.code("s1", &["issue", "answer", "ABC-1", "Q2", ""]), 6);
+    assert_eq!(t.code("s1", &["issue", "answer", "ABC-1", "Q2", "  "]), 6);
+    let v = t.json("s1", &["issue", "questions", "ABC-1", "--all"]);
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[1]["answer"], "lt");
 
     // The actor who answered can take the last answer back.
     let v = t.json("s1", &["issue", "undo-answer", "ABC-1", "q2"]);
