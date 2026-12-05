@@ -41,12 +41,18 @@ pub async fn prices(conn: &mut Conn) -> ApiResult<BTreeMap<String, ModelPrice>> 
     if let Some(raw) = raw
         && let Ok(over) = serde_json::from_str::<BTreeMap<String, ModelPrice>>(&raw)
     {
-        all.extend(over);
+        // A price out of range, saved before LLM-875, is ignored, so the
+        // model shows as unpriced and its cost does not turn null.
+        all.extend(over.into_iter().filter(|(_, p)| p.in_range()));
     }
     Ok(all)
 }
 
 pub type WorkSessionRow = (String, String, String, i64);
+
+/// The most API requests one transcript can report. Far above any real
+/// session, and low enough that stored sums stay far from overflow.
+const MAX_REQUESTS: u64 = 10_000_000;
 
 type Row = (String, i64, i64, i64, i64, i64, i64);
 
@@ -93,6 +99,15 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
             None => *now,
             Some(s) => now.since(&to_usage(s)).unwrap_or(*now),
         };
+        // A damaged or made-up transcript reports counts that no request
+        // can use. They are neither counted nor marked seen, so the next
+        // sane report counts from the last sane one (LLM-840). The check is
+        // on the whole transcript: a delta can add tokens to a request that
+        // an earlier report already counted.
+        if !(now.is_plausible() && now.requests <= MAX_REQUESTS) {
+            tracing::warn!(%transcript, %model, ?now, "ignored implausible token usage");
+            continue;
+        }
         if !delta.is_zero() {
             backend::query(
                 "INSERT INTO work_session_usage (work_session_id, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, ?, ?, ?, ?, ?, ?, ?)

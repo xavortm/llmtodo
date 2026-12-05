@@ -173,7 +173,7 @@ Change an issue. Only the flags you pass change
 - `-d, --description <description>`: Replace the whole description. Needs --base-version or --force
 - `--description-file <description_file>`
 - `--base-version <base_version>`: The description version your text is based on
-- `--force` (one of: true, false): Replace the description even if it changed since you read it
+- `--force` (one of: true, false): Replace the description even if it changed since you read it. With --status, an agent may also end another session's claim: a move to a closed or review status is refused otherwise (exit 4)
 - `--section <section>`: Replace the body of one section, chosen by heading or `+++` title
 - `--upsert-section <upsert_section>`: Like --section for a `+++` section, but add it at the end when it is missing
 - `--body <body>`
@@ -704,7 +704,7 @@ Save the filters of `issue query` under a name
 - `--default-team <default_team>`: Team key, or `none`
 - `--github-poll-seconds <github_poll_seconds>`
 - `--sync-folder <sync_folder>`: Folder for `sync push` and `sync pull`, such as a Dropbox folder
-- `--model-price <model_price>` (repeatable): USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`. Cache prices default to 1.25x, 2x and 0.1x input. Repeat for several
+- `--model-price <model_price>` (repeatable): USD per million tokens: `model=input,output[,cache_write_5m,cache_write_1h,cache_read]`. Cache prices default to 1.25x, 2x and 0.1x input. Each price is from 0 to 1000000, so without cache prices the input is at most 500000. Repeat for several
 
 ### `llmtodo actor list`
 
