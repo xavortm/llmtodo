@@ -1078,7 +1078,7 @@ pub(super) async fn set_assignee(
 }
 
 pub(super) fn is_duplicate_status(s: &teams::StatusRow) -> bool {
-    s.name.eq_ignore_ascii_case("duplicate")
+    llmtodo_core::is_duplicate_status_name(&s.name)
 }
 
 pub(crate) async fn set_status(

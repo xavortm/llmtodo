@@ -4196,9 +4196,9 @@ impl Workspace {
                         // The server needs the original with a Duplicate
                         // status (LLM-862), and the new-issue bar has no
                         // way to name it.
-                        Some(s) if s.name.eq_ignore_ascii_case("duplicate") => {
+                        Some(s) if llmtodo_core::is_duplicate_status_name(&s.name) => {
                             return Err(
-                                "A duplicate needs its original: create the issue, then mark it a duplicate".to_string(),
+                                "A duplicate needs its original: run `llmtodo issue create --duplicate-of <KEY>`".to_string(),
                             );
                         }
                         Some(s) => Some(s.name.to_string()),

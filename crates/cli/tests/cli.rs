@@ -480,6 +480,22 @@ async fn create_as_duplicate_needs_the_original() {
         ],
     );
     assert_eq!(v["status"]["name"], "Duplicate");
+    assert_eq!(
+        t.code(
+            "s1",
+            &[
+                "issue",
+                "create",
+                "-t",
+                "Third",
+                "--status",
+                "Todo",
+                "--duplicate-of",
+                "ABC-1",
+            ],
+        ),
+        6
+    );
     t.stop().await;
 }
 

@@ -353,7 +353,7 @@ pub struct CreateArgs {
     #[arg(long)]
     pub related: Vec<String>,
     /// The original of this issue. It sets the Duplicate status, which
-    /// needs it.
+    /// needs it, so it cannot go with another --status.
     #[arg(long)]
     pub duplicate_of: Option<String>,
     /// Estimated agent working time in minutes. A claim needs this.
@@ -665,6 +665,14 @@ pub async fn run(app: &App, cmd: IssueCmd) -> CliResult {
 }
 
 async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> CliResult {
+    if a.duplicate_of.is_some()
+        && let Some(status) = a.status.as_deref()
+        && !llmtodo_core::is_duplicate_status_name(status)
+    {
+        return Err(CliError::Validation(format!(
+            "--duplicate-of sets the Duplicate status, so it cannot go with --status {status:?}"
+        )));
+    }
     let description = read_text(a.description, a.description_file)?.unwrap_or_default();
     let mut relations = BTreeMap::new();
     for (k, v) in [
