@@ -14,6 +14,7 @@ use llmtodo_api_types::{ErrorCode, ErrorDetail};
 use llmtodo_client::database::{self as dbcfg, Backend};
 use serde_json::json;
 
+use crate::output::errln;
 use crate::{App, CliError, CliResult};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -165,7 +166,7 @@ fn applies_here(app: &App) -> bool {
 
 fn set_url(app: &App) -> CliResult {
     if app.interactive() {
-        eprintln!(
+        errln!(
             "Paste the Postgres connection string and press Enter. It shows as you paste, and goes only to the Keychain:"
         );
     }
