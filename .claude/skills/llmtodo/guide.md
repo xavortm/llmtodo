@@ -155,7 +155,7 @@ Write it for the owner, who reads it once and acts on it:
 - Give no reasons. The rest of the description holds the context.
 - The owner must not need to read anything twice.
 
-A move to a review status hands the ticket to the owner. It ends your claim, so the app no longer shows the ticket as locked, and the activity log records the reason `review`. The frontier skips the ticket while it waits for the owner. A claim on it moves it back to the first work status. It also sets `waiting_on owner` when the update does not set it.
+A move to a review status hands the ticket to the owner. It ends your claim, so the app no longer shows the ticket as locked, and the activity log records the reason `review`. The frontier skips the ticket while it waits for the owner. A claim on it moves it back to the first work status. It also sets `waiting_on owner` when the update does not set it. A new issue created in a review status waits on its reviewer the same way, unless the create sets `waiting_on`.
 
 ## Act on the owner's answer
 

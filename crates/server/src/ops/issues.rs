@@ -307,10 +307,11 @@ pub async fn create(
     let wait_given = req.waiting_on.is_some();
     apply_fields(w, &row, update, true).await?;
     // A new issue in a review status waits on its reviewer, as a move
-    // there does, unless the create says otherwise (LLM-882).
+    // there does, unless the create names a `waiting_on` (LLM-882). Then
+    // `apply_fields` left it unset, so the row as the insert wrote it is
+    // current for this, with no read.
     if status.review && !wait_given {
-        let fresh = issues::row(w.c(), &id).await?;
-        wait_on_review(w, &fresh, &status).await?;
+        wait_on_review(w, &row, &status).await?;
     }
     for (kind, others) in req.relations {
         for other in others {
