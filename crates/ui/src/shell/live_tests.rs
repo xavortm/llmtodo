@@ -27,19 +27,24 @@ struct Live {
 
 impl Live {
     fn new() -> Self {
+        let live = Self::empty();
+        live.seed();
+        live
+    }
+
+    /// A server with no data at all, like a new install.
+    fn empty() -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let server = rt.block_on(start(dir.path()));
-        let live = Self {
+        Self {
             rt,
             dir,
             server: Some(server),
-        };
-        live.seed();
-        live
+        }
     }
 
     /// A client for the owner, or for an agent with its own session.
@@ -1359,6 +1364,73 @@ fn backend_creates_an_issue_and_names_it() {
         _ => None,
     });
     assert_eq!(title, "Bad label");
+}
+
+/// LLM-914: a new install has no team. The first issue the app adds makes
+/// the Tasks team and lands in it. A later one, sent while the app still
+/// thinks there is no team, goes to that team and makes no second one.
+#[test]
+fn the_first_issue_on_a_tracker_with_no_team_makes_the_team() {
+    use crate::model::backend::{FIRST_TEAM_KEY, FIRST_TEAM_NAME};
+
+    let live = Live::empty();
+    let (backend, mut events) = live.backend();
+    live.wait(&mut events, "a snapshot", |e| {
+        matches!(e, Event::Snapshot(_)).then_some(())
+    });
+    let create = |title: &str| -> Box<llmtodo_client::types::CreateIssue> {
+        Box::new(serde_json::from_value(json!({ "title": title })).unwrap())
+    };
+
+    backend.request(Request::CreateFirstTeam(create("First")));
+    let issue = live.wait(&mut events, "the first issue", |e| {
+        issue_event(e).filter(|i| i.title == "First")
+    });
+    assert_eq!(issue.key.to_string(), format!("{FIRST_TEAM_KEY}-1"));
+    live.wait(&mut events, "the created event", |e| {
+        matches!(e, Event::Created { .. }).then_some(())
+    });
+    // The sidebar hears of the new team.
+    live.wait(&mut events, "a catalog with the team", |e| match e {
+        Event::Catalog(c) => c
+            .teams
+            .iter()
+            .any(|t| t.key.as_str() == FIRST_TEAM_KEY && t.name == FIRST_TEAM_NAME)
+            .then_some(()),
+        _ => None,
+    });
+
+    backend.request(Request::CreateFirstTeam(create("Second")));
+    let issue = live.wait(&mut events, "the second issue", |e| {
+        issue_event(e).filter(|i| i.title == "Second")
+    });
+    assert_eq!(issue.key.to_string(), format!("{FIRST_TEAM_KEY}-2"));
+    let teams = live
+        .rt
+        .block_on(async { live.client(None).teams().await.unwrap() });
+    assert_eq!(teams.len(), 1);
+}
+
+/// LLM-914: on a tracker that has teams, the request makes no team. It is a
+/// plain create, so the server's own rules pick the team.
+#[test]
+fn the_first_team_request_makes_no_team_when_one_exists() {
+    let live = Live::new();
+    let (backend, mut events) = live.backend();
+    live.wait(&mut events, "a snapshot", |e| {
+        matches!(e, Event::Snapshot(_)).then_some(())
+    });
+    backend.request(Request::CreateFirstTeam(Box::new(
+        serde_json::from_value(json!({ "title": "Stale catalog" })).unwrap(),
+    )));
+    let issue = live.wait(&mut events, "the issue", |e| {
+        issue_event(e).filter(|i| i.title == "Stale catalog")
+    });
+    assert_eq!(issue.key.to_string(), "LLM-2");
+    let teams = live
+        .rt
+        .block_on(async { live.client(None).teams().await.unwrap() });
+    assert_eq!(teams.len(), 1);
 }
 
 #[test]

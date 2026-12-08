@@ -4202,6 +4202,9 @@ impl Workspace {
         let catalog = &self.store.read(cx).catalog;
         let mut place = match &team {
             Some(key) => format!("in {}", Scope::Team(key.clone()).name(catalog)),
+            None if catalog.team_names.is_empty() => {
+                format!("in a new team, {}", backend::FIRST_TEAM_NAME)
+            }
             None => "in the default team".to_string(),
         };
         if let Some(slug) = &project {
@@ -4295,7 +4298,14 @@ impl Workspace {
             Err(message) => message,
             Ok(_) if self.backend.is_none() => "No server to create the issue on".into(),
             Ok(create) => {
-                self.request(backend::Request::Create(Box::new(create)));
+                // A new install has no team, and the app has no way to make
+                // one, so the first issue makes it (LLM-914).
+                let first = catalog.team_names.is_empty();
+                self.request(if first {
+                    backend::Request::CreateFirstTeam(Box::new(create))
+                } else {
+                    backend::Request::Create(Box::new(create))
+                });
                 sent = true;
                 format!("Creating \"{}\"", draft.title)
             }
