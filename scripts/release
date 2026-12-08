@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Builds the macOS download: target/release/llmtodo-<version>-arm64.dmg. The
+# DMG holds llmtodo.app, with the app and the CLI from one commit, and a link
+# to Applications. The version is the workspace version in Cargo.toml.
+#
+#   scripts/release              build and sign the DMG; publishes nothing
+#   scripts/release --publish    also create the GitHub release v<version>
+#
+# Signing: without LLMTODO_SIGN_IDENTITY the app is ad-hoc signed, and users
+# open it once with Open Anyway (README, "Download"). With a Developer ID:
+#   LLMTODO_SIGN_IDENTITY="Developer ID Application: <name> (<team>)"
+#   LLMTODO_NOTARY_PROFILE=<profile from `xcrun notarytool store-credentials`>
+# The Developer ID path is untested: there is no certificate yet.
+#
+# LLMTODO_BUNDLE_SKIP_BUILD=1 reuses the binaries in target/release, for tests.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+publish=
+if [ "$#" -gt 1 ]; then
+  echo "usage: scripts/release [--publish]" >&2; exit 2
+fi
+case "${1:-}" in
+  "") ;;
+  --publish) publish=1 ;;
+  *) echo "usage: scripts/release [--publish]" >&2; exit 2 ;;
+esac
+
+if [ -n "$publish" ]; then
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "release: commit or discard your changes before --publish" >&2
+    exit 1
+  fi
+  git fetch --quiet origin main
+  if ! git merge-base --is-ancestor HEAD origin/main; then
+    echo "release: HEAD is not on origin/main; publish from main" >&2
+    exit 1
+  fi
+  if [ "${LLMTODO_SIGN_IDENTITY:--}" != - ] && [ -z "${LLMTODO_NOTARY_PROFILE:-}" ]; then
+    echo "release: a Developer ID build needs LLMTODO_NOTARY_PROFILE, or Gatekeeper rejects it" >&2
+    exit 1
+  fi
+  # Checked before the long build: gh must be logged in, and the tag free.
+  if ! gh auth status >/dev/null 2>&1; then
+    echo "release: gh is not logged in; run gh auth login" >&2
+    exit 1
+  fi
+  planned=v$(cargo metadata --no-deps --format-version 1 \
+    | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="llmtodo-app"))')
+  if gh release view "$planned" >/dev/null 2>&1; then
+    echo "release: $planned already exists; bump the version in Cargo.toml" >&2
+    exit 1
+  fi
+fi
+
+app=$(scripts/bundle-macos)
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+tag="v$version"
+arch=$(lipo -archs "$app/Contents/MacOS/llmtodo-app")
+if [ "$arch" != arm64 ]; then
+  echo "release: expected an arm64 build, got $arch" >&2
+  exit 1
+fi
+
+# Sign the CLI first, then the bundle, which seals the app executable and
+# its resources. A downloaded bundle without that seal gets macOS's "is
+# damaged" message, which has no Open Anyway button.
+identity=${LLMTODO_SIGN_IDENTITY:--}
+sign_args=(--force --sign "$identity")
+if [ "$identity" != - ]; then
+  sign_args+=(--options runtime --timestamp)
+fi
+codesign "${sign_args[@]}" "$app/Contents/MacOS/llmtodo"
+codesign "${sign_args[@]}" "$app"
+codesign --verify --strict --deep "$app"
+
+dmg="target/release/llmtodo-$version-arm64.dmg"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/llmtodo-release.XXXXXX")
+chmod 755 "$stage"
+trap 'rm -rf "$stage"' EXIT
+cp -R "$app" "$stage/llmtodo.app"
+ln -s /Applications "$stage/Applications"
+rm -f "$dmg"
+hdiutil create -quiet -volname "llmtodo $version" -srcfolder "$stage" \
+  -fs HFS+ -format UDZO -ov "$dmg"
+
+if [ "$identity" != - ]; then
+  codesign --force --sign "$identity" --timestamp "$dmg"
+  if [ -n "${LLMTODO_NOTARY_PROFILE:-}" ]; then
+    xcrun notarytool submit "$dmg" --keychain-profile "$LLMTODO_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$dmg"
+  fi
+fi
+hdiutil verify -quiet "$dmg"
+
+echo "RELEASE_DMG=$dmg"
+echo "RELEASE_VERSION=$version"
+echo "RELEASE_COMMIT=$(cat "$app/Contents/Resources/build-commit")"
+
+if [ -n "$publish" ]; then
+  notes=$(mktemp "${TMPDIR:-/tmp}/llmtodo-notes.XXXXXX")
+  trap 'rm -rf "$stage" "$notes"' EXIT
+  cat > "$notes" <<NOTES
+Download \`llmtodo-$version-arm64.dmg\` below. It runs on Macs with Apple Silicon (M1 or later), macOS 13 or later.
+
+1. Open the DMG and drag llmtodo into Applications.
+2. Open llmtodo from Applications.
+
+The app is not signed by Apple yet, so macOS blocks the first start. See [Download](https://github.com/xavortm/llmtodo#download) in the README for the two clicks that open it.
+NOTES
+  gh release create "$tag" "$dmg" --target "$(git rev-parse HEAD)" \
+    --title "llmtodo $version" --notes-file "$notes"
+fi

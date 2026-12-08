@@ -34,6 +34,33 @@ The CLI and the app both talk to one local API server, which stores everything i
 
 ## Install
 
+There are two ways to get llmtodo. Both need a Mac.
+
+- **[Download the app](#download).** For people who only use the desktop app. You get one DMG file, and you need no tools. The app starts its own server. The app holds the `llmtodo` CLI too, but it does not put it on your `PATH` yet, so agents cannot find it.
+- **[Build from source](#install-from-source).** For agents and developers. You need Rust. You get the `llmtodo` CLI on your `PATH`, and the app if you want it. Build this way if your agents use llmtodo.
+
+Your data is the same either way, so you can switch later.
+
+## Download
+
+For a Mac with Apple Silicon (M1 or later) and macOS 13 or later.
+
+1. Download `llmtodo-<version>-arm64.dmg` from the [latest release](https://github.com/xavortm/llmtodo/releases/latest).
+2. Open the DMG and drag llmtodo into Applications.
+3. Open llmtodo from Applications.
+
+Apple has not signed the app yet, so macOS blocks it the first time with "llmtodo Not Opened". Click **Done**, then:
+
+1. Open **System Settings** → **Privacy & Security**.
+2. Scroll down to "llmtodo was blocked". Click **Open Anyway**.
+3. Confirm with your password or Touch ID, then click **Open Anyway** again.
+
+You do this once. After that, llmtodo opens like any other app. It starts its own server and keeps your data in `~/Library/Application Support/llmtodo`.
+
+To build the DMG yourself, run `scripts/release`. It writes `target/release/llmtodo-<version>-arm64.dmg`. `scripts/release --publish` also creates the GitHub release.
+
+## Install from source
+
 You need macOS and a Rust toolchain.
 
 ```sh

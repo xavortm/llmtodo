@@ -114,3 +114,13 @@ pub fn detect(cwd: &Path) -> Result<Detected, String> {
         repo_root: root,
     })
 }
+
+/// [`detect`] without git and without `.llmtodo.toml`, for commands that
+/// never use the repo.
+pub fn detect_without_repo(cwd: &Path) -> Result<Detected, String> {
+    Ok(Detected {
+        identity: identity::detect(cwd, None, None)?,
+        repo: RepoConfig::default(),
+        repo_root: None,
+    })
+}
