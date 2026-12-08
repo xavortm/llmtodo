@@ -36,6 +36,21 @@ if [ -n "$publish" ]; then
     echo "release: HEAD is not on origin/main; publish from main" >&2
     exit 1
   fi
+  if [ "${LLMTODO_SIGN_IDENTITY:--}" != - ] && [ -z "${LLMTODO_NOTARY_PROFILE:-}" ]; then
+    echo "release: a Developer ID build needs LLMTODO_NOTARY_PROFILE, or Gatekeeper rejects it" >&2
+    exit 1
+  fi
+  # Checked before the long build: gh must be logged in, and the tag free.
+  if ! gh auth status >/dev/null 2>&1; then
+    echo "release: gh is not logged in; run gh auth login" >&2
+    exit 1
+  fi
+  planned=v$(cargo metadata --no-deps --format-version 1 \
+    | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="llmtodo-app"))')
+  if gh release view "$planned" >/dev/null 2>&1; then
+    echo "release: $planned already exists; bump the version in Cargo.toml" >&2
+    exit 1
+  fi
 fi
 
 app=$(scripts/bundle-macos)
@@ -44,11 +59,6 @@ tag="v$version"
 arch=$(lipo -archs "$app/Contents/MacOS/llmtodo-app")
 if [ "$arch" != arm64 ]; then
   echo "release: expected an arm64 build, got $arch" >&2
-  exit 1
-fi
-
-if [ -n "$publish" ] && gh release view "$tag" >/dev/null 2>&1; then
-  echo "release: $tag already exists; bump the version in Cargo.toml" >&2
   exit 1
 fi
 
