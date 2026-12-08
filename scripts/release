@@ -17,6 +17,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 publish=
+if [ "$#" -gt 1 ]; then
+  echo "usage: scripts/release [--publish]" >&2; exit 2
+fi
 case "${1:-}" in
   "") ;;
   --publish) publish=1 ;;
