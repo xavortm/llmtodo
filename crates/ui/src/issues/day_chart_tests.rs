@@ -491,8 +491,9 @@ fn hovering_a_day_shows_its_list(cx: &mut TestAppContext) {
 }
 
 /// The pointer can climb from a day to its list over the days above it:
-/// they wait while it moves up, however long the list was read first, and
-/// a day it rests on takes over after a moment. A move down is at once.
+/// they wait for a moment while it moves up, however long the list was
+/// read first, then the day under the pointer takes over, even while it
+/// still rises (AST-151). A move down is at once.
 #[gpui_kit::test]
 fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
     use crate::issues::day_chart::AIM_FOR;
@@ -528,41 +529,34 @@ fn the_pointer_can_climb_to_the_list(cx: &mut TestAppContext) {
     cx.executor().advance_clock(AIM_FOR * 3);
     hover("day-2026-11-02", cx);
     assert_eq!(shown(cx), ["LLM-103"], "the climb keeps the list");
+    // Up inside Nov 2, `dy` px above its centre.
+    let move_up = |dy: f32, cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let mut at = window.find("day-2026-11-02").bounds().center();
+            at.y -= gpui_kit::px(dy);
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                    position: at,
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    };
     cx.executor().advance_clock(AIM_FOR / 2);
     assert_eq!(shown(cx), ["LLM-103"]);
-    // A slow climb inside Nov 2 keeps waiting while it rises.
-    cx.update_window(handle, |_, window, cx| {
-        let mut at = window.find("day-2026-11-02").bounds().center();
-        at.y -= gpui_kit::px(2.);
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
-                position: at,
-                pressed_button: None,
-                modifiers: Default::default(),
-            }),
-            cx,
-        );
-    })
-    .unwrap();
+    move_up(2., cx);
     // A dip of a px is jitter, and the climb goes on.
-    cx.update_window(handle, |_, window, cx| {
-        let mut at = window.find("day-2026-11-02").bounds().center();
-        at.y -= gpui_kit::px(1.);
-        window.dispatch_event(
-            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
-                position: at,
-                pressed_button: None,
-                modifiers: Default::default(),
-            }),
-            cx,
-        );
-    })
-    .unwrap();
+    move_up(1., cx);
     assert_eq!(shown(cx), ["LLM-103"], "a dip is jitter");
-    cx.executor().advance_clock(AIM_FOR * 3 / 4);
-    assert_eq!(shown(cx), ["LLM-103"], "still rising");
-    // The pointer rests on Nov 2, so it takes over.
-    cx.executor().advance_clock(AIM_FOR);
+    cx.executor().advance_clock(AIM_FOR * 3 / 8);
+    assert_eq!(shown(cx), ["LLM-103"], "inside the climb's window");
+    // AST-151: a steady rise does not hold the old day past the window,
+    // so a move up the days still changes the day.
+    move_up(3., cx);
+    cx.executor().advance_clock(AIM_FOR / 4);
     assert_eq!(shown(cx), ["LLM-109"]);
 
     // A click mid climb pins the clicked day, and the readout shows it.

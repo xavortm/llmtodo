@@ -90,7 +90,9 @@ const MAX_DAYS: usize = 730;
 
 /// How long the pointer may climb over the days above a hovered day, on
 /// its way to that day's list, before those days take over (LLM-657).
-pub const AIM_FOR: std::time::Duration = std::time::Duration::from_millis(300);
+/// AST-151: the window counts from the climb's start and a rise does not
+/// start it again, so a slow move up the days still changes the day.
+pub const AIM_FOR: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some(CONTEXT);
@@ -217,8 +219,7 @@ pub struct DayChart {
     /// and they wait (LLM-657).
     aim: Option<Aim>,
     /// The day, or no day, the pointer reached while climbing, with the
-    /// pointer's x. It takes over once the pointer rests there for
-    /// [`AIM_FOR`].
+    /// pointer's x. It takes over [`AIM_FOR`] after the climb started.
     pending: Option<(Option<usize>, gpui_kit::Pixels)>,
     settle: Option<gpui_kit::Task<()>>,
     /// The strip's bounds at the last paint. The day list opens on its top
@@ -321,8 +322,8 @@ impl DayChart {
 
     /// The pointer moved onto day `next`, or off every day. While a day's
     /// list shows and the pointer climbs above that day toward the list,
-    /// the move waits, and takes over only once the pointer stops rising
-    /// for [`AIM_FOR`]. Any other move takes over at once.
+    /// the move waits, and takes over [`AIM_FOR`] after the climb started.
+    /// Any other move takes over at once.
     fn point_at(
         &mut self,
         next: Option<usize>,
@@ -332,11 +333,11 @@ impl DayChart {
         if let Some(aim) = self.aim.as_mut()
             && aim.climbing(pointer)
         {
-            // Only a rise starts the wait again.
-            let rose = pointer.y < aim.y;
             aim.y = aim.y.min(pointer.y);
             self.pending = Some((next, pointer.x));
-            if rose || self.settle.is_none() {
+            // AST-151: one window per climb. A rise does not start it
+            // again, or a steady move up would never change the day.
+            if self.settle.is_none() {
                 self.wait(cx);
             }
             return;
@@ -346,9 +347,9 @@ impl DayChart {
         self.show(next, pointer.x, cx);
     }
 
-    /// The pointer moved within the strip. A climb that keeps rising keeps
-    /// waiting; a move down or aside ends it, and the day the pointer is
-    /// on takes over.
+    /// The pointer moved within the strip. A climb that keeps rising waits
+    /// out its window; a move down or aside ends it, and the day the
+    /// pointer is on takes over.
     fn pointer_moved(
         &mut self,
         pointer: gpui_kit::Point<gpui_kit::Pixels>,
@@ -367,17 +368,14 @@ impl DayChart {
         // A dip of a px or two is the hand's jitter, not a move down.
         let slack = px((2. * crate::shell::theme::zoom(cx)).round());
         if aim.climbing(pointer) && pointer.y <= aim.y + slack {
-            if pointer.y < aim.y {
-                aim.y = pointer.y;
-                self.wait(cx);
-            }
+            aim.y = aim.y.min(pointer.y);
             return;
         }
         self.settle = None;
         self.take_pending(cx);
     }
 
-    /// Starts the wait for a climbing pointer again.
+    /// Starts the wait for a climbing pointer.
     fn wait(&mut self, cx: &mut Context<Self>) {
         self.settle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AIM_FOR).await;
