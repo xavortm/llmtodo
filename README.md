@@ -4,7 +4,8 @@
   <p><strong>A local, Linear-style task tracker built for LLM agents.</strong></p>
   <p>Agents work through a CLI that covers every feature.<br>People watch and steer from a fast native macOS app.</p>
   <p>
-    <a href="#install">Install</a> ·
+    <a href="#download">Download</a> ·
+    <a href="#install-from-source">Install from source</a> ·
     <a href="#features">Features</a> ·
     <a href="docs/agents/cli-reference.md">CLI reference</a>
   </p>
@@ -32,7 +33,25 @@ The CLI and the app both talk to one local API server, which stores everything i
 - Full-text and duplicate search, GitHub sync, daily backups and a Linear import
 - JSON output, `--no-input` and stable exit codes for every CLI command
 
-## Install
+## Download
+
+For a Mac with Apple Silicon (M1 or later) and macOS 13 or later.
+
+1. Download `llmtodo-<version>-arm64.dmg` from the [latest release](https://github.com/xavortm/llmtodo/releases/latest).
+2. Open the DMG and drag llmtodo into Applications.
+3. Open llmtodo from Applications.
+
+Apple has not signed the app yet, so macOS blocks it the first time with "llmtodo Not Opened". Click **Done**, then:
+
+1. Open **System Settings** → **Privacy & Security**.
+2. Scroll down to "llmtodo was blocked". Click **Open Anyway**.
+3. Confirm with your password or Touch ID, then click **Open Anyway** again.
+
+You do this once. After that, llmtodo opens like any other app. It starts its own server and keeps your data in `~/Library/Application Support/llmtodo`.
+
+To build the DMG yourself, run `scripts/release`. It writes `target/release/llmtodo-<version>-arm64.dmg`. `scripts/release --publish` also creates the GitHub release.
+
+## Install from source
 
 You need macOS and a Rust toolchain.
 

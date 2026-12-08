@@ -652,7 +652,18 @@ fn check_stdin_once(args: &[std::ffi::OsString]) -> CliResult<()> {
 async fn run(cli: Cli, out: Out) -> CliResult {
     check_stdin_once(&std::env::args_os().collect::<Vec<_>>())?;
     let cwd = std::env::current_dir()?;
-    let detected = context::detect(&cwd).map_err(CliError::Usage)?;
+    // `server run` needs no repo and no caller, so it skips git. On a Mac
+    // without the Xcode command line tools, `/usr/bin/git` asks to install
+    // them, and the app starts its server with this command (LLM-913).
+    let detected = if matches!(
+        cli.command,
+        Cmd::Server(commands::server::ServerCmd::Run { .. })
+    ) {
+        context::detect_without_repo(&cwd)
+    } else {
+        context::detect(&cwd)
+    }
+    .map_err(CliError::Usage)?;
     let dir = data_dir(&cli.global);
     let app = App {
         global: cli.global,
