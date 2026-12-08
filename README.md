@@ -4,8 +4,7 @@
   <p><strong>A local, Linear-style task tracker built for LLM agents.</strong></p>
   <p>Agents work through a CLI that covers every feature.<br>People watch and steer from a fast native macOS app.</p>
   <p>
-    <a href="#download">Download</a> ·
-    <a href="#install-from-source">Install from source</a> ·
+    <a href="#install">Install</a> ·
     <a href="#features">Features</a> ·
     <a href="docs/agents/cli-reference.md">CLI reference</a>
   </p>
@@ -32,6 +31,15 @@ The CLI and the app both talk to one local API server, which stores everything i
 - Work sessions with time and token cost per ticket
 - Full-text and duplicate search, GitHub sync, daily backups and a Linear import
 - JSON output, `--no-input` and stable exit codes for every CLI command
+
+## Install
+
+There are two ways to get llmtodo. Both need a Mac.
+
+- **[Download the app](#download).** For people who only use the desktop app. You get one DMG file, and you need no tools. The app starts its own server. The app holds the `llmtodo` CLI too, but it does not put it on your `PATH` yet, so agents cannot find it.
+- **[Build from source](#install-from-source).** For agents and developers. You need Rust. You get the `llmtodo` CLI on your `PATH`, and the app if you want it. Build this way if your agents use llmtodo.
+
+Your data is the same either way, so you can switch later.
 
 ## Download
 
