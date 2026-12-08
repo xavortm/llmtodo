@@ -1697,6 +1697,9 @@ async fn handle(
                     if lost_it {
                         return Err(lost(e).into());
                     }
+                    if e.code() == ErrorCode::NotPrimary {
+                        primary(client, events).await?;
+                    }
                     return Ok(());
                 }
             }
