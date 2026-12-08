@@ -676,3 +676,25 @@ fn add_ticket_shows_a_dot_for_kept_text(cx: &mut TestAppContext) {
     .unwrap();
     assert!(!dot(cx), "a sent issue clears the dot");
 }
+
+/// LLM-914: on a tracker with no team, such as a new install, a new issue
+/// asks the backend to make the first team. With a team, it is a plain
+/// create.
+#[gpui_kit::test]
+fn the_first_issue_with_no_team_asks_for_the_first_team(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    run(handle, &view, "new With a team", cx);
+    assert!(created(&mut requests).is_some(), "a plain create");
+
+    view.update(cx, |this, cx| {
+        this.store()
+            .update(cx, |store, _| store.catalog.team_names.clear())
+    });
+    run(handle, &view, "new First", cx);
+    match requests.try_recv() {
+        Ok(Request::CreateFirstTeam(c)) => {
+            assert_eq!(c.title, "First");
+        }
+        other => panic!("expected CreateFirstTeam, got {other:?}"),
+    }
+}

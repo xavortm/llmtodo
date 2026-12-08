@@ -212,6 +212,10 @@ pub enum Request {
     },
     /// Create an issue. The answer is the new issue, then `Created`.
     Create(Box<CreateIssue>),
+    /// Create an issue on a tracker the app thinks has no team (LLM-914). When the server has none, it first creates
+    /// [`FIRST_TEAM_KEY`] and puts the issue there. The answers are those
+    /// of `Create`.
+    CreateFirstTeam(Box<CreateIssue>),
     /// Read again whether this machine is the primary copy.
     SyncStatus,
     /// Send one document with its body.
@@ -859,7 +863,7 @@ fn refuse(request: Request, state: &mut State, events: &Events) {
                 },
             );
         }
-        Request::Create(c) => {
+        Request::Create(c) | Request::CreateFirstTeam(c) => {
             send(
                 events,
                 Event::CreateFailed {
@@ -1511,6 +1515,11 @@ async fn on_signal(
     Ok(())
 }
 
+/// The key and name of the team the app makes when a person adds the first
+/// issue to a tracker with no team, such as a new install (LLM-914).
+pub const FIRST_TEAM_KEY: &str = "TASK";
+pub const FIRST_TEAM_NAME: &str = "Tasks";
+
 /// Sends one of the owner's requests. `settled` turns true once the app
 /// has heard how a write or a create ended, so a cut after that point
 /// does not report it again.
@@ -1650,6 +1659,48 @@ async fn handle(
             // Its own task, like a flush. A lost connection ends
             // the session through the live socket.
             tokio::spawn(async move { history(&client, key, &events).await });
+        }
+        Request::CreateFirstTeam(mut c) => {
+            // The app's catalog can be behind, so the server decides: only
+            // a tracker with no team gets one. Otherwise this is a plain
+            // create in the default team.
+            let team = llmtodo_client::types::CreateTeam {
+                key: FIRST_TEAM_KEY.into(),
+                name: FIRST_TEAM_NAME.into(),
+            };
+            let made = match client.teams().await {
+                Ok(teams) if !teams.is_empty() => Ok(false),
+                Ok(_) => match client.create_team(&team).await {
+                    Ok(_) => Ok(true),
+                    Err(e) if e.code() == ErrorCode::Conflict => Ok(true),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            match made {
+                Ok(true) => c.team = Some(FIRST_TEAM_KEY.into()),
+                Ok(false) => {}
+                Err(e) => {
+                    let lost_it = fatal(&e);
+                    *settled = true;
+                    send(
+                        events,
+                        Event::CreateFailed {
+                            title: c.title.clone(),
+                            message: if lost_it {
+                                "the server is offline, so nothing was created".into()
+                            } else {
+                                e.to_string()
+                            },
+                        },
+                    );
+                    if lost_it {
+                        return Err(lost(e).into());
+                    }
+                    return Ok(());
+                }
+            }
+            Box::pin(handle(Request::Create(c), client, state, events, settled)).await?;
         }
         Request::Create(c) => {
             let created = client.create_issue(&c).await;
