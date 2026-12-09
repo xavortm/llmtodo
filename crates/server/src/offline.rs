@@ -284,7 +284,7 @@ pub async fn rebuild(state: &AppState) -> anyhow::Result<()> {
     let copied = async {
         let mut from = pg.begin().await?;
         let mut to = file.begin_write().await?;
-        store::transfer::copy_workspace(&mut from, &mut to, None)
+        store::transfer::copy_workspace(&mut from, &mut to, None, false)
             .await
             .map_err(|e| anyhow::anyhow!("copy the shared database: {}", e.message))?;
         to.commit().await?;

@@ -148,6 +148,8 @@ pub async fn open_postgres(url: &str, data_dir: Option<&Path>) -> anyhow::Result
         .run(&pg)
         .await
         .context("run the Postgres migrations")?;
+    // The pre-migrate backup cached the old schema's columns.
+    crate::store::transfer::forget_columns();
     crate::ops::questions::backfill(&pool)
         .await
         .map_err(|e| anyhow::anyhow!("fill the questions table: {}", e.message))?;
@@ -638,7 +640,7 @@ pub async fn backup(pool: &Pool, data_dir: &Path, reason: &str) -> anyhow::Resul
     match pool {
         Pool::Sqlite(_) => vacuum_into(pool, &partial).await?,
         Pool::Postgres(..) => {
-            if let Err(e) = export_to_sqlite(pool, &partial).await {
+            if let Err(e) = export_to_sqlite(pool, &partial, reason == "pre-migrate").await {
                 std::fs::remove_file(&partial).ok();
                 return Err(e);
             }
@@ -688,12 +690,14 @@ pub async fn open_mirror_file(path: &Path) -> anyhow::Result<Pool> {
 
 /// Copies a whole database into a new SQLite file at `path`. A Postgres
 /// backup is such a file, so it also restores into local SQLite.
-pub async fn export_to_sqlite(pool: &Pool, path: &Path) -> anyhow::Result<()> {
+/// `older_source` is for the pre-migrate backup; see
+/// [`crate::store::transfer::copy_workspace`].
+pub async fn export_to_sqlite(pool: &Pool, path: &Path, older_source: bool) -> anyhow::Result<()> {
     let file = open_sqlite_file(path).await?;
     let copied = async {
         let mut from = pool.begin().await?;
         let mut to = file.begin_write().await?;
-        crate::store::transfer::copy_workspace(&mut from, &mut to, None)
+        crate::store::transfer::copy_workspace(&mut from, &mut to, None, older_source)
             .await
             .map_err(|e| anyhow::anyhow!("copy the database: {}", e.message))?;
         to.commit().await?;
@@ -734,7 +738,7 @@ pub async fn copy_database(
             .await?;
     }
     let mut src = from.begin().await?;
-    let report = transfer::copy_workspace(&mut src, &mut tx, files_dir)
+    let report = transfer::copy_workspace(&mut src, &mut tx, files_dir, false)
         .await
         .map_err(|e| anyhow::anyhow!("copy the database: {}", e.message))?;
     src.rollback().await?;
