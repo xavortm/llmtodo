@@ -199,6 +199,11 @@ impl UsageNote {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
     }
 
+    /// Takes the answer back: the request gives none.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     pub fn get(&self) -> Option<&'static str> {
         *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
