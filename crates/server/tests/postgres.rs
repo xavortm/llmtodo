@@ -345,6 +345,51 @@ async fn a_postgres_backup_is_a_sqlite_file_with_every_row() {
     a.stop().await;
 }
 
+/// A backup copies labels that share a name with a label of another group,
+/// or with a group. Written without their groups first, they clashed in
+/// `labels_name`, and the backup failed.
+#[tokio::test]
+async fn a_postgres_backup_keeps_same_named_labels_of_different_groups() {
+    needs_postgres!(admin);
+    let (a, b) = pair().await;
+    b.stop().await;
+    for body in [
+        json!({ "name": "Area", "is_group": true }),
+        json!({ "name": "Package", "is_group": true }),
+        json!({ "name": "ui", "group": "Area" }),
+        json!({ "name": "UI", "group": "Package" }),
+        json!({ "name": "app", "group": "Area" }),
+        json!({ "name": "App", "is_group": true }),
+    ] {
+        a.ok("POST", "/v1/labels", body).await;
+    }
+    let path = a.ok("POST", "/v1/server/backup", json!({})).await["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let copy = llmtodo_server::db::open_sqlite_file(std::path::Path::new(&path))
+        .await
+        .unwrap();
+    let mut rows: Vec<(String, Option<String>)> = backend::query_as(
+        "SELECT l.name, g.name FROM labels l LEFT JOIN labels g ON g.id = l.group_id",
+    )
+    .fetch_all(&copy)
+    .await
+    .unwrap();
+    rows.sort();
+    let want: Vec<(String, Option<String>)> = vec![
+        ("App".into(), None),
+        ("Area".into(), None),
+        ("Package".into(), None),
+        ("UI".into(), Some("Package".into())),
+        ("app".into(), Some("Area".into())),
+        ("ui".into(), Some("Area".into())),
+    ];
+    assert_eq!(rows, want);
+    copy.close().await;
+    a.stop().await;
+}
+
 /// LLM-458: a file one server stored is served by the other, from the
 /// shared database.
 #[tokio::test]

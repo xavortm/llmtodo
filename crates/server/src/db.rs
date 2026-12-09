@@ -148,6 +148,8 @@ pub async fn open_postgres(url: &str, data_dir: Option<&Path>) -> anyhow::Result
         .run(&pg)
         .await
         .context("run the Postgres migrations")?;
+    // The pre-migrate backup cached the old schema's columns.
+    crate::store::transfer::forget_columns();
     crate::ops::questions::backfill(&pool)
         .await
         .map_err(|e| anyhow::anyhow!("fill the questions table: {}", e.message))?;

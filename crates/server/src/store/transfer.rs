@@ -28,7 +28,10 @@ const TABLES: &[Table] = &[
     t("actors", "id", &[]),
     t("teams", "id", &["pr_open_status_id", "pr_merged_status_id"]),
     t("statuses", "id", &[]),
-    t("labels", "id", &["group_id"]),
+    // Groups first, so each label goes in with its group. A label written
+    // without its group would clash with a same-named label of another group
+    // in `labels_name`. Groups never sit inside a group.
+    t("labels", "group_id IS NOT NULL, id", &[]),
     t("projects", "id", &[]),
     t("project_teams", "project_id, team_id", &[]),
     t("project_repos", "project_id, repo", &[]),
@@ -86,24 +89,44 @@ impl Report {
     }
 }
 
-/// Each table's columns, per backend. One process runs one build, so the
-/// schema does not change while it runs, and a refresh of the offline copy
-/// skips the lookups (LLM-471).
+/// Each table's columns, per backend, so a refresh of the offline copy skips
+/// the lookups (LLM-471). The schema changes only when migrations run, and
+/// [`forget_columns`] clears the cache then: the pre-migrate backup of a
+/// Postgres database reads the old schema in the same process.
 type ColumnCache =
     std::sync::Mutex<std::collections::HashMap<(Backend, String), Vec<(String, Kind)>>>;
 static COLUMNS: std::sync::OnceLock<ColumnCache> = std::sync::OnceLock::new();
 
+/// Drops the cached columns. Call it after migrations change a schema.
+pub fn forget_columns() {
+    if let Some(cache) = COLUMNS.get() {
+        cache.lock().expect("column cache").clear();
+    }
+}
+
 async fn columns(c: &mut Conn, table: &str) -> ApiResult<Vec<(String, Kind)>> {
+    let cols = table_columns(c, table).await?;
+    if cols.is_empty() {
+        return Err(ApiError::internal(format!("table {table} is missing")));
+    }
+    Ok(cols)
+}
+
+/// A table's columns, or none when the table does not exist.
+async fn table_columns(c: &mut Conn, table: &str) -> ApiResult<Vec<(String, Kind)>> {
     let cache = COLUMNS.get_or_init(Default::default);
     let key = (c.backend(), table.to_string());
     if let Some(cols) = cache.lock().expect("column cache").get(&key) {
         return Ok(cols.clone());
     }
     let cols = load_columns(c, table).await?;
-    cache
-        .lock()
-        .expect("column cache")
-        .insert(key, cols.clone());
+    // A missing table may appear once migrations run, so it is not cached.
+    if !cols.is_empty() {
+        cache
+            .lock()
+            .expect("column cache")
+            .insert(key, cols.clone());
+    }
     Ok(cols)
 }
 
@@ -126,9 +149,6 @@ async fn load_columns(c: &mut Conn, table: &str) -> ApiResult<Vec<(String, Kind)
             .await?
         }
     };
-    if rows.is_empty() {
-        return Err(ApiError::internal(format!("table {table} is missing")));
-    }
     Ok(rows
         .into_iter()
         .map(|(name, ty)| {
@@ -211,7 +231,13 @@ pub async fn copy_workspace(
     // (table, column, kind, id, value) for the second pass.
     let mut late: Vec<(&'static str, String, Arg, Arg)> = Vec::new();
     for table in TABLES {
-        let source = columns(from, table.name).await?;
+        // A source on an older schema, such as Postgres before its
+        // migrations run, lacks the newest tables. They hold no rows yet.
+        let source = table_columns(from, table.name).await?;
+        if source.is_empty() {
+            report.tables.push((table.name.to_string(), 0));
+            continue;
+        }
         let target = columns(to, table.name).await?;
         let cols: Vec<(String, Kind)> = source
             .into_iter()
