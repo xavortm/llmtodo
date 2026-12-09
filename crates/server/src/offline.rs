@@ -666,7 +666,11 @@ async fn ctx_of(twin: &AppState, context: Option<&str>) -> ApiResult<Ctx> {
     let mut client = client;
     crate::state::clean_context(&mut client);
     let actor = store::actors::resolve_input(&twin.pool(), &client.actor, true).await?;
-    Ok(Ctx { client, actor })
+    Ok(Ctx {
+        client,
+        actor,
+        usage_note: Default::default(),
+    })
 }
 
 async fn replay_one(twin: &AppState, router: axum::Router, row: &store::outbox::Row) -> Outcome {

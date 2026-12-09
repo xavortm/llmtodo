@@ -90,6 +90,28 @@ impl T {
         (status, v)
     }
 
+    /// The usage header of a successful PATCH, if any (LLM-921).
+    async fn usage_answer(&self, who: &Who, path: &str, body: Value) -> Option<String> {
+        let ctx = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&who.0).unwrap());
+        let res = self
+            .http
+            .patch(format!("{}{path}", self.url))
+            .header(CONTEXT_HEADER, ctx)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            res.status().is_success(),
+            "PATCH {path} -> {}",
+            res.status()
+        );
+        res.headers()
+            .get(USAGE_HEADER)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
     async fn ok(&self, who: &Who, method: &str, path: &str, body: Value) -> Value {
         let (s, v) = self.call(who, method, path, body).await;
         assert!(s < 300, "{method} {path} -> {s}: {v}");
@@ -4766,6 +4788,7 @@ fn per_file(
         main: MAIN.into(),
         own: own.map(str::to_string),
         files: files.to_vec(),
+        complete: true,
     });
     w
 }
@@ -4985,6 +5008,138 @@ async fn the_first_write_after_the_upgrade_counts_nothing_twice() {
     // Every request counts exactly once.
     let v = t.ok(&owner(), "GET", "/v1/usage", Value::Null).await;
     assert_eq!(v["total"]["requests"], 2 + 8 + 7, "{v}");
+    t.stop().await;
+}
+
+/// LLM-921, code review: an older CLI reports the whole transcript.
+/// After a newer CLI counted its files one by one, that report counts
+/// nothing, and the next report per file counts the work once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_cli_after_per_file_reports_counts_nothing_twice() {
+    let t = T::new().await;
+    let a = t.issue("Per file", json!({})).await;
+    let old = t.issue("Older CLI", json!({})).await;
+    let url = |k: &str| format!("/v1/issues/{k}");
+    let older = |requests: u64, seconds: u64| {
+        let mut w = agent("S");
+        w.0.transcript_path = Some(MAIN.into());
+        w.0.usage = Some(
+            [(
+                "claude-opus-5-5".to_string(),
+                TokenUsage {
+                    requests,
+                    input: 100 * requests,
+                    ..TokenUsage::default()
+                },
+            )]
+            .into(),
+        );
+        w.0.active_seconds = Some(seconds);
+        w
+    };
+    t.ok(
+        &per_file("S", None, &[file(MAIN, 2, 60), file(SUB_A, 3, 180)], 180),
+        "PATCH",
+        &url(&a),
+        json!({ "priority": "low" }),
+    )
+    .await;
+    t.ok(
+        &older(7, 300),
+        "PATCH",
+        &url(&old),
+        json!({ "priority": "low" }),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &old).await, (0, 0));
+    t.ok(
+        &per_file("S", None, &[file(MAIN, 3, 90), file(SUB_A, 4, 240)], 240),
+        "PATCH",
+        &url(&a),
+        json!({ "priority": "high" }),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &a).await, (330, 7));
+
+    // A transcript whose only marks per file are a subagent's.
+    let main2 = "/tmp/llm921/T.jsonl";
+    let sub2 = "/tmp/llm921/T/subagents/agent-x.jsonl";
+    let mut w = per_file("T-x", Some(sub2), &[file(sub2, 5, 300)], 300);
+    w.0.transcript_path = Some(main2.into());
+    w.0.transcript_files.as_mut().unwrap().main = main2.into();
+    t.ok(&w, "PATCH", &url(&a), json!({ "priority": "low" }))
+        .await;
+    let mut o = older(6, 360);
+    o.0.transcript_path = Some(main2.into());
+    t.ok(&o, "PATCH", &url(&old), json!({ "priority": "high" }))
+        .await;
+    assert_eq!(time_and_requests(&t, &old).await, (0, 0));
+    t.stop().await;
+}
+
+/// LLM-921, code review: the server tells the client what it did with the
+/// files, so the client can leave unchanged files out of the next report.
+/// A transcript with marks from before LLM-921 needs every file once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_usage_header_answers_each_report() {
+    let t = T::new().await;
+    let a = t.issue("A", json!({})).await;
+    let url = format!("/v1/issues/{a}");
+    let mut w = per_file("S", None, &[file(MAIN, 2, 60)], 60);
+    assert_eq!(
+        t.usage_answer(&w, &url, json!({ "priority": "low" }))
+            .await
+            .as_deref(),
+        Some(USAGE_RECORDED)
+    );
+    // A write that touches no ticket records nothing.
+    let (s, _) = t
+        .call(&w, "POST", "/v1/labels", json!({ "name": "x" }))
+        .await;
+    assert!(s < 300);
+    // A report that leaves out unchanged files, after marks per file.
+    w.0.transcript_files.as_mut().unwrap().complete = false;
+    assert_eq!(
+        t.usage_answer(&w, &url, json!({ "priority": "high" }))
+            .await
+            .as_deref(),
+        Some(USAGE_RECORDED)
+    );
+
+    // Old marks for the whole of another transcript, and a report that
+    // leaves files out: the server counts it the old way and asks for all.
+    let main2 = "/tmp/llm921/U.jsonl";
+    let mut old = agent("U");
+    old.0.transcript_path = Some(main2.into());
+    old.0.active_seconds = Some(100);
+    t.ok(&old, "PATCH", &url, json!({ "priority": "low" }))
+        .await;
+    let mut w = per_file("U", None, &[file(main2, 1, 160)], 160);
+    w.0.transcript_path = Some(main2.into());
+    let files = w.0.transcript_files.as_mut().unwrap();
+    files.main = main2.into();
+    files.complete = false;
+    assert_eq!(
+        t.usage_answer(&w, &url, json!({ "priority": "high" }))
+            .await
+            .as_deref(),
+        Some(USAGE_SEND_ALL)
+    );
+    w.0.transcript_files.as_mut().unwrap().complete = true;
+    assert_eq!(
+        t.usage_answer(&w, &url, json!({ "priority": "low" }))
+            .await
+            .as_deref(),
+        Some(USAGE_RECORDED)
+    );
+    // 60 from S, then 100 and 60 from U's whole marks; nothing twice.
+    assert_eq!(time_and_requests(&t, &a).await.0, 60 + 100 + 60);
+    // An older client gets no answer.
+    assert_eq!(
+        t.usage_answer(&old, &url, json!({ "priority": "high" }))
+            .await,
+        None
+    );
     t.stop().await;
 }
 

@@ -356,7 +356,7 @@ The CLI reads your Claude Code transcript and sends your token usage with every 
 Each agent's usage comes from its own transcript file. A subagent shares its parent's Claude Code session, and its transcript is one file in a folder beside the parent's.
 
 - **A subagent with its own `LLMTODO_SESSION`** reports only its own file. Its model comes from that file too.
-- **The CLI finds that file by the session name.** It takes the one subagent file whose agent ran `LLMTODO_SESSION=<name>` in its first commands. Else it takes the one file whose brief sets `LLMTODO_SESSION=<name>`, and else the one brief that names it. `$CLAUDE_CODE_SESSION_ID-x` counts as the session ID with `-x`. So write the `LLMTODO_SESSION` line in each subagent's brief.
+- **The CLI finds that file by the session name**, on the first write. It checks three rules in order: the agent ran `LLMTODO_SESSION=<name>` in a command, its brief sets `LLMTODO_SESSION=<name>`, or its brief names it. The brief is the subagent's first message. The first rule that one file meets picks it. A rule that several files meet narrows the next rules to those files. The value may be quoted, and `$CLAUDE_CODE_SESSION_ID-x` counts as the session ID with `-x`. So write the `LLMTODO_SESSION` line in each subagent's brief.
 - **When no single file matches**, the subagent counts as the main agent.
 - **The main agent** reports its own transcript, plus each subagent file that no other session reports as its own. So the work of subagents that never write to the tracker still counts for it.
 
@@ -366,7 +366,10 @@ Tokens you spend after your last write are not counted until your next one. So m
 
 The CLI also sends your active working time with every write, the same way as tokens. The server gives what is new to the ticket you write now. Each transcript file counts on its own, by the rule in "Token usage". Sessions add up, and so do parallel agents, on one ticket or on several. Two subagents that each work 10 minutes at the same time count 20 minutes.
 
-Active time is the sum of the gaps between the user and assistant lines of one transcript file. Two kinds of gap do not count. A gap that ends at a prompt from the owner is waiting time. A gap over 10 minutes is idle, because 10 minutes is the longest foreground tool call Claude Code allows.
+Active time is the sum of the gaps between the user and assistant lines of one transcript file. Two kinds of gap do not count:
+
+- **A wait.** The gap ends at a prompt from the owner, at a new message from the parent in a subagent's file, or at a subagent's result in the file of the agent that waited for it. The subagent's own file counts that time, so it counts once.
+- **Idle time.** The gap is over 10 minutes, the longest foreground tool call Claude Code allows.
 
 `llmtodo usage` shows time per ticket, and `issue view` shows it per session. Issue lists carry it as `active_seconds`. The field is missing when the task has no time data. Past work gets no invented time: a session that reported tokens before time tracking existed counts time only from its next write on.
 

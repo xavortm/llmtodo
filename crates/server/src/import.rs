@@ -534,6 +534,7 @@ pub async fn apply(
             ..Default::default()
         },
         actor,
+        usage_note: Default::default(),
     };
     let mut w = Write::begin(st, &ctx).await?;
     // The import adds actors, teams and statuses as it goes.

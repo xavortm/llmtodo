@@ -50,6 +50,8 @@ impl Harness for Antigravity {
             usage: Default::default(),
             active_seconds: 0,
             files: None,
+            model: None,
+            ack: None,
         }
     }
 }

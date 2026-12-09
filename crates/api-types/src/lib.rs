@@ -32,6 +32,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const VERSION_HEADER: &str = "x-llmtodo-version";
 /// Base64url JSON of [`ClientContext`], sent on every request.
 pub const CONTEXT_HEADER: &str = "x-llmtodo-context";
+/// The server's answer to the usage a write carried in
+/// [`ClientContext::transcript_files`] (LLM-921): [`USAGE_RECORDED`] when
+/// it recorded the files, [`USAGE_SEND_ALL`] when it needs every file in
+/// the next report. No header means it recorded nothing.
+pub const USAGE_HEADER: &str = "x-llmtodo-usage";
+pub const USAGE_RECORDED: &str = "recorded";
+pub const USAGE_SEND_ALL: &str = "send-all";
 pub const DEFAULT_PORT: u16 = 7878;
 
 // ---------------------------------------------------------------- errors
@@ -204,11 +211,15 @@ pub struct TranscriptFiles {
     /// subagent transcript that no other session reports as its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<String>,
-    /// Every file of the family, the main transcript first. A subagent
-    /// sends the files it does not count too, so the server can move marks
-    /// kept before LLM-921 onto each file.
+    /// Files of the family, the main transcript first. A file left out has
+    /// not changed since this session's last report that the server
+    /// recorded, or is not the caller's to count. Never zero.
     #[serde(default)]
     pub files: Vec<TranscriptFileTotals>,
+    /// True when `files` lists every file of the family. The server needs
+    /// that once, to move marks kept before LLM-921 onto each file.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// The cumulative usage and active time of one transcript file.

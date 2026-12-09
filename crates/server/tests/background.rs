@@ -30,6 +30,7 @@ async fn waiting_writers_leave_connections_for_readers() {
     let ctx = Ctx {
         client: ClientContext::default(),
         actor: actor.clone(),
+        usage_note: Default::default(),
     };
     let first = Write::begin(&st, &ctx).await.unwrap();
 
@@ -42,6 +43,7 @@ async fn waiting_writers_leave_connections_for_readers() {
             let ctx = Ctx {
                 client: ClientContext::default(),
                 actor,
+                usage_note: Default::default(),
             };
             Write::begin(&st, &ctx)
                 .await

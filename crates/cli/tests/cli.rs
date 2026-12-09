@@ -835,7 +835,20 @@ async fn parallel_subagents_report_their_own_transcripts() {
         300,
     );
     write(&format!("{sid}-c"), "ABC-8");
-    // The parent writes last.
+    // The parent writes last. A write that touches no ticket first
+    // records nothing, so the ticket write after it still counts it all.
+    let out = t
+        .bare_cmd(sid, &["label", "create", "Docs"])
+        .env_remove("LLMTODO_ACTOR")
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SESSION_ID", sid)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     write(sid, "ABC-5");
 
     let view = |key: &str| t.json("s1", &["issue", "view", key]);
@@ -866,6 +879,49 @@ async fn parallel_subagents_report_their_own_transcripts() {
     };
     assert_eq!(model("ABC-8", format!("{sid}-c")), "sonnet-5.5");
     assert_eq!(model("ABC-6", format!("{sid}-a")), "opus-5.5");
+    t.stop().await;
+}
+
+/// LLM-921, code review: only writes look for a subagent's own
+/// transcript. A read never opens the subagent files: here one is a pipe
+/// that nobody writes to, which would block a read that opened it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_never_open_subagent_transcripts() {
+    let t = T::new().await;
+    let sid = "6f1d0a52-reads";
+    let projects = t.dir.path().join(".claude/projects/some-project");
+    let subagents = projects.join(sid).join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(projects.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    let pipe = subagents.join("agent-pipe.jsonl");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    let run = |args: &[&str]| {
+        t.bare_cmd(&format!("{sid}-a"), args)
+            .env_remove("LLMTODO_ACTOR")
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SESSION_ID", sid)
+            .timeout(std::time::Duration::from_secs(20))
+            .output()
+            .unwrap()
+    };
+    for args in [&["issue", "query"][..], &["team", "list"][..]] {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!t.dir.path().join("usage-cache/own").exists());
+    std::fs::remove_file(&pipe).unwrap();
     t.stop().await;
 }
 

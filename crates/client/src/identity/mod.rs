@@ -10,6 +10,7 @@
 mod active_time;
 mod antigravity;
 mod claude_code;
+mod report;
 
 use std::path::{Path, PathBuf};
 
@@ -90,21 +91,44 @@ pub struct Identity {
     pub harness: Option<&'static dyn Harness>,
     /// The agent's transcript, when usage should be sent.
     pub usage_transcript: Option<PathBuf>,
-    /// The caller's own subagent transcript, for a subagent with its own
-    /// session. Its model, usage and time are the caller's (LLM-921).
-    pub own_transcript: Option<PathBuf>,
+    /// A work session that differs from the harness's own, as
+    /// `(LLMTODO_SESSION, harness session)`: a subagent with its own
+    /// session, whose own transcript [`Identity::usage_source`] finds.
+    pub subagent: Option<(String, String)>,
+    /// True when the context's model came from the transcript, so a
+    /// subagent's own transcript may name it instead.
+    pub model_from_transcript: bool,
 }
 
 impl Identity {
     /// Reads usage from the transcript on demand, with the cache in
     /// `<data_dir>/usage-cache`. None when there is nothing to send.
+    ///
+    /// Only writes call it. For a subagent with its own session, it finds
+    /// the subagent's own transcript, once per session, and takes the
+    /// model from it (LLM-921). It sends only the files that changed since
+    /// the session's last report that the server recorded.
     pub fn usage_source(&self, data_dir: &Path) -> Option<UsageFn> {
         let harness = self.harness?;
         let transcript = self.usage_transcript.clone()?;
-        let own = self.own_transcript.clone();
         let cache = data_dir.join("usage-cache");
+        let subagent = self.subagent.clone();
+        let session = self.context.session_id.clone();
+        let model_from_transcript = self.model_from_transcript;
         Some(std::sync::Arc::new(move || {
-            Some(harness.totals(&transcript, own.as_deref(), &cache))
+            let own = subagent
+                .as_ref()
+                .and_then(|(s, hs)| report::own_transcript(harness, &transcript, s, hs, &cache));
+            let mut t = harness.totals(&transcript, own.as_deref(), &cache);
+            if model_from_transcript && let Some(own) = &own {
+                t.model = harness.model(own);
+            }
+            if let (Some(files), Some(session)) = (t.files.take(), &session) {
+                let (files, ack) = report::unsent(&cache, session, files);
+                t.files = Some(files);
+                t.ack = Some(ack);
+            }
+            Some(t)
         }))
     }
 }
@@ -242,18 +266,21 @@ pub fn detect(
     };
     // A subagent shares its parent's harness session and transcript. When
     // it names its own work session, its own subagent transcript holds its
-    // model, usage and time (LLM-921).
-    let own_transcript = match (reader, &transcript, &session, &own_session) {
-        (Some(h), Some(t), Some(s), Some(hs)) if s != hs => h.own_transcript(t, s, hs),
+    // model, usage and time (LLM-921). Writes look for it: see
+    // `usage_source`.
+    let subagent = match (&session, &own_session) {
+        (Some(s), Some(hs)) if s != hs => Some((s.clone(), hs.clone())),
         _ => None,
     };
+    let mut model_from_transcript = false;
     if actor.kind == ActorKind::Agent {
         if let Some(m) = env("LLMTODO_MODEL") {
             actor.model = Some(m);
         } else if actor.model.is_none() {
             actor.model = reader
-                .zip(own_transcript.as_deref().or(transcript.as_deref()))
+                .zip(transcript.as_deref())
                 .and_then(|(h, t)| h.model(t));
+            model_from_transcript = true;
         }
         if actor.effort.is_none() {
             actor.effort = reader.and_then(|h| h.effort());
@@ -292,8 +319,9 @@ pub fn detect(
     Ok(Identity {
         context,
         harness: reader,
-        own_transcript,
         usage_transcript,
+        subagent,
+        model_from_transcript,
     })
 }
 
