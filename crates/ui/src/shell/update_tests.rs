@@ -471,3 +471,175 @@ fn a_preview_shows_a_release_from_a_fixed_answer(cx: &mut TestAppContext) {
         Some(UpdateOffer::Release("99.0.0".into()))
     );
 }
+
+// Update in place (LLM-919). The installer is a fake: no test downloads
+// or swaps a real bundle here. `model/install_update.rs` tests the real one
+// on temp folders.
+
+/// An installer that waits until the test sends its result. On success it
+/// writes `commit` into `bundle`, as a real swap would.
+fn gated_installer(
+    bundle: Option<std::path::PathBuf>,
+) -> (
+    crate::shell::workspace::UpdateInstall,
+    futures::channel::oneshot::Sender<Result<String, String>>,
+) {
+    use futures::FutureExt as _;
+    let (send, receive) = futures::channel::oneshot::channel::<Result<String, String>>();
+    let receive = std::sync::Arc::new(Mutex::new(Some(receive)));
+    let install: crate::shell::workspace::UpdateInstall = std::sync::Arc::new(move |_| {
+        let receive = receive.lock().unwrap().take();
+        let bundle = bundle.clone();
+        async move {
+            let receive = receive.ok_or_else(|| "installed twice".to_string())?;
+            let commit = receive.await.map_err(|e| e.to_string())??;
+            if let Some(bundle) = bundle {
+                install(&bundle, &commit);
+            }
+            Ok(commit)
+        }
+        .boxed()
+    });
+    (install, send)
+}
+
+fn label(cx: &TestAppContext, view: &gpui_kit::Entity<Workspace>) -> Option<String> {
+    cx.read(|cx| view.read(cx).update_button_label(cx))
+}
+
+static INSTALL_LAUNCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn record_install(restart: &Restart) -> std::io::Result<()> {
+    INSTALL_LAUNCHED
+        .lock()
+        .unwrap()
+        .push(restart.bundle.display().to_string());
+    Ok(())
+}
+
+/// A click shows Downloading…, then Restart to update as soon as the
+/// install ends, with no wait for the watch's next check.
+#[gpui_kit::test]
+fn a_click_installs_in_place_then_offers_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("llmtodo.app");
+    install(&bundle, "own");
+    let (handle, view) = open(cx);
+    let watch = UpdateWatch {
+        bundle: bundle.clone(),
+        own: "own".into(),
+    };
+    let (fetch, _) = fake(Ok(answer("99.0.0")));
+    let (installer, send) = gated_installer(Some(bundle.clone()));
+    view.update(cx, |this, cx| {
+        this.watch_for_updates(watch, dir.path().to_path_buf(), None, cx);
+        this.check_releases(fetch, cx);
+        this.set_update_installer(installer, cx);
+        this.set_update_launcher(record_install);
+    });
+    cx.run_until_parked();
+    assert_eq!(label(cx, &view).as_deref(), Some("Update to 99.0.0"));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("release-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(label(cx, &view).as_deref(), Some("Downloading…"));
+    assert!(cx.read(|cx| view.read(cx).update_installing()));
+    assert_eq!(message(cx, &view), "Downloading llmtodo 99.0.0…");
+    // A second click while it runs starts nothing.
+    view.update(cx, |this, cx| this.update_to_release(cx));
+    cx.run_until_parked();
+
+    send.send(Ok("newer".into())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(offer(cx, &view), Some(UpdateOffer::Restart("newer".into())));
+    assert_eq!(label(cx, &view).as_deref(), Some("Restart to update"));
+    assert_eq!(
+        message(cx, &view),
+        "llmtodo 99.0.0 is installed. Restart to update"
+    );
+    assert_eq!(cx.opened_url(), None);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("restart-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let launched = INSTALL_LAUNCHED.lock().unwrap().clone();
+    assert_eq!(launched, [bundle.display().to_string()]);
+}
+
+/// A failed install says why in the status line and opens the release
+/// page. The button offers the update again.
+#[gpui_kit::test]
+fn a_failed_install_shows_the_reason_and_opens_the_page(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let (fetch, _) = fake(Ok(answer("99.0.0")));
+    let (installer, send) = gated_installer(None);
+    view.update(cx, |this, cx| {
+        this.check_releases(fetch, cx);
+        this.set_update_installer(installer, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("release-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(label(cx, &view).as_deref(), Some("Downloading…"));
+    assert_eq!(cx.opened_url(), None);
+
+    send.send(Err(
+        "the download's SHA-256 does not match the release".into()
+    ))
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/xavortm/llmtodo/releases/tag/v99.0.0")
+    );
+    assert_eq!(
+        message(cx, &view),
+        "Could not update in place: the download's SHA-256 does not match the release. \
+         Download the DMG, quit llmtodo, then drag the new llmtodo into Applications"
+    );
+    assert_eq!(label(cx, &view).as_deref(), Some("Update to 99.0.0"));
+    assert!(!cx.read(|cx| view.read(cx).update_installing()));
+}
+
+/// A preview runs the fake installer from `LLMTODO_UPDATE_INSTALL`: it
+/// shows Downloading…, then Restart to update, which does not restart.
+#[gpui_kit::test]
+fn a_preview_shows_each_state_with_the_fake_installer(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let (fetch, _) = fake(Ok(answer("99.0.0")));
+    let fake_install = crate::shell::workspace::fake_installer(
+        crate::model::install_update::FakeInstall::Succeed,
+        cx.executor(),
+    );
+    view.update(cx, |this, cx| {
+        this.set_preview_ticket(Some("LLM-919".into()), cx);
+        this.check_releases(fetch, cx);
+        this.set_update_installer(fake_install, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("release-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(label(cx, &view).as_deref(), Some("Downloading…"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(label(cx, &view).as_deref(), Some("Restart to update"));
+    view.update(cx, |this, cx| this.restart_to_update(cx));
+    assert_eq!(message(cx, &view), "A preview does not restart");
+    assert!(!cx.read(|cx| view.read(cx).update_restarting()));
+}

@@ -7,10 +7,11 @@ use futures::future::BoxFuture;
 use futures::{AsyncReadExt as _, FutureExt as _};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::ButtonCustomVariant;
-use gpui_kit::http_client::{self, AsyncBody, HttpClient, HttpRequestExt as _};
-use gpui_kit::{EventEmitter, Hsla, hsla, px};
+use gpui_kit::http_client::{self, AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy};
+use gpui_kit::{BackgroundExecutor, EventEmitter, Hsla, hsla, px};
 
 use super::*;
+use crate::model::install_update::{FakeInstall, InstallPlan};
 use crate::model::update::{
     self as model, Release, ReleaseSource, Restart, UpdateWatch, is_newer, parse_latest,
     running_version,
@@ -67,6 +68,92 @@ async fn fetch_url(url: &str, http: &dyn HttpClient) -> Result<String, String> {
     Ok(body)
 }
 
+/// Installs a release in place and gives the new bundle's commit, or the
+/// reason it could not. It runs off the main thread. Tests pass a fake.
+pub type UpdateInstall =
+    Arc<dyn Fn(Release) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+/// How long the whole DMG download may take.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The installer for the running bundle: it downloads the DMG through
+/// GPUI's HTTP client into `<data_dir>/updates`, then `InstallPlan` checks
+/// it and swaps the bundle.
+pub fn release_installer(
+    bundle: PathBuf,
+    data_dir: &std::path::Path,
+    http: Arc<dyn HttpClient>,
+) -> UpdateInstall {
+    let plan = Arc::new(InstallPlan::new(bundle, data_dir));
+    Arc::new(move |release: Release| {
+        let (plan, http) = (plan.clone(), http.clone());
+        async move {
+            let (url, size) = (release.dmg_url.clone(), release.size);
+            plan.install(&release, |part| async move {
+                download(&url, size, &part, http.as_ref()).await
+            })
+            .await
+        }
+        .boxed()
+    })
+}
+
+/// A preview's installer: it waits two seconds, touches no file, and
+/// succeeds or fails as `LLMTODO_UPDATE_INSTALL` says.
+pub fn fake_installer(fake: FakeInstall, executor: BackgroundExecutor) -> UpdateInstall {
+    Arc::new(move |_| {
+        let executor = executor.clone();
+        async move {
+            executor.timer(Duration::from_secs(2)).await;
+            fake.result()
+        }
+        .boxed()
+    })
+}
+
+/// Writes the DMG at `url` to `part`. GitHub answers with a redirect to
+/// its file host. A body longer than the release says stops the download.
+async fn download(
+    url: &str,
+    size: u64,
+    part: &std::path::Path,
+    http: &dyn HttpClient,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let request = http_client::Request::builder()
+        .uri(url)
+        .header("User-Agent", model::user_agent())
+        .follow_redirects(RedirectPolicy::FollowLimit(10))
+        .timeout(DOWNLOAD_TIMEOUT)
+        .body(AsyncBody::empty())
+        .map_err(|err| err.to_string())?;
+    let mut response = http.send(request).await.map_err(|err| err.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("the download answered {status}"));
+    }
+    let mut file = std::fs::File::create(part).map_err(|err| err.to_string())?;
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = response
+            .body_mut()
+            .read(&mut buf)
+            .await
+            .map_err(|err| format!("the download stopped: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > size {
+            return Err(format!("the download is larger than {size} bytes"));
+        }
+        file.write_all(&buf[..n])
+            .map_err(|err| format!("could not write the download: {err}"))?;
+    }
+    file.sync_all().map_err(|err| err.to_string())
+}
+
 /// What the title bar button offers. A newer local bundle wins over a
 /// newer release.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +204,12 @@ pub struct UpdateState {
     fetch: Option<ReleaseFetch>,
     /// A Check for Updates call to GitHub is on its way.
     checking: bool,
+    /// Installs a release in place. `None` opens the release page instead.
+    install: Option<UpdateInstall>,
+    /// An install is on its way. The button says Downloading….
+    installing: bool,
+    /// An install finished: the button offers Restart to update.
+    installed: bool,
     /// The owner closed the button with its X. It stays hidden until the
     /// next start, and Check for Updates in the app menu still works.
     dismissed: bool,
@@ -150,6 +243,9 @@ impl UpdateState {
 pub struct UpdateButton {
     offer: Option<UpdateOffer>,
     restarting: bool,
+    installing: bool,
+    /// Update to X installs in place, rather than opening the page.
+    in_place: bool,
 }
 
 pub struct UpdateClicked;
@@ -161,12 +257,35 @@ pub struct UpdateDismissed;
 impl EventEmitter<UpdateDismissed> for UpdateButton {}
 
 impl UpdateButton {
-    fn set(&mut self, offer: Option<UpdateOffer>, restarting: bool, cx: &mut Context<Self>) {
-        if self.offer != offer || self.restarting != restarting {
+    fn set(
+        &mut self,
+        offer: Option<UpdateOffer>,
+        restarting: bool,
+        installing: bool,
+        in_place: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.offer != offer
+            || self.restarting != restarting
+            || self.installing != installing
+            || self.in_place != in_place
+        {
             self.offer = offer;
             self.restarting = restarting;
+            self.installing = installing;
+            self.in_place = in_place;
             cx.notify();
         }
+    }
+
+    /// The button's text.
+    pub(crate) fn label(&self) -> Option<String> {
+        Some(match self.offer.as_ref()? {
+            UpdateOffer::Restart(_) if self.restarting => "Restarting…".into(),
+            UpdateOffer::Restart(_) => "Restart to update".into(),
+            UpdateOffer::Release(_) if self.installing => "Downloading…".into(),
+            UpdateOffer::Release(version) => format!("Update to {version}"),
+        })
     }
 }
 
@@ -243,6 +362,8 @@ impl Workspace {
             let button = cx.new(|_| UpdateButton {
                 offer: None,
                 restarting: false,
+                installing: false,
+                in_place: false,
             });
             let click = cx.subscribe(&button, |this, _, _: &UpdateClicked, cx| {
                 this.update_clicked(cx)
@@ -258,6 +379,9 @@ impl Workspace {
                 release: None,
                 fetch: None,
                 checking: false,
+                install: None,
+                installing: false,
+                installed: false,
                 dismissed: false,
                 restarting: false,
                 launch: spawn_helper,
@@ -318,25 +442,96 @@ impl Workspace {
         }
     }
 
-    /// Update to <version>. For now it opens the release page, and the
-    /// status line says what to do there.
-    ///
-    /// LLM-919 hooks in here: it downloads the DMG, checks its SHA-256 and
-    /// swaps the bundle in place, then offers Restart to update. When any
-    /// step fails, it falls back to this page.
-    pub fn update_to_release(&mut self, cx: &mut Context<Self>) {
-        let Some(release) = self.update.as_ref().and_then(|s| s.release.clone()) else {
-            return;
-        };
-        self.open_release_page(&release, cx);
+    /// Installs the update in place: `main` sets this for an installed
+    /// app that runs from its bundle, and a preview gets a fake.
+    pub fn set_update_installer(&mut self, install: UpdateInstall, cx: &mut Context<Self>) {
+        self.update_state(cx).install = Some(install);
+        self.sync_update_button(cx);
     }
 
-    fn open_release_page(&mut self, release: &Release, cx: &mut Context<Self>) {
+    /// Update to <version>. With an installer, it downloads the release and
+    /// swaps the bundle in place, then offers Restart to update (LLM-919).
+    /// Without one, or when any step fails, it opens the release page.
+    pub fn update_to_release(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.update else {
+            return;
+        };
+        let Some(release) = state.release.clone() else {
+            return;
+        };
+        if state.installing || state.restarting {
+            return;
+        }
+        let Some(install) = state.install.clone() else {
+            self.open_release_page(&release, None, cx);
+            return;
+        };
+        state.installing = true;
+        self.message = format!("Downloading {} {}…", app_menus::APP_NAME, release.version).into();
+        self.sync_update_button(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(install(release.clone())).await;
+            this.update(cx, |this, cx| this.release_installed(result, &release, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// The install's result: hand over to Restart to update at once, or
+    /// say why it failed and open the release page.
+    fn release_installed(
+        &mut self,
+        result: Result<String, String>,
+        release: &Release,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = &mut self.update else {
+            return;
+        };
+        state.installing = false;
+        match result {
+            Ok(commit) => {
+                // The watch reads the new bundle now, with no wait for its
+                // next check. A preview has no watch, so the fake's commit
+                // stands in.
+                let newer = state.watch.as_ref().and_then(UpdateWatch::newer);
+                state.installed = true;
+                state.dismissed = false;
+                self.found_update(Some(newer.unwrap_or(commit)), cx);
+                self.sync_update_button(cx);
+                self.message = format!(
+                    "{} {} is installed. Restart to update",
+                    app_menus::APP_NAME,
+                    release.version
+                )
+                .into();
+                cx.notify();
+            }
+            Err(reason) => {
+                self.sync_update_button(cx);
+                self.open_release_page(release, Some(&reason), cx);
+            }
+        }
+    }
+
+    /// Opens the release page. `reason` says why the update in place
+    /// failed.
+    fn open_release_page(
+        &mut self,
+        release: &Release,
+        reason: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         cx.open_url(&release.page_url);
-        self.message = format!(
+        let steps = format!(
             "Download the DMG, quit {app}, then drag the new {app} into Applications",
             app = app_menus::APP_NAME
-        )
+        );
+        self.message = match reason {
+            Some(reason) => format!("Could not update in place: {reason}. {steps}"),
+            None => steps,
+        }
         .into();
         cx.notify();
     }
@@ -345,6 +540,11 @@ impl Workspace {
         let Some(state) = &mut self.update else {
             return;
         };
+        // After an install, a watch read from before the swap must not
+        // take Restart to update away.
+        if newer.is_none() && state.installed {
+            return;
+        }
         if newer != state.ready {
             state.ready = newer;
             self.sync_update_button(cx);
@@ -358,10 +558,11 @@ impl Workspace {
         let Some(state) = &self.update else {
             return;
         };
-        let (offer, restarting) = (state.offer(), state.restarting);
-        state
-            .button
-            .update(cx, |button, cx| button.set(offer, restarting, cx));
+        let (offer, restarting, installing) = (state.offer(), state.restarting, state.installing);
+        let in_place = state.install.is_some();
+        state.button.update(cx, |button, cx| {
+            button.set(offer, restarting, installing, in_place, cx)
+        });
     }
 
     /// Hides the button until the next start.
@@ -402,6 +603,11 @@ impl Workspace {
         if state.checking {
             return;
         }
+        if state.installing {
+            self.message = "The update is downloading".into();
+            cx.notify();
+            return;
+        }
         state.checking = true;
         self.message = "Checking for updates…".into();
         cx.notify();
@@ -437,6 +643,17 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
+    pub fn update_installing(&self) -> bool {
+        self.update.as_ref().is_some_and(|s| s.installing)
+    }
+
+    /// The title bar button's text, when it shows.
+    #[cfg(test)]
+    pub fn update_button_label(&self, cx: &App) -> Option<String> {
+        self.update_button()?.read(cx).label()
+    }
+
     /// The installed commit when a restart would change the build.
     #[cfg(test)]
     pub fn update_ready(&self) -> Option<&str> {
@@ -456,6 +673,12 @@ impl Workspace {
         let Some(state) = &self.update else {
             return;
         };
+        if state.watch.is_none() && state.installed {
+            // A preview's fake install: there is no bundle to restart onto.
+            self.message = "A preview does not restart".into();
+            cx.notify();
+            return;
+        }
         if state.restarting || state.ready.is_none() || state.watch.is_none() {
             return;
         }
@@ -542,8 +765,9 @@ impl Workspace {
             return None;
         }
         match state.offer()? {
-            // A preview is not the installed app (LLM-592).
-            UpdateOffer::Restart(_) if self.preview.is_some() => None,
+            // A preview is not the installed app (LLM-592). Only its fake
+            // install offers Restart to update.
+            UpdateOffer::Restart(_) if self.preview.is_some() && !state.installed => None,
             // A preview gets a release only from `LLMTODO_UPDATE_ANSWER`.
             _ => Some(state.button.clone()),
         }
@@ -557,30 +781,30 @@ impl Render for UpdateButton {
         let Some(offer) = &self.offer else {
             return div().into_any_element();
         };
-        let (id, icon, label, tip) = match offer {
+        let label = self.label().unwrap_or_default();
+        let app = app_menus::APP_NAME;
+        let (id, icon, tip) = match offer {
             UpdateOffer::Restart(commit) => {
                 let short: String = commit.chars().take(7).collect();
                 (
                     "restart-update",
                     IconName::RefreshCw,
-                    if self.restarting {
-                        "Restarting…".to_string()
-                    } else {
-                        "Restart to update".to_string()
-                    },
                     format!("A new build is installed ({short}). Your unsaved text is kept"),
                 )
             }
             UpdateOffer::Release(version) => (
                 "release-update",
                 IconName::Download,
-                format!("Update to {version}"),
-                format!(
-                    "{} {version} is out. Opens the release page",
-                    app_menus::APP_NAME
-                ),
+                if self.installing {
+                    format!("Downloading and checking {app} {version}")
+                } else if self.in_place {
+                    format!("{app} {version} is out. Installs it, then asks to restart")
+                } else {
+                    format!("{app} {version} is out. Opens the release page")
+                },
             ),
         };
+        let busy = self.restarting || self.installing;
         // GPUI Kit fills a custom button at rest with only a faint tint of
         // its color, which left the dark text hard to read. The rest fill
         // is set to full gold here, and hover goes a little lighter.
@@ -599,7 +823,8 @@ impl Render for UpdateButton {
             .rounded_r(px(0.))
             .icon(icon)
             .label(label)
-            .disabled(self.restarting)
+            .loading(self.installing)
+            .disabled(busy)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(UpdateClicked)));
         let close = Button::new("dismiss-update")
             .custom(style())
@@ -607,7 +832,7 @@ impl Render for UpdateButton {
             .xsmall()
             .rounded_l(px(0.))
             .icon(IconName::X)
-            .disabled(self.restarting)
+            .disabled(busy)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(UpdateDismissed)));
         // A 1px gap between the two halves lets the title bar show
         // through as the divider line, as in Zed's split buttons.

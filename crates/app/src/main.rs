@@ -6,7 +6,7 @@ use gpui_kit::assets::AllAssets;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 
-use llmtodo_ui::model::{backend, drafts, preview, trackers, update};
+use llmtodo_ui::model::{backend, drafts, install_update, preview, trackers, update};
 use llmtodo_ui::settings;
 use llmtodo_ui::shell::workspace::{self, Workspace};
 use llmtodo_ui::shell::{app_icon, app_menus, theme};
@@ -60,6 +60,16 @@ fn main() {
         // (LLM-918).
         let releases = update::ReleaseSource::from_env(update.is_some())
             .map(|source| workspace::release_fetch(source, cx.http_client()));
+        // Update to X installs in place when the app runs from the bundle it
+        // watches (LLM-919). A window with no watch, such as a preview, may
+        // get a fake installer from `LLMTODO_UPDATE_INSTALL`.
+        let installer = match &update {
+            Some(watch) => install_update::in_place_bundle(watch).map(|bundle| {
+                workspace::release_installer(bundle, &target.data_dir, cx.http_client())
+            }),
+            None => install_update::FakeInstall::from_env()
+                .map(|fake| workspace::fake_installer(fake, cx.background_executor().clone())),
+        };
         let update_dir = target.data_dir.clone();
         let update_cli = target.spawn.clone();
         let shared_dir = target
@@ -87,6 +97,9 @@ fn main() {
                 workspace.connect(backend, events, cx);
                 if let Some(watch) = update {
                     workspace.watch_for_updates(watch, update_dir, update_cli, cx);
+                }
+                if let Some(install) = installer {
+                    workspace.set_update_installer(install, cx);
                 }
                 if let Some(fetch) = releases {
                     workspace.check_releases(fetch, cx);
