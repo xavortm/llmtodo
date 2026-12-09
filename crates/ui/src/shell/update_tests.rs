@@ -710,6 +710,16 @@ fn the_download_checks_every_redirect() {
     let err = get(http.as_ref(), "https://github.com/a.dmg").unwrap_err();
     assert!(err.contains("user name"), "{err}");
 
+    // Plain HTTP to this Mac only for the first URL, never for a redirect.
+    let http = routes(&[("http://127.0.0.1:8000/a.dmg", Ok("abc"))]);
+    assert_eq!(get(http.as_ref(), "http://127.0.0.1:8000/a.dmg"), Ok(()));
+    let http = routes(&[(
+        "https://github.com/a.dmg",
+        Err("http://127.0.0.1:8000/a.dmg"),
+    )]);
+    let err = get(http.as_ref(), "https://github.com/a.dmg").unwrap_err();
+    assert!(err.contains("not HTTPS"), "{err}");
+
     // A relative Location resolves against the URL it came from.
     let http = routes(&[
         ("https://github.com/a.dmg", Err("/b.dmg")),
@@ -763,5 +773,71 @@ fn a_build_published_during_the_download_offers_a_restart(cx: &mut TestAppContex
     assert_eq!(
         message(cx, &view),
         "A new llmtodo build was installed while the update downloaded"
+    );
+}
+
+static GUARD_LAUNCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn record_guard(restart: &Restart) -> std::io::Result<()> {
+    GUARD_LAUNCHED
+        .lock()
+        .unwrap()
+        .push(restart.bundle.display().to_string());
+    Ok(())
+}
+
+/// While an install runs, neither Restart to update nor Check for Updates
+/// restarts the app, even once the new bundle is on disk.
+#[gpui_kit::test]
+fn nothing_restarts_while_an_install_runs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("llmtodo.app");
+    install(&bundle, "own");
+    let (handle, view) = open(cx);
+    let watch = UpdateWatch {
+        bundle: bundle.clone(),
+        own: "own".into(),
+    };
+    let (fetch, _) = fake(Ok(answer("99.0.0")));
+    let (installer, send) = gated_installer(None);
+    view.update(cx, |this, cx| {
+        this.watch_for_updates(watch, dir.path().to_path_buf(), None, cx);
+        this.check_releases(fetch, cx);
+        this.set_update_installer(installer, cx);
+        this.set_update_launcher(record_guard);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("release-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| view.read(cx).update_installing()));
+
+    // The swap is done on disk, but the install has not returned yet.
+    install(&bundle, "newer");
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::shell::app_menus::MenuCheckForUpdates), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        message(cx, &view),
+        "An update is installing. Wait until it finishes"
+    );
+    view.update(cx, |this, cx| this.restart_to_update(cx));
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| view.read(cx).update_restarting()));
+    assert!(GUARD_LAUNCHED.lock().unwrap().is_empty());
+
+    send.send(Ok("newer".into())).unwrap();
+    cx.run_until_parked();
+    assert_eq!(offer(cx, &view), Some(UpdateOffer::Restart("newer".into())));
+    view.update(cx, |this, cx| this.restart_to_update(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        GUARD_LAUNCHED.lock().unwrap().clone(),
+        [bundle.display().to_string()]
     );
 }

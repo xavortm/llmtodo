@@ -11,7 +11,9 @@ use gpui_kit::http_client::{self, AsyncBody, HttpClient, HttpRequestExt as _, Re
 use gpui_kit::{BackgroundExecutor, EventEmitter, Hsla, hsla, px};
 
 use super::*;
-use crate::model::install_update::{FakeInstall, InstallError, InstallPlan, Installed, check_url};
+use crate::model::install_update::{
+    FakeInstall, InstallError, InstallPlan, Installed, check_redirect, check_url,
+};
 use crate::model::update::{
     self as model, Release, ReleaseSource, Restart, UpdateWatch, is_newer, parse_latest,
     running_version,
@@ -75,18 +77,22 @@ pub type UpdateInstall =
 
 /// How long the whole DMG download may take.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// The status line while an install runs and something asks to restart.
+const INSTALLING: &str = "An update is installing. Wait until it finishes";
 /// How many redirects the download follows. GitHub sends one.
 const MAX_REDIRECTS: usize = 10;
 
 /// The installer for the running bundle: it downloads the DMG through
 /// GPUI's HTTP client into `<data_dir>/updates`, then `InstallPlan` checks
-/// it and swaps the bundle.
+/// it and swaps the bundle. `own` is the running app's commit: a bundle on
+/// disk that is already another build is not replaced.
 pub fn release_installer(
     bundle: PathBuf,
     data_dir: &std::path::Path,
+    own: String,
     http: Arc<dyn HttpClient>,
 ) -> UpdateInstall {
-    let plan = Arc::new(InstallPlan::new(bundle, data_dir));
+    let plan = Arc::new(InstallPlan::new(bundle, data_dir).with_own_commit(own));
     Arc::new(move |release: Release| {
         let (plan, http) = (plan.clone(), http.clone());
         async move {
@@ -114,9 +120,10 @@ pub fn fake_installer(fake: FakeInstall, executor: BackgroundExecutor) -> Update
 }
 
 /// Writes the DMG at `url` to `part`. GitHub answers with a redirect to
-/// its file host. The client follows no redirect itself: each hop is
-/// checked with `check_url`, so none can end on plain HTTP. A body longer
-/// than the release says stops the download.
+/// its file host. The client follows no redirect itself: the first URL is
+/// checked with `check_url`, and each redirect with `check_redirect`, so
+/// none can go to plain HTTP. A body longer than the release says stops
+/// the download.
 pub(crate) async fn download(
     url: &str,
     size: u64,
@@ -126,8 +133,8 @@ pub(crate) async fn download(
     use std::io::Write as _;
     let mut current = url.to_string();
     let mut hops = 0;
+    check_url(&current)?;
     let mut response = loop {
-        check_url(&current)?;
         let request = http_client::Request::builder()
             .uri(current.as_str())
             .header("User-Agent", model::user_agent())
@@ -152,6 +159,7 @@ pub(crate) async fn download(
             .and_then(|base| base.join(location))
             .map_err(|err| format!("the download redirected to a bad URL: {err}"))?
             .to_string();
+        check_redirect(&current)?;
     };
     let status = response.status();
     if !status.is_success() {
@@ -626,6 +634,12 @@ impl Workspace {
             cx.notify();
             return;
         };
+        // A restart now would quit halfway through the install.
+        if state.installing {
+            self.message = INSTALLING.into();
+            cx.notify();
+            return;
+        }
         // One small file read, so it runs here and the menu answers at once.
         let newer = (state.watch.as_ref())
             .and_then(UpdateWatch::newer)
@@ -642,11 +656,6 @@ impl Workspace {
             return;
         };
         if state.checking {
-            return;
-        }
-        if state.installing {
-            self.message = "The update is downloading".into();
-            cx.notify();
             return;
         }
         state.checking = true;
@@ -714,6 +723,11 @@ impl Workspace {
         let Some(state) = &self.update else {
             return;
         };
+        if state.installing {
+            self.message = INSTALLING.into();
+            cx.notify();
+            return;
+        }
         if state.watch.is_none() && state.installed {
             // A preview's fake install: there is no bundle to restart onto.
             self.message = "A preview does not restart".into();

@@ -152,6 +152,8 @@ impl FakeInstall {
 pub struct InstallPlan {
     bundle: PathBuf,
     updates: PathBuf,
+    /// The running app's own commit. `None` skips the check.
+    own: Option<String>,
 }
 
 impl InstallPlan {
@@ -160,7 +162,17 @@ impl InstallPlan {
         Self {
             bundle,
             updates: data_dir.join(UPDATES_DIR),
+            own: None,
         }
+    }
+
+    /// The running app's commit. When the bundle on disk is already
+    /// another build, such as one `scripts/publish` swapped in just before
+    /// the click, the install stops with `BundleChanged` before it
+    /// downloads anything.
+    pub fn with_own_commit(mut self, own: String) -> Self {
+        self.own = Some(own);
+        self
     }
 
     pub fn bundle(&self) -> &Path {
@@ -185,9 +197,15 @@ impl InstallPlan {
         check_version(&release.version)?;
         std::fs::create_dir_all(&self.updates)
             .map_err(|err| format!("could not create {}: {err}", self.updates.display()))?;
+        let on_disk = bundle::bundle_commit(&self.bundle);
+        if let Some(own) = &self.own
+            && on_disk.as_ref() != Some(own)
+        {
+            return Err(InstallError::BundleChanged);
+        }
         self.sweep(llmtodo_alive);
         let expect = Expect {
-            commit: bundle::bundle_commit(&self.bundle),
+            commit: on_disk,
             team: team_id(&self.bundle),
         };
         // The pid keeps two apps on one data folder from sharing a file.
@@ -255,6 +273,15 @@ impl InstallPlan {
     }
 }
 
+/// The sweep at app start: what an earlier install left, for a bundle that
+/// can update in place. It runs commands and reads folders, so the caller
+/// runs it off the UI thread.
+pub fn sweep_leftovers(bundle: &Path, data_dir: &Path) {
+    if can_update_in_place(bundle).is_ok() {
+        InstallPlan::new(bundle.to_path_buf(), data_dir).sweep(llmtodo_alive);
+    }
+}
+
 /// The names and paths in a folder. Empty when it cannot be read.
 fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(read) = std::fs::read_dir(dir) else {
@@ -300,8 +327,18 @@ pub struct Expect {
 }
 
 /// The DMG comes over HTTPS. Plain HTTP only from this Mac, for a manual
-/// test with a local server. The caller checks every redirect too.
+/// test with a local server, and only for the first URL: every redirect
+/// goes through `check_redirect`.
 pub fn check_url(url: &str) -> Result<(), String> {
+    check_hop(url, true)
+}
+
+/// A redirect of the download must be HTTPS, local or not.
+pub fn check_redirect(url: &str) -> Result<(), String> {
+    check_hop(url, false)
+}
+
+fn check_hop(url: &str, local_http: bool) -> Result<(), String> {
     let parsed =
         url::Url::parse(url).map_err(|err| format!("the download URL is not valid: {err}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -315,7 +352,7 @@ pub fn check_url(url: &str) -> Result<(), String> {
     };
     match parsed.scheme() {
         "https" if parsed.host().is_some() => Ok(()),
-        "http" if local => Ok(()),
+        "http" if local && local_http => Ok(()),
         _ => Err(format!("the download is not HTTPS: {url}")),
     }
 }
@@ -890,6 +927,10 @@ mod tests {
         assert!(check_url("https://user@github.com/x.dmg").is_err());
         assert!(check_url("http://[::1]:8000/x.dmg").is_ok());
         assert!(check_url("not a url").is_err());
+        // A redirect must be HTTPS, even to this Mac.
+        assert!(check_redirect("https://objects.example/x.dmg").is_ok());
+        assert!(check_redirect("http://127.0.0.1:8000/x.dmg").is_err());
+        assert!(check_redirect("http://localhost/x.dmg").is_err());
     }
 
     #[test]
@@ -1081,5 +1122,60 @@ mod tests {
         assert_eq!(check_team(Some("ABCDE12345"), Some("ABCDE12345")), Ok(()));
         assert!(check_team(Some("ABCDE12345"), None).is_err());
         assert!(check_team(Some("ABCDE12345"), Some("ZZZZZ99999")).is_err());
+    }
+
+    /// `scripts/publish` swapped in another build just before the click:
+    /// the bundle on disk is no longer the running app's. Nothing is
+    /// downloaded.
+    #[test]
+    fn a_bundle_that_is_not_the_running_build_stops_before_the_download() {
+        let s = setup();
+        let plan = s.plan.clone().with_own_commit("running".into());
+        let dmg = make_dmg(&s.root, "good.dmg", "0.2.0", "new", true);
+        let release = release_for(&dmg, "0.2.0");
+        let downloaded = std::cell::Cell::new(false);
+        let result = futures::executor::block_on(plan.install(&release, |_| {
+            downloaded.set(true);
+            async { Ok(()) }
+        }));
+        assert_eq!(result, Err(InstallError::BundleChanged));
+        assert!(!downloaded.get());
+        assert_eq!(commit(&s).as_deref(), Some("old"));
+
+        // The same build on disk installs as usual.
+        let plan = s.plan.clone().with_own_commit("old".into());
+        let dmg_path = dmg.clone();
+        let result = futures::executor::block_on(plan.install(&release, |part| async move {
+            std::fs::copy(&dmg_path, &part)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }));
+        assert_eq!(result.map(|i| i.commit), Ok("new".into()));
+        assert_clean(&s);
+    }
+
+    /// At app start, the sweep runs only for a bundle that can update in
+    /// place.
+    #[test]
+    fn the_start_sweep_runs_only_for_an_in_place_bundle() {
+        let s = setup();
+        let data = s.root.join("data");
+        let debris = s
+            .bundle
+            .parent()
+            .unwrap()
+            .join(format!("{COPY_PREFIX}{}", dead_pid()));
+        std::fs::create_dir_all(&debris).unwrap();
+        let dev = s.root.join("target/release/llmtodo.app");
+        std::fs::create_dir_all(&dev).unwrap();
+        let dev_debris = s
+            .root
+            .join(format!("target/release/{COPY_PREFIX}{}", dead_pid()));
+        std::fs::create_dir_all(&dev_debris).unwrap();
+
+        sweep_leftovers(&dev, &data);
+        assert!(dev_debris.exists(), "a dev bundle's folder is not swept");
+        sweep_leftovers(&s.bundle, &data);
+        assert!(!debris.exists());
     }
 }

@@ -65,7 +65,17 @@ fn main() {
         // get a fake installer from `LLMTODO_UPDATE_INSTALL`.
         let installer = match &update {
             Some(watch) => install_update::in_place_bundle(watch).map(|bundle| {
-                workspace::release_installer(bundle, &target.data_dir, cx.http_client())
+                // What an install left when the app quit during it goes now,
+                // off the UI thread.
+                let (sweep, data) = (bundle.clone(), target.data_dir.clone());
+                cx.background_spawn(async move { install_update::sweep_leftovers(&sweep, &data) })
+                    .detach();
+                workspace::release_installer(
+                    bundle,
+                    &target.data_dir,
+                    watch.own.clone(),
+                    cx.http_client(),
+                )
             }),
             None => install_update::FakeInstall::from_env()
                 .map(|fake| workspace::fake_installer(fake, cx.background_executor().clone())),
