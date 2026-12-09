@@ -28,6 +28,9 @@ pub(super) struct TrackerBadge {
 #[derive(Clone, PartialEq)]
 pub(super) struct TitleShown {
     update: Option<Entity<UpdateButton>>,
+    /// LLM-917: the first-run Set up agents button, with whether a setup
+    /// run is on its way.
+    agents: Option<bool>,
     name: SharedString,
     place: TitlePlace,
     icon: Option<ProjectStyle>,
@@ -117,6 +120,7 @@ impl Workspace {
         });
         TitleShown {
             update: self.update_button(),
+            agents: self.agents_button(),
             name,
             place,
             icon: self.title_project_style(cx),
@@ -244,6 +248,76 @@ impl Workspace {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path.to_string()));
         self.message = format!("Copied {path}").into();
         self.flash("Copied", window, cx);
+    }
+}
+
+impl TitleBarView {
+    /// LLM-917: the small Set up agents button, with an X that closes it
+    /// for good. Plain, not the gold of the update button: it is an offer,
+    /// not news.
+    fn render_agents_button(
+        &self,
+        running: bool,
+        colors: BarColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::component::Disableable as _;
+        use gpui_kit::component::button::ButtonCustomVariant;
+        let style = |b: Button| {
+            if colors.preview {
+                // On a preview's yellow bar, the bar's own text color.
+                b.custom(
+                    ButtonCustomVariant::new(cx)
+                        .foreground(colors.text)
+                        .hover(colors.text.opacity(0.12))
+                        .active(colors.text.opacity(0.2)),
+                )
+            } else {
+                b.outline()
+            }
+        };
+        let button = style(Button::new("set-up-agents"))
+            .xsmall()
+            // The X joins on the right, so the inner corners are square.
+            .rounded_r(gpui_kit::px(0.))
+            .icon(IconName::Bot)
+            .label(if running {
+                "Setting up…"
+            } else {
+                "Set up agents"
+            })
+            .disabled(running)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.on_workspace(window, cx, |workspace, _, cx| workspace.set_up_agents(cx));
+            }));
+        let close = style(Button::new("dismiss-set-up-agents"))
+            .xsmall()
+            .rounded_l(gpui_kit::px(0.))
+            .icon(IconName::X)
+            .disabled(running)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.on_workspace(window, cx, |workspace, _, cx| {
+                    workspace.dismiss_agent_setup(cx)
+                });
+            }));
+        h_flex()
+            .id("agents-setup")
+            .test_support()
+            .flex_none()
+            .gap(gpui_kit::px(1.))
+            .child(crate::shell::tooltip::with_card(
+                "set-up-agents-tip",
+                button,
+                crate::shell::tooltip::Card::text(
+                    "Add llmtodo to your PATH and install the Claude Code skill",
+                ),
+            ))
+            .child(crate::shell::tooltip::with_card(
+                "dismiss-set-up-agents-tip",
+                close,
+                crate::shell::tooltip::Card::text("Hide. Set Up Agents stays in the llmtodo menu"),
+            ))
+            .into_any_element()
     }
 }
 
@@ -421,6 +495,7 @@ impl Render for TitleBarView {
         self.shown = Some(shown.clone());
         let TitleShown {
             update,
+            agents,
             name,
             place,
             icon,
@@ -430,6 +505,7 @@ impl Render for TitleBarView {
         } = shown;
         let colors = BarColors::new(preview.is_some(), cx);
         let place = self.render_place(place, colors, cx);
+        let agents = agents.map(|running| self.render_agents_button(running, colors, cx));
         let theme = cx.theme();
         let project_icon = icon.map(|style| {
             div()
@@ -555,6 +631,7 @@ impl Render for TitleBarView {
                             h_flex()
                                 .gap_2()
                                 .children(preview_label)
+                                .children(agents)
                                 .children(update)
                                 .children(place),
                         ),

@@ -350,6 +350,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "filters",
     "sidebar",
     "settings",
+    "set up agents",
     "all",
     "show trash",
     "view save ",

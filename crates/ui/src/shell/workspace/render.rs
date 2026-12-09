@@ -587,6 +587,9 @@ impl Render for Workspace {
                     this.check_for_updates(cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &app_menus::MenuSetUpAgents, _, cx| this.set_up_agents(cx)),
+            )
             .relative()
             .size_full()
             .bg(theme.background)
