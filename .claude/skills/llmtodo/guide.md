@@ -8,7 +8,7 @@ The full guide to the `llmtodo` CLI for agents. `SKILL.md` in this folder has th
 
 - **Output is JSON** when stdout is not a terminal. Pass `--fields key,title,status.name` to save tokens.
 - **Set a session ID** before you claim: `export LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID`. The CLI reads Claude Code's session ID on its own, but a release must match the session that claimed.
-- **Give each subagent its own session.** Subagents can inherit the parent's session ID, and a claim by the same session succeeds again with `changed: false`. Set `LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID-<subagent-name>` in each subagent's brief. A repeated claim prints a warning on stderr.
+- **Give each subagent its own session.** Subagents can inherit the parent's session ID, and a claim by the same session succeeds again with `changed: false`. Set `LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID-<subagent-name>` in each subagent's brief. The CLI also finds the subagent's own transcript by that line, so its time, tokens and model are its own. See "Token usage". A repeated claim prints a warning on stderr.
 - **Never prompt.** Pass `--no-input`. Commands that delete ask first, so pass `-y` when you mean it.
 - **Exit codes are stable.** 2 bad arguments: when the parser finds a required flag, argument or subcommand missing, `details.missing` lists it and `details.reason` is `missing_arguments`. 3 not found, 4 claim held by another session, 5 stale version, 6 validation, 10 patch matched zero or several times, 12 needs the network (offline on a shared database). The full list is in the reference.
 - **Agents may do anything except prune.** Trash and restore are fine. Prune is the owner's.
@@ -353,13 +353,23 @@ llmtodo session show                                          # tickets this ses
 
 The CLI reads your Claude Code transcript and sends your token usage with every write. The server gives what is new since your last ticket write to the ticket you write now. You do not need a flag for it.
 
+Each agent's usage comes from its own transcript file. A subagent shares its parent's Claude Code session, and its transcript is one file in a folder beside the parent's.
+
+- **A subagent with its own `LLMTODO_SESSION`** reports only its own file. Its model comes from that file too.
+- **The CLI finds that file by the session name**, on the first write. It checks two rules in order: the agent ran `LLMTODO_SESSION=<name>` in a command, or its brief sets `LLMTODO_SESSION=<name>`. The brief is the subagent's first message. A brief that only mentions the name does not count. The first rule that one file meets picks it. A rule that several files meet narrows the next rule to those files, and when several files still meet it, the newest one wins, so a later subagent may reuse a name. The value may be quoted, and `$CLAUDE_CODE_SESSION_ID-x` counts as the session ID with `-x`. So write the `LLMTODO_SESSION` line in each subagent's brief.
+- **When no single file matches**, the subagent counts as the main agent.
+- **The main agent** reports its own transcript, plus each subagent file that no other session reports as its own. So the work of subagents that never write to the tracker still counts for it.
+
 Tokens you spend after your last write are not counted until your next one. So make your final status change, such as `--status "In Review"`, after the work is done. `llmtodo usage` shows tokens and cost per ticket; `issue view` shows them per session. Issue lists carry the cost as `cost_usd`. The field is missing when the issue has no usage or no priced model.
 
 ## Active time
 
-The CLI also sends your active working time with every write, the same way as tokens. The server gives what is new to the ticket you write now. Sessions add up, including parallel agents on one ticket.
+The CLI also sends your active working time with every write, the same way as tokens. The server gives what is new to the ticket you write now. Each transcript file counts on its own, by the rule in "Token usage". Sessions add up, and so do parallel agents, on one ticket or on several. Two subagents that each work 10 minutes at the same time count 20 minutes.
 
-Active time is the sum of the gaps between the user and assistant lines of your transcript and its subagent transcripts. Two kinds of gap do not count. A gap that ends at a prompt from the owner is waiting time. A gap over 10 minutes is idle, because 10 minutes is the longest foreground tool call Claude Code allows.
+Active time is the sum of the gaps between the user and assistant lines of one transcript file. Two kinds of gap do not count:
+
+- **A wait.** The gap ends at a prompt from the owner, at a new message from the parent in a subagent's file, or at a subagent's result in the file of the agent that waited for it. The subagent's own file counts that time, so it counts once.
+- **Idle time.** The gap is over 10 minutes, the longest foreground tool call Claude Code allows.
 
 `llmtodo usage` shows time per ticket, and `issue view` shows it per session. Issue lists carry it as `active_seconds`. The field is missing when the task has no time data. Past work gets no invented time: a session that reported tokens before time tracking existed counts time only from its next write on.
 

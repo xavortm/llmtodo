@@ -36,7 +36,7 @@ use tokio::sync::Notify;
 
 use crate::db;
 use crate::error::{ApiError, ApiResult, LostDatabase};
-use crate::state::{AppState, Ctx, Write};
+use crate::state::{AppState, Ctx, UsageNote, Write};
 use crate::store;
 use crate::store::backend::Pool;
 
@@ -666,7 +666,11 @@ async fn ctx_of(twin: &AppState, context: Option<&str>) -> ApiResult<Ctx> {
     let mut client = client;
     crate::state::clean_context(&mut client);
     let actor = store::actors::resolve_input(&twin.pool(), &client.actor, true).await?;
-    Ok(Ctx { client, actor })
+    Ok(Ctx {
+        client,
+        actor,
+        usage_note: Default::default(),
+    })
 }
 
 async fn replay_one(twin: &AppState, router: axum::Router, row: &store::outbox::Row) -> Outcome {
@@ -1019,6 +1023,25 @@ pub async fn layer(state: AppState, req: Request, next: axum::middleware::Next) 
 }
 
 async fn offline_request(
+    state: &AppState,
+    shared: &Arc<Shared>,
+    route: &'static route_table::Route,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    // The copy's usage marks are not the shared database's. A client told
+    // `recorded` would not send this usage again, and a write refused or
+    // skipped on replay would lose it for good, so a request answered here
+    // gives no usage answer: the client keeps its files to send (LLM-921).
+    let note = req.extensions().get::<UsageNote>().cloned();
+    let res = run_offline(state, shared, route, req, next).await;
+    if let Some(note) = note {
+        note.clear();
+    }
+    res
+}
+
+async fn run_offline(
     state: &AppState,
     shared: &Arc<Shared>,
     route: &'static route_table::Route,

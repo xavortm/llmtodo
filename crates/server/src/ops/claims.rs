@@ -96,6 +96,7 @@ pub async fn sweep_review_claims(st: &crate::state::AppState) -> ApiResult<usize
     let ctx = Ctx {
         client: ClientContext::default(),
         actor: actors::system(&pool, "migration").await?,
+        usage_note: Default::default(),
     };
     let mut w = Write::begin(st, &ctx).await?;
     let ended = end_review_claims(&mut w, None).await?;

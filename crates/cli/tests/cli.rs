@@ -735,6 +735,196 @@ async fn usage_is_read_only_for_writes() {
     t.stop().await;
 }
 
+/// LLM-921, the ticket's repro: subagents share their parent's Claude Code
+/// session and transcript, each with its own `LLMTODO_SESSION`. Each one's
+/// time, tokens and model go to the ticket it writes, found by its own
+/// subagent transcript. The parent keeps its own file and any subagent file
+/// that no session claims.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_subagents_report_their_own_transcripts() {
+    let t = T::new().await;
+    let sid = "6f1d0a52-subagents";
+    let projects = t.dir.path().join(".claude/projects/some-project");
+    let subagents = projects.join(sid).join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    let at = |minute: u32| format!("2026-11-23T10:{minute:02}:00Z");
+    let assistant = |file: &str, minute: u32, model: &str, input: u64| {
+        serde_json::json!({
+            "type": "assistant", "timestamp": at(minute), "isSidechain": true,
+            "requestId": format!("{file}-{minute}"),
+            "message": { "model": model, "usage": { "input_tokens": input, "output_tokens": 1 } }
+        })
+        .to_string()
+    };
+    // A subagent file: the brief, then 11 assistant lines a minute apart.
+    let sub = |name: &str, brief: &str, model: &str, input: u64| {
+        let mut lines = vec![
+            serde_json::json!({
+                "type": "user", "timestamp": at(0), "isSidechain": true,
+                "message": { "role": "user", "content": brief }
+            })
+            .to_string(),
+        ];
+        lines.extend((0..=10).map(|m| assistant(name, m, model, input)));
+        std::fs::write(
+            subagents.join(format!("{name}.jsonl")),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+    };
+    std::fs::write(
+        projects.join(format!("{sid}.jsonl")),
+        [0, 1]
+            .map(|m| assistant("main", m, "claude-opus-5-5", 1000))
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    // The guide's form, the value written out, and a session whose name
+    // starts with another's: none of them may match the wrong file.
+    sub(
+        "agent-a",
+        "Work on ABC-6. export LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID-a",
+        "claude-opus-5-5",
+        100,
+    );
+    sub(
+        "agent-b",
+        &format!("Work on ABC-7 with LLMTODO_SESSION={sid}-b."),
+        "claude-opus-5-5",
+        200,
+    );
+    sub(
+        "agent-a2",
+        "LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID-a2 for ABC-9",
+        "claude-opus-5-5",
+        400,
+    );
+    // A subagent that never writes to the tracker.
+    sub(
+        "agent-d",
+        "Read the code and report back.",
+        "claude-haiku-5-5",
+        10,
+    );
+
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    for n in 1..=9 {
+        t.json("s1", &["issue", "create", "-t", &format!("Task {n}")]);
+    }
+    let write = |session: &str, key: &str| {
+        let out = t
+            .bare_cmd(session, &["issue", "comment", "add", key, "-b", "x"])
+            .env_remove("LLMTODO_ACTOR")
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SESSION_ID", sid)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    write(&format!("{sid}-a"), "ABC-6");
+    write(&format!("{sid}-b"), "ABC-7");
+    sub(
+        "agent-c",
+        &format!("export LLMTODO_SESSION={sid}-c"),
+        "claude-sonnet-5-5",
+        300,
+    );
+    write(&format!("{sid}-c"), "ABC-8");
+    // The parent writes last. A write that touches no ticket first
+    // records nothing, so the ticket write after it still counts it all.
+    let out = t
+        .bare_cmd(sid, &["label", "create", "Docs"])
+        .env_remove("LLMTODO_ACTOR")
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SESSION_ID", sid)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    write(sid, "ABC-5");
+
+    let view = |key: &str| t.json("s1", &["issue", "view", key]);
+    let time_and_input = |key: &str| {
+        let v = view(key);
+        let input: u64 = v["usage"]["by_model"]
+            .as_object()
+            .map(|m| m.values().map(|u| u["input"].as_u64().unwrap()).sum())
+            .unwrap_or(0);
+        (v["active_seconds"].as_u64().unwrap_or(0), input)
+    };
+    assert_eq!(time_and_input("ABC-6"), (600, 11 * 100));
+    assert_eq!(time_and_input("ABC-7"), (600, 11 * 200));
+    assert_eq!(time_and_input("ABC-8"), (600, 11 * 300));
+    // agent-a2 and agent-d never wrote, so their work is the parent's.
+    assert_eq!(
+        time_and_input("ABC-5"),
+        (60 + 600 + 600, 2 * 1000 + 11 * 400 + 11 * 10)
+    );
+    let model = |key: &str, session: String| {
+        view(key)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session_id"] == session.as_str())
+            .unwrap()["actor"]["model"]
+            .clone()
+    };
+    assert_eq!(model("ABC-8", format!("{sid}-c")), "sonnet-5.5");
+    assert_eq!(model("ABC-6", format!("{sid}-a")), "opus-5.5");
+    t.stop().await;
+}
+
+/// LLM-921, code review: only writes look for a subagent's own
+/// transcript. A read never opens the subagent files: here one is a pipe
+/// that nobody writes to, which would block a read that opened it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_never_open_subagent_transcripts() {
+    let t = T::new().await;
+    let sid = "6f1d0a52-reads";
+    let projects = t.dir.path().join(".claude/projects/some-project");
+    let subagents = projects.join(sid).join("subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(projects.join(format!("{sid}.jsonl")), "{}\n").unwrap();
+    let pipe = subagents.join("agent-pipe.jsonl");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    let run = |args: &[&str]| {
+        t.bare_cmd(&format!("{sid}-a"), args)
+            .env_remove("LLMTODO_ACTOR")
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SESSION_ID", sid)
+            .timeout(std::time::Duration::from_secs(20))
+            .output()
+            .unwrap()
+    };
+    for args in [&["issue", "query"][..], &["team", "list"][..]] {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!t.dir.path().join("usage-cache/own").exists());
+    std::fs::remove_file(&pipe).unwrap();
+    t.stop().await;
+}
+
 /// `issue ask` writes the question and waits on the owner, `issue questions`
 /// lists it, and the last `issue answer` hands the issue back.
 #[tokio::test(flavor = "multi_thread")]

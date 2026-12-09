@@ -32,7 +32,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, delete, get, patch, post, put};
 use llmtodo_api_types::routes::{Endpoint, Method, ROUTES, ep};
-use llmtodo_api_types::{ErrorCode, IssueDetail, VERSION, VERSION_HEADER};
+use llmtodo_api_types::{ErrorCode, IssueDetail, USAGE_HEADER, VERSION, VERSION_HEADER};
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -318,9 +318,16 @@ async fn guard(req: Request, next: Next) -> Response {
     if req.headers().contains_key(header::ORIGIN) {
         return ApiError::forbidden("browser requests are not allowed").into_response();
     }
+    let note = crate::state::UsageNote::default();
+    let mut req = req;
+    req.extensions_mut().insert(note.clone());
     let mut res = next.run(req).await;
     res.headers_mut()
         .insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
+    if let Some(answer) = note.get() {
+        res.headers_mut()
+            .insert(USAGE_HEADER, HeaderValue::from_static(answer));
+    }
     res
 }
 

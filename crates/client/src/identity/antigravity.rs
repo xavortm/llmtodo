@@ -40,10 +40,18 @@ impl Harness for Antigravity {
         None
     }
 
-    fn totals(&self, _transcript: &Path, _cache_dir: &Path) -> TranscriptTotals {
+    fn totals(
+        &self,
+        _transcript: &Path,
+        _own: Option<&Path>,
+        _cache_dir: &Path,
+    ) -> TranscriptTotals {
         TranscriptTotals {
             usage: Default::default(),
             active_seconds: 0,
+            files: None,
+            model: None,
+            ack: None,
         }
     }
 }

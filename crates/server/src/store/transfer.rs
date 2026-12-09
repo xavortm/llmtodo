@@ -51,6 +51,8 @@ const TABLES: &[Table] = &[
     t("work_session_usage", "work_session_id, model", &[]),
     t("transcript_usage_seen", "transcript, model", &[]),
     t("transcript_time_seen", "transcript", &[]),
+    t("transcript_file_seen", "path", &[]),
+    t("transcript_file_usage_seen", "path, model", &[]),
     t("analyzing", "issue_id", &[]),
     t("questions", "issue_id, position", &[]),
     t("reviews", "id", &[]),

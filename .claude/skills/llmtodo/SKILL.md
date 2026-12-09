@@ -31,7 +31,7 @@ llmtodo keeps its data in a local SQLite file by default. The owner can instead 
 
 ## The short version
 
-1. `export LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID`. Give each subagent its own value, such as `$CLAUDE_CODE_SESSION_ID-<name>`.
+1. `export LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID`. Give each subagent its own value in its brief, such as `$CLAUDE_CODE_SESSION_ID-<name>`. The CLI finds the subagent's own transcript by it.
 2. `llmtodo issue frontier <MAP-KEY> --fields key,title,priority` to pick work under a map issue. `llmtodo issue frontier --for kind=agent` covers the whole project.
 3. Estimate before you claim: `llmtodo issue update <KEY> --estimate-minutes <minutes> --estimate-cost <usd>`. A claim refuses a task without both, with exit code 6. A set estimate changes only on a spec change, with `--estimate-reason "<what changed>"`.
 4. `llmtodo issue claim <KEY>`. Exit code 4 means another session holds it: pick another.

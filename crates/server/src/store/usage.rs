@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::store::backend::Conn;
-use llmtodo_api_types::{ModelPrice, TokenUsage, UsageSummary};
+use llmtodo_api_types::{
+    ModelPrice, TokenUsage, TranscriptFileTotals, TranscriptFiles, USAGE_RECORDED, USAGE_SEND_ALL,
+    UsageSummary,
+};
 
 use crate::error::ApiResult;
 use crate::state::Ctx;
@@ -67,32 +70,333 @@ fn to_usage(r: &Row) -> TokenUsage {
     }
 }
 
-/// Adds what is new in the caller's cumulative usage to `issue_id`'s work
-/// session, and marks it as seen.
 /// True when the caller reported token usage or active time, so
-/// [`attribute`] or [`attribute_time`] has something to record.
+/// [`attribute_all`] has something to record.
 pub fn reported(ctx: &Ctx) -> bool {
-    ctx.client.transcript_path.is_some()
-        && (ctx.client.usage.is_some() || ctx.client.active_seconds.is_some())
+    ctx.client.transcript_files.is_some()
+        || (ctx.client.transcript_path.is_some()
+            && (ctx.client.usage.is_some() || ctx.client.active_seconds.is_some()))
 }
 
-pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str) -> ApiResult<()> {
-    let (Some(cumulative), Some(transcript)) = (&ctx.client.usage, &ctx.client.transcript_path)
-    else {
-        return Ok(());
-    };
+/// Gives what is new in the caller's transcripts to `issue_id`'s work
+/// session, and marks it as seen. Run it after the work session row exists.
+/// Returns the answer for the usage header, [`USAGE_RECORDED`] or
+/// [`USAGE_SEND_ALL`], when the caller reported files one by one.
+///
+/// A current client reports each transcript file on its own (LLM-921). A
+/// subagent with its own session counts only its own file. The main agent
+/// counts the main transcript and each subagent file that no other session
+/// reports as its own. Each file keeps its own marks, so parallel agents
+/// never take each other's new time and tokens, and their time adds up. A
+/// file the report leaves out has not changed.
+pub async fn attribute_all(
+    conn: &mut Conn,
+    ctx: &Ctx,
+    session: &str,
+    issue_id: &str,
+) -> ApiResult<Option<&'static str>> {
     let ws_id: String =
         backend::query_scalar("SELECT id FROM work_sessions WHERE session_id = ? AND issue_id = ?")
             .bind(session)
             .bind(issue_id)
             .fetch_one(&mut *conn)
             .await?;
+    let c = &ctx.client;
+    let Some(report) = &c.transcript_files else {
+        // A client from before LLM-921: one mark for the whole transcript.
+        // Once a newer client counts its files one by one, the old marks
+        // stand still, so an old report would count that work again. It
+        // counts nothing then; the next report per file counts the work.
+        if let Some(t) = &c.transcript_path
+            && !marks_of(conn, t).await?.0
+        {
+            attribute_whole(conn, &ws_id, t, c.usage.as_ref(), c.active_seconds).await?;
+        }
+        return Ok(None);
+    };
+    let (per_file, whole) = marks_of(conn, &report.main).await?;
+    if whole && !per_file {
+        // The first report per file of a transcript that has marks from
+        // before LLM-921. What is new since those marks counts the old way,
+        // once, so nothing counts twice and nothing is lost. Then each file
+        // starts from what it holds now, which needs every file.
+        attribute_whole(
+            conn,
+            &ws_id,
+            &report.main,
+            c.usage.as_ref(),
+            c.active_seconds,
+        )
+        .await?;
+        if !report.complete {
+            return Ok(Some(USAGE_SEND_ALL));
+        }
+        let mut files: Vec<&TranscriptFileTotals> = report.files.iter().collect();
+        let empty_main = TranscriptFileTotals {
+            path: report.main.clone(),
+            ..TranscriptFileTotals::default()
+        };
+        if !report.files.iter().any(|f| f.path == report.main) {
+            files.push(&empty_main);
+        }
+        let time: Vec<(&str, u64)> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.active_seconds))
+            .collect();
+        let usage: Vec<(&str, &str, TokenUsage)> = files
+            .iter()
+            .flat_map(|f| {
+                f.usage
+                    .iter()
+                    .filter(|(_, u)| plausible(u))
+                    .map(|(m, u)| (f.path.as_str(), m.as_str(), *u))
+            })
+            .collect();
+        write_marks(conn, &time, &usage).await?;
+    } else {
+        attribute_files(conn, &ws_id, report, session).await?;
+    }
+    if let Some(own) = &report.own {
+        backend::query(
+            "INSERT INTO transcript_file_seen (path, active_seconds, owner_session) VALUES (?, 0, ?)
+             ON CONFLICT (path) DO UPDATE SET owner_session = excluded.owner_session",
+        )
+        .bind(own)
+        .bind(session)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(Some(USAGE_RECORDED))
+}
+
+/// Whether `main` has marks per file, for itself or any file in its
+/// folder, and whether it has marks from before LLM-921 for the whole
+/// transcript. Once a file has a mark per file, the old marks no longer
+/// count anything.
+async fn marks_of(conn: &mut Conn, main: &str) -> ApiResult<(bool, bool)> {
+    let folder = format!("{}/", main.strip_suffix(".jsonl").unwrap_or(main));
+    Ok(backend::query_as(
+        "SELECT EXISTS (SELECT 1 FROM transcript_file_seen WHERE path = ? OR substr(path, 1, length(?)) = ?),
+                EXISTS (SELECT 1 FROM transcript_time_seen WHERE transcript = ?)
+             OR EXISTS (SELECT 1 FROM transcript_usage_seen WHERE transcript = ?)",
+    )
+    .bind(main)
+    .bind(&folder)
+    .bind(&folder)
+    .bind(main)
+    .bind(main)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// True for usage that a request can really use (LLM-840).
+fn plausible(u: &TokenUsage) -> bool {
+    u.is_plausible() && u.requests <= MAX_REQUESTS
+}
+
+type FileUsageRow = (String, String, i64, i64, i64, i64, i64, i64);
+
+/// Counts what is new in the files the caller counts, with one read of
+/// their marks and one write of the marks that changed.
+async fn attribute_files(
+    conn: &mut Conn,
+    ws_id: &str,
+    report: &TranscriptFiles,
+    session: &str,
+) -> ApiResult<()> {
+    if report.files.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+    let paths = serde_json::to_string(&paths)?;
+    let seen: Vec<(String, i64, Option<String>)> = backend::query_as(
+        "SELECT path, active_seconds, owner_session FROM transcript_file_seen
+         WHERE path IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&paths)
+    .fetch_all(&mut *conn)
+    .await?;
+    let seen: HashMap<String, (u64, Option<String>)> = seen
+        .into_iter()
+        .map(|(p, s, o)| (p, (s.max(0) as u64, o)))
+        .collect();
+    let seen_usage: Vec<FileUsageRow> = backend::query_as(
+        "SELECT path, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read FROM transcript_file_usage_seen
+         WHERE path IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&paths)
+    .fetch_all(&mut *conn)
+    .await?;
+    let seen_usage: HashMap<(String, String), TokenUsage> = seen_usage
+        .into_iter()
+        .map(|(p, m, a, b, c, d, e, f)| {
+            let u = to_usage(&(m.clone(), a, b, c, d, e, f));
+            ((p, m), u)
+        })
+        .collect();
+
+    let mut time = 0;
+    let mut usage: BTreeMap<String, TokenUsage> = BTreeMap::new();
+    let mut time_marks: Vec<(&str, u64)> = Vec::new();
+    let mut usage_marks: Vec<(&str, &str, TokenUsage)> = Vec::new();
+    for f in &report.files {
+        let mark = seen.get(&f.path);
+        let counted = match &report.own {
+            Some(own) => &f.path == own,
+            None => {
+                f.path == report.main
+                    || mark
+                        .and_then(|m| m.1.as_deref())
+                        .is_none_or(|owner| owner == session)
+            }
+        };
+        if !counted {
+            continue;
+        }
+        if mark.map(|m| m.0) != Some(f.active_seconds) {
+            // A lower total adds nothing: never invent time.
+            time += f.active_seconds.saturating_sub(mark.map_or(0, |m| m.0));
+            time_marks.push((&f.path, f.active_seconds));
+        }
+        for (model, now) in &f.usage {
+            // A damaged or made-up count is neither counted nor marked, so
+            // the next sane report counts from the last sane one (LLM-840).
+            if !plausible(now) {
+                tracing::warn!(path = %f.path, %model, ?now, "ignored implausible token usage");
+                continue;
+            }
+            let before = seen_usage.get(&(f.path.clone(), model.clone()));
+            if before == Some(now) {
+                continue;
+            }
+            // Counts that went down mean a new file under the same path:
+            // start over from it.
+            let delta = match before {
+                None => *now,
+                Some(s) => now.since(s).unwrap_or(*now),
+            };
+            usage.entry(model.clone()).or_default().add(&delta);
+            usage_marks.push((&f.path, model, *now));
+        }
+    }
+    add_time(conn, ws_id, time).await?;
+    let usage: Vec<(&String, &TokenUsage)> = usage.iter().filter(|(_, u)| !u.is_zero()).collect();
+    if !usage.is_empty() {
+        let mut b = backend::QueryBuilder::new(
+            "INSERT INTO work_session_usage (work_session_id, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES ",
+        );
+        for (i, (model, u)) in usage.iter().enumerate() {
+            if i > 0 {
+                b.push(", ");
+            }
+            b.push("(").push_bind(ws_id).push(", ").push_bind(*model);
+            push_counts(&mut b, u);
+            b.push(")");
+        }
+        b.push(
+            " ON CONFLICT (work_session_id, model) DO UPDATE SET requests = work_session_usage.requests + excluded.requests, input = work_session_usage.input + excluded.input, output = work_session_usage.output + excluded.output,
+             cache_write_5m = work_session_usage.cache_write_5m + excluded.cache_write_5m, cache_write_1h = work_session_usage.cache_write_1h + excluded.cache_write_1h, cache_read = work_session_usage.cache_read + excluded.cache_read",
+        );
+        b.build().execute(&mut *conn).await?;
+    }
+    write_marks(conn, &time_marks, &usage_marks).await
+}
+
+/// Appends `, requests, input, …` as bound values.
+fn push_counts(b: &mut backend::QueryBuilder, u: &TokenUsage) {
+    for n in [
+        u.requests,
+        u.input,
+        u.output,
+        u.cache_write_5m,
+        u.cache_write_1h,
+        u.cache_read,
+    ] {
+        b.push(", ").push_bind(n as i64);
+    }
+}
+
+/// Sets the time marks and the usage marks of files, in one statement
+/// each.
+async fn write_marks(
+    conn: &mut Conn,
+    time: &[(&str, u64)],
+    usage: &[(&str, &str, TokenUsage)],
+) -> ApiResult<()> {
+    if !time.is_empty() {
+        let mut b = backend::QueryBuilder::new(
+            "INSERT INTO transcript_file_seen (path, active_seconds) VALUES ",
+        );
+        for (i, (path, s)) in time.iter().enumerate() {
+            if i > 0 {
+                b.push(", ");
+            }
+            b.push("(")
+                .push_bind(*path)
+                .push(", ")
+                .push_bind(*s as i64)
+                .push(")");
+        }
+        b.push(" ON CONFLICT (path) DO UPDATE SET active_seconds = excluded.active_seconds");
+        b.build().execute(&mut *conn).await?;
+    }
+    if !usage.is_empty() {
+        let mut b = backend::QueryBuilder::new(
+            "INSERT INTO transcript_file_usage_seen (path, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES ",
+        );
+        for (i, (path, model, u)) in usage.iter().enumerate() {
+            if i > 0 {
+                b.push(", ");
+            }
+            b.push("(").push_bind(*path).push(", ").push_bind(*model);
+            push_counts(&mut b, u);
+            b.push(")");
+        }
+        b.push(
+            " ON CONFLICT (path, model) DO UPDATE SET requests = excluded.requests, input = excluded.input, output = excluded.output,
+             cache_write_5m = excluded.cache_write_5m, cache_write_1h = excluded.cache_write_1h, cache_read = excluded.cache_read",
+        );
+        b.build().execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Counts what is new in a whole transcript, as before LLM-921: one mark
+/// for a main transcript and its subagent files together.
+async fn attribute_whole(
+    conn: &mut Conn,
+    ws_id: &str,
+    transcript: &str,
+    usage: Option<&BTreeMap<String, TokenUsage>>,
+    active_seconds: Option<u64>,
+) -> ApiResult<()> {
+    // Time first: a transcript that reported usage before time tracking
+    // existed starts from the time it reports now.
+    if let Some(now) = active_seconds {
+        attribute_whole_time(conn, ws_id, transcript, now).await?;
+    }
+    if let Some(usage) = usage {
+        add_usage(conn, ws_id, transcript, usage).await?;
+    }
+    Ok(())
+}
+
+/// Adds what is new in `cumulative` to the work session `ws_id`, and marks
+/// it as seen under `key`.
+async fn add_usage(
+    conn: &mut Conn,
+    ws_id: &str,
+    key: &str,
+    cumulative: &BTreeMap<String, TokenUsage>,
+) -> ApiResult<()> {
     for (model, now) in cumulative {
-        let seen: Option<Row> = backend::query_as("SELECT model, requests, input, output, cache_write_5m, cache_write_1h, cache_read FROM transcript_usage_seen WHERE transcript = ? AND model = ?")
-            .bind(transcript)
-            .bind(model)
-            .fetch_optional(&mut *conn)
-            .await?;
+        let seen: Option<Row> = backend::query_as(
+            "SELECT model, requests, input, output, cache_write_5m, cache_write_1h, cache_read FROM transcript_usage_seen WHERE transcript = ? AND model = ?",
+        )
+        .bind(key)
+        .bind(model)
+        .fetch_optional(&mut *conn)
+        .await?;
         // Counts that went down mean a new transcript under the same path:
         // start over from it.
         let delta = match &seen {
@@ -104,8 +408,8 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
         // sane report counts from the last sane one (LLM-840). The check is
         // on the whole transcript: a delta can add tokens to a request that
         // an earlier report already counted.
-        if !(now.is_plausible() && now.requests <= MAX_REQUESTS) {
-            tracing::warn!(%transcript, %model, ?now, "ignored implausible token usage");
+        if !plausible(now) {
+            tracing::warn!(%key, %model, ?now, "ignored implausible token usage");
             continue;
         }
         if !delta.is_zero() {
@@ -114,7 +418,7 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
                  ON CONFLICT (work_session_id, model) DO UPDATE SET requests = work_session_usage.requests + excluded.requests, input = work_session_usage.input + excluded.input, output = work_session_usage.output + excluded.output,
                  cache_write_5m = work_session_usage.cache_write_5m + excluded.cache_write_5m, cache_write_1h = work_session_usage.cache_write_1h + excluded.cache_write_1h, cache_read = work_session_usage.cache_read + excluded.cache_read",
             )
-            .bind(&ws_id)
+            .bind(ws_id)
             .bind(model)
             .bind(delta.requests as i64)
             .bind(delta.input as i64)
@@ -130,7 +434,7 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
              ON CONFLICT (transcript, model) DO UPDATE SET requests = excluded.requests, input = excluded.input, output = excluded.output,
              cache_write_5m = excluded.cache_write_5m, cache_write_1h = excluded.cache_write_1h, cache_read = excluded.cache_read",
         )
-        .bind(transcript)
+        .bind(key)
         .bind(model)
         .bind(now.requests as i64)
         .bind(now.input as i64)
@@ -144,20 +448,26 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
     Ok(())
 }
 
-/// Adds what is new in the caller's cumulative active time to `issue_id`'s
-/// work session. A transcript that already reported usage before time
-/// tracking existed starts from what it reports now, so past work gets no
-/// invented time. Run it before [`attribute`], which records that usage.
-pub async fn attribute_time(
+async fn add_time(conn: &mut Conn, ws_id: &str, delta: u64) -> ApiResult<()> {
+    if delta > 0 {
+        backend::query("UPDATE work_sessions SET active_seconds = active_seconds + ? WHERE id = ?")
+            .bind(delta as i64)
+            .bind(ws_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Adds what is new in a whole transcript's active time. A transcript that
+/// already reported usage before time tracking existed starts from what it
+/// reports now, so past work gets no invented time.
+async fn attribute_whole_time(
     conn: &mut Conn,
-    ctx: &Ctx,
-    session: &str,
-    issue_id: &str,
+    ws_id: &str,
+    transcript: &str,
+    now: u64,
 ) -> ApiResult<()> {
-    let (Some(now), Some(transcript)) = (ctx.client.active_seconds, &ctx.client.transcript_path)
-    else {
-        return Ok(());
-    };
     let seen: Option<i64> = backend::query_scalar(
         "SELECT active_seconds FROM transcript_time_seen WHERE transcript = ?",
     )
@@ -177,16 +487,7 @@ pub async fn attribute_time(
             if older { 0 } else { now }
         }
     };
-    if delta > 0 {
-        backend::query(
-            "UPDATE work_sessions SET active_seconds = active_seconds + ? WHERE session_id = ? AND issue_id = ?",
-        )
-        .bind(delta as i64)
-        .bind(session)
-        .bind(issue_id)
-        .execute(&mut *conn)
-        .await?;
-    }
+    add_time(conn, ws_id, delta).await?;
     backend::query(
         "INSERT INTO transcript_time_seen (transcript, active_seconds) VALUES (?, ?)
          ON CONFLICT (transcript) DO UPDATE SET active_seconds = excluded.active_seconds",

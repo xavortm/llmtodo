@@ -184,6 +184,29 @@ impl AppState {
 pub struct Ctx {
     pub client: ClientContext,
     pub actor: Actor,
+    /// Where a write leaves its answer to the usage it carried.
+    pub usage_note: UsageNote,
+}
+
+/// The server's answer to the transcript files a request carried, for the
+/// response's [`llmtodo_api_types::USAGE_HEADER`] (LLM-921). The guard puts
+/// one in each request, and [`Write::commit`] fills it once the write is in.
+#[derive(Clone, Default)]
+pub struct UsageNote(Arc<std::sync::Mutex<Option<&'static str>>>);
+
+impl UsageNote {
+    pub fn set(&self, answer: &'static str) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+    }
+
+    /// Takes the answer back: the request gives none.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn get(&self) -> Option<&'static str> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl Ctx {
@@ -234,7 +257,16 @@ where
         let write = route_table::Method::parse(parts.method.as_str())
             .is_some_and(|m| route_table::is_write(m, parts.uri.path()));
         let actor = state.resolve_actor(&client.actor, write).await?;
-        Ok(Ctx { client, actor })
+        let usage_note = parts
+            .extensions
+            .get::<UsageNote>()
+            .cloned()
+            .unwrap_or_default();
+        Ok(Ctx {
+            client,
+            actor,
+            usage_note,
+        })
     }
 }
 
@@ -767,6 +799,7 @@ impl<'a> Write<'a> {
         // and the notice, so they cost one round trip (LLM-469). SQLite
         // costs no round trip, so it runs them one by one.
         let pg = self.tx.is_postgres();
+        let mut usage_answer = None;
         let mut parts: Vec<backend::Query> = std::mem::take(&mut self.deferred);
         if !self.updated.is_empty() {
             parts.push(store::issues::touch_updated_query(
@@ -796,8 +829,8 @@ impl<'a> Write<'a> {
             if store::usage::reported(self.ctx) || !pg {
                 touch.execute(&mut self.tx).await?;
                 let first = &touched[0];
-                store::usage::attribute_time(&mut self.tx, self.ctx, &session, first).await?;
-                store::usage::attribute(&mut self.tx, self.ctx, &session, first).await?;
+                usage_answer =
+                    store::usage::attribute_all(&mut self.tx, self.ctx, &session, first).await?;
             } else {
                 parts.push(touch);
             }
@@ -836,6 +869,9 @@ impl<'a> Write<'a> {
                 err.details["commit_unknown"] = serde_json::Value::Bool(true);
             }
             return Err(err);
+        }
+        if let Some(answer) = usage_answer {
+            self.ctx.usage_note.set(answer);
         }
         // The next writer may start now. Sending events needs no write.
         drop(self.queue);

@@ -132,6 +132,29 @@ impl Server {
         (status, res.json().await.unwrap_or(Value::Null))
     }
 
+    /// A PATCH by an agent that reports `ctx`'s transcript files, and the
+    /// usage answer it got (LLM-921).
+    async fn usage_answer(&self, ctx: &ClientContext, path: &str, body: Value) -> Option<String> {
+        let ctx = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(ctx).unwrap());
+        let res = self
+            .http
+            .patch(format!("{}{path}", self.url))
+            .header(CONTEXT_HEADER, ctx)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            res.status().is_success(),
+            "PATCH {path} -> {}",
+            res.status()
+        );
+        res.headers()
+            .get(USAGE_HEADER)
+            .map(|v| v.to_str().unwrap().to_string())
+    }
+
     async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
         let (s, v) = self.call(method, path, body).await;
         assert!(s < 300, "{method} {path} -> {s}: {v}");
@@ -649,6 +672,100 @@ async fn a_server_with_a_copy_starts_offline_and_replays_later() {
         b.ok("GET", &format!("/v1/issues/{x}"), json!({})).await["title"],
         "Changed while started offline"
     );
+    a.stop().await;
+    b.stop().await;
+}
+
+/// An agent in transcript `/tmp/llm921/S.jsonl` whose main file holds
+/// `requests` requests and `seconds` of active time (LLM-921).
+fn reporting(requests: u64, seconds: u64) -> ClientContext {
+    let main = "/tmp/llm921/S.jsonl".to_string();
+    let usage: std::collections::BTreeMap<String, TokenUsage> = [(
+        "claude-opus-5-5".to_string(),
+        TokenUsage {
+            requests,
+            input: 100 * requests,
+            ..TokenUsage::default()
+        },
+    )]
+    .into();
+    ClientContext {
+        actor: ActorInput {
+            kind: ActorKind::Agent,
+            name: None,
+            harness: Some("claude-code".into()),
+            model: Some("opus-5.5".into()),
+            effort: Some("high".into()),
+        },
+        session_id: Some("agent-s".into()),
+        transcript_path: Some(main.clone()),
+        usage: Some(usage.clone()),
+        active_seconds: Some(seconds),
+        transcript_files: Some(TranscriptFiles {
+            main: main.clone(),
+            own: None,
+            files: vec![TranscriptFileTotals {
+                path: main,
+                usage,
+                active_seconds: seconds,
+            }],
+            complete: true,
+        }),
+        ..Default::default()
+    }
+}
+
+/// LLM-921: only the shared database records usage. A write the copy
+/// answers gives no usage answer, so the client keeps its files to send
+/// again. The replay counts the usage, and the client's next send of the
+/// same totals adds nothing: the marks are per file and absolute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_written_offline_is_sent_again_and_counted_once() {
+    let Some(admin) = admin_url() else {
+        eprintln!("skipped: set LLMTODO_TEST_POSTGRES_URL");
+        return;
+    };
+    let db = llmtodo_server::db::create_test_database(&admin)
+        .await
+        .unwrap();
+    let (_, target) = through(&db, 0);
+    let proxy = Proxy::start(target).await;
+    let (proxied, _) = through(&db, proxy.port);
+    let a = Server::start(&proxied, "laptop-a", true).await;
+    let b = Server::start(&db, "laptop-b", false).await;
+    a.team().await;
+    let x = a.issue("Usage", "Line one\n").await;
+    a.wait_for_copy(&[&x], &["Usage"]).await;
+    let url = format!("/v1/issues/{x}");
+
+    let online = a
+        .usage_answer(&reporting(2, 60), &url, json!({ "priority": "low" }))
+        .await;
+    assert_eq!(online.as_deref(), Some(USAGE_RECORDED));
+
+    proxy.cut();
+    let offline = a
+        .usage_answer(&reporting(5, 200), &url, json!({ "priority": "high" }))
+        .await;
+    assert_eq!(
+        offline, None,
+        "the copy must not answer for the shared database"
+    );
+    assert_eq!(a.health().await["database"]["offline"], true);
+
+    proxy.restore();
+    a.wait_online().await;
+    // No answer: the client sends the same totals again.
+    let again = a
+        .usage_answer(&reporting(5, 200), &url, json!({ "priority": "low" }))
+        .await;
+    assert_eq!(again.as_deref(), Some(USAGE_RECORDED));
+
+    let v = b.ok("GET", &url, json!({})).await;
+    assert_eq!(v["priority"], "low", "{v}");
+    assert_eq!(v["active_seconds"], 200, "{v}");
+    assert_eq!(v["usage"]["requests"], 5, "{v}");
+
     a.stop().await;
     b.stop().await;
 }

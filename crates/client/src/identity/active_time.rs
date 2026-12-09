@@ -4,12 +4,16 @@
 //! The active time is the sum of the gaps between consecutive user and
 //! assistant lines. Two kinds of gap do not count:
 //!
-//! - A gap that ends at a prompt the owner typed. The agent was waiting.
+//! - A gap that ends a wait: at a prompt the owner typed, at a new message
+//!   from the parent in a subagent's file, or at the result of a subagent
+//!   in the file of the agent that waited for it. The subagent's own file
+//!   counts that time, so the waiting agent must not count it too (LLM-921).
 //! - A gap over [`IDLE_GAP_MS`]. Nothing runs that long inside one step.
 //!
-//! The lines of the main transcript and its subagent transcripts go on one
-//! timeline, so an agent that runs subagents in parallel counts that wall
-//! time once. Separate sessions report separately, and the server adds them.
+//! Each transcript file has its own time, and the server adds up the files
+//! a session counts (LLM-921), so parallel subagents add up. The whole
+//! transcript's time, its main file and subagent files on one timeline,
+//! still goes along for older servers and for marks from before LLM-921.
 
 use serde_json::Value;
 
@@ -18,8 +22,8 @@ use serde_json::Value;
 /// and a longer silence does not.
 pub const IDLE_GAP_MS: i64 = 10 * 60 * 1000;
 
-/// When a line was written, in Unix milliseconds, and whether it is a
-/// prompt from the owner.
+/// When a line was written, in Unix milliseconds, and whether it ends a
+/// wait, so the gap before it does not count.
 pub type Mark = (i64, bool);
 
 /// The mark of one transcript line. None for lines that are not user or
@@ -33,17 +37,47 @@ pub fn mark(line: &str) -> Option<Mark> {
         return None;
     }
     let at: jiff::Timestamp = v["timestamp"].as_str()?.parse().ok()?;
-    Some((at.as_millisecond(), is_owner_prompt(&v)))
+    Some((at.as_millisecond(), ends_a_wait(&v)))
 }
 
-fn is_owner_prompt(v: &Value) -> bool {
-    if v["type"] != "user" || v["isSidechain"] == true {
+/// True for a user line that ends a wait. See the module docs.
+fn ends_a_wait(v: &Value) -> bool {
+    if v["type"] != "user" {
         return false;
     }
-    v["origin"]["kind"] == "human"
+    let kind = &v["origin"]["kind"];
+    // The result of a subagent that ran in the foreground. A background
+    // one answers at once, with the status `async_launched`.
+    let result = &v["toolUseResult"];
+    if result["agentId"].is_string() && result["status"] != "async_launched" {
+        return true;
+    }
+    // A background subagent's notice that it finished. A background
+    // command's notice is the agent's own work, and still counts.
+    if kind == "task-notification" && text(&v["message"]["content"]).contains("<summary>Agent ") {
+        return true;
+    }
+    if v["isSidechain"] == true {
+        // A subagent's file: a new message from its parent or a peer.
+        return kind == "coordinator" || kind == "peer";
+    }
+    kind == "human"
         || v["message"]["content"]
             .as_str()
             .is_some_and(|c| c.starts_with("<command-name>"))
+}
+
+/// The text of a message's content: a string, or its text parts.
+fn text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 /// The active seconds of a set of marks, in any order. The tests check
@@ -138,5 +172,49 @@ mod tests {
         assert!(!is_prompt(line(
             r#""isSidechain":true,"origin":{"kind":"human"},"message":{}"#
         )));
+    }
+
+    /// LLM-921: a gap spent waiting for a subagent belongs to the
+    /// subagent's file, and a subagent idle until its parent writes again
+    /// gains no time.
+    #[test]
+    fn waits_for_and_in_subagents_do_not_count() {
+        let at = |m: u32| format!("2026-11-11T07:{m:02}:00.000Z");
+        let line =
+            |m: u32, rest: &str| format!(r#"{{"type":"user","timestamp":"{}",{rest}}}"#, at(m));
+        let assistant = |m: u32| format!(r#"{{"type":"assistant","timestamp":"{}"}}"#, at(m));
+        let secs = |lines: &[String]| {
+            let marks: Vec<Mark> = lines.iter().filter_map(|l| mark(l)).collect();
+            active_seconds(&marks)
+        };
+        // The parent waits 8 minutes for a foreground subagent.
+        let fg = r#""toolUseResult":{"agentId":"a1","status":"completed"},"message":{"content":[{"type":"tool_result"}]}"#;
+        assert_eq!(secs(&[assistant(0), line(8, fg), assistant(9)]), 60);
+        // A background launch answers at once, and the gap counts.
+        let bg = r#""toolUseResult":{"agentId":"a1","status":"async_launched"},"message":{"content":[{"type":"tool_result"}]}"#;
+        assert_eq!(secs(&[assistant(0), line(1, bg)]), 60);
+        // A background subagent's notice ends a wait; a command's does not.
+        let notice = |summary: &str| {
+            format!(
+                r#""origin":{{"kind":"task-notification"}},"message":{{"content":"<task-notification><summary>{summary}</summary></task-notification>"}}"#
+            )
+        };
+        assert_eq!(
+            secs(&[assistant(0), line(8, &notice("Agent x completed"))]),
+            0
+        );
+        assert_eq!(
+            secs(&[
+                assistant(0),
+                line(8, &notice("Background command x completed"))
+            ]),
+            480
+        );
+        // A subagent idle from 7:00 until its parent's follow-up at 7:08.
+        let follow_up =
+            r#""isSidechain":true,"origin":{"kind":"coordinator"},"message":{"content":"Fix it."}"#;
+        let tool_result = r#""isSidechain":true,"message":{"content":[{"type":"tool_result"}]}"#;
+        assert_eq!(secs(&[assistant(0), line(8, follow_up), assistant(9)]), 60);
+        assert_eq!(secs(&[assistant(0), line(8, tool_result)]), 480);
     }
 }

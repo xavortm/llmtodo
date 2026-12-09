@@ -232,10 +232,44 @@ pub type UsageFn = std::sync::Arc<dyn Fn() -> Option<TranscriptTotals> + Send + 
 
 /// What a transcript has used so far.
 pub struct TranscriptTotals {
+    /// Usage of the main transcript and its subagent transcripts together.
     pub usage: std::collections::BTreeMap<String, TokenUsage>,
-    /// Active working time, in seconds.
+    /// Active working time, in seconds, of all those files on one timeline.
     pub active_seconds: u64,
+    /// The same for each file on its own, which the server counts instead
+    /// (LLM-921).
+    pub files: Option<llmtodo_api_types::TranscriptFiles>,
+    /// The caller's model, when its own transcript names another one than
+    /// the context carries: a subagent's own file (LLM-921).
+    pub model: Option<String>,
+    /// Told what the server did with `files`, after a write that succeeds.
+    pub ack: Option<UsageAck>,
 }
+
+/// What the server did with the transcript files a write carried. See
+/// [`llmtodo_api_types::USAGE_HEADER`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageAnswer {
+    /// It recorded them.
+    Recorded,
+    /// It needs every file in the next report.
+    SendAll,
+    /// It recorded nothing, such as on a write that touched no ticket.
+    Nothing,
+}
+
+impl UsageAnswer {
+    pub fn from_header(v: Option<&str>) -> Self {
+        match v {
+            Some(llmtodo_api_types::USAGE_RECORDED) => UsageAnswer::Recorded,
+            Some(llmtodo_api_types::USAGE_SEND_ALL) => UsageAnswer::SendAll,
+            _ => UsageAnswer::Nothing,
+        }
+    }
+}
+
+/// Called with the server's answer to a write that carried usage.
+pub type UsageAck = std::sync::Arc<dyn Fn(UsageAnswer) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Client {
@@ -245,8 +279,9 @@ pub struct Client {
     context: String,
     raw_context: std::sync::Arc<ClientContext>,
     usage: Option<UsageFn>,
-    /// The encoded context with usage, built on the first write.
-    write_context: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// The encoded context with usage, built on the first write, and who
+    /// hears the server's answer to it.
+    write_context: std::sync::Arc<std::sync::OnceLock<(String, Option<UsageAck>)>>,
     timeout: Duration,
     long_timeout: Duration,
     /// Refuse every write before it leaves this process.
@@ -299,19 +334,27 @@ impl Client {
         self
     }
 
-    /// The context header for one request.
-    fn context_for(&self, method: &reqwest::Method, path: &str) -> &str {
+    /// The context header for one request, and who hears the server's
+    /// answer to the usage it carries.
+    fn context_for(&self, method: &reqwest::Method, path: &str) -> (&str, Option<&UsageAck>) {
         let Some(usage) = self.usage.as_ref().filter(|_| sends_usage(method, path)) else {
-            return &self.context;
+            return (&self.context, None);
         };
-        self.write_context.get_or_init(|| {
+        let (context, ack) = self.write_context.get_or_init(|| {
             let mut c = (*self.raw_context).clone();
+            let mut ack = None;
             if let Some(t) = usage() {
                 c.usage = Some(t.usage).filter(|u| !u.is_empty());
                 c.active_seconds = Some(t.active_seconds).filter(|s| *s > 0);
+                c.transcript_files = t.files;
+                if let Some(m) = t.model {
+                    c.actor.model = Some(m);
+                }
+                ack = t.ack;
             }
-            encode_context(&c)
-        })
+            (encode_context(&c), ack)
+        });
+        (context, ack.as_ref())
     }
 
     pub fn base_url(&self) -> &str {
@@ -376,11 +419,12 @@ impl Client {
             });
         }
         let url = format!("{}{}", self.base, path);
+        let (context, ack) = self.context_for(&m, path);
         let mut req = self
             .http
             .request(m.clone(), &url)
             .timeout(timeout)
-            .header(CONTEXT_HEADER, self.context_for(&m, path));
+            .header(CONTEXT_HEADER, context);
         if m != reqwest::Method::GET {
             req = req.json(&body.unwrap_or(serde_json::Value::Object(Default::default())));
         }
@@ -396,6 +440,15 @@ impl Client {
             *self.server_version.lock().unwrap() = Some(v.to_string());
         }
         let status = res.status().as_u16();
+        // A write that failed changed nothing, so the next report starts
+        // from the same place. A lost answer tells nobody, which is safe.
+        if let Some(ack) = ack.filter(|_| status < 400) {
+            ack(UsageAnswer::from_header(
+                res.headers()
+                    .get(llmtodo_api_types::USAGE_HEADER)
+                    .and_then(|v| v.to_str().ok()),
+            ));
+        }
         let bytes = res
             .bytes()
             .await

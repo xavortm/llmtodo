@@ -332,6 +332,7 @@ pub async fn poll(st: &AppState, api: &impl GithubApi) -> ApiResult<GithubReport
     let ctx = Ctx {
         client: ClientContext::default(),
         actor,
+        usage_note: Default::default(),
     };
     for repo in repos {
         report.repos.push(repo.repo.clone());

@@ -32,6 +32,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const VERSION_HEADER: &str = "x-llmtodo-version";
 /// Base64url JSON of [`ClientContext`], sent on every request.
 pub const CONTEXT_HEADER: &str = "x-llmtodo-context";
+/// The server's answer to the usage a write carried in
+/// [`ClientContext::transcript_files`] (LLM-921): [`USAGE_RECORDED`] when
+/// it recorded the files, [`USAGE_SEND_ALL`] when it needs every file in
+/// the next report. No header means it recorded nothing.
+pub const USAGE_HEADER: &str = "x-llmtodo-usage";
+pub const USAGE_RECORDED: &str = "recorded";
+pub const USAGE_SEND_ALL: &str = "send-all";
 pub const DEFAULT_PORT: u16 = 7878;
 
 // ---------------------------------------------------------------- errors
@@ -177,12 +184,52 @@ pub struct ClientContext {
     /// The server gives what is new to the ticket being written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_seconds: Option<u64>,
+    /// Usage and active time of each transcript file on its own: the main
+    /// transcript and each subagent transcript (LLM-921). A server that
+    /// knows it counts these and ignores `usage` and `active_seconds`,
+    /// which stay for older servers and for marks kept before LLM-921.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_files: Option<TranscriptFiles>,
     /// The agent harness the client detected, such as `claude-code`, when
     /// `LLMTODO_ACTOR` still names a human. The call acts as that human,
     /// and the server records an `actor_override` event on each issue or
     /// other entity it changes (LLM-855).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_override: Option<String>,
+}
+
+/// What each transcript file of one agent session has used so far
+/// (LLM-921). Subagents share their parent's session, so one main
+/// transcript has a folder of subagent transcripts beside it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TranscriptFiles {
+    /// The main transcript. It names the family of files.
+    pub main: String,
+    /// The caller's own subagent transcript, when the caller is a subagent
+    /// with its own `LLMTODO_SESSION`. Only this file counts for it. None
+    /// for the main agent, which counts the main transcript and each
+    /// subagent transcript that no other session reports as its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<String>,
+    /// Files of the family, the main transcript first. A file left out has
+    /// not changed since this session's last report that the server
+    /// recorded, or is not the caller's to count. Never zero.
+    #[serde(default)]
+    pub files: Vec<TranscriptFileTotals>,
+    /// True when `files` lists every file of the family. The server needs
+    /// that once, to move marks kept before LLM-921 onto each file.
+    #[serde(default)]
+    pub complete: bool,
+}
+
+/// The cumulative usage and active time of one transcript file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TranscriptFileTotals {
+    pub path: String,
+    #[serde(default)]
+    pub usage: BTreeMap<String, TokenUsage>,
+    #[serde(default)]
+    pub active_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
