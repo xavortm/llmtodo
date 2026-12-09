@@ -52,8 +52,8 @@ pub trait Harness: Send + Sync {
     /// The caller's own transcript among the subagent transcripts of
     /// `transcript`, for a subagent that names its work session `session`
     /// while the harness gives it its parent's session `harness_session`.
-    /// None when the harness keeps no such files, or when no single file
-    /// names the session (LLM-921).
+    /// None when the harness keeps no such files, or when no file sets the
+    /// session (LLM-921).
     fn own_transcript(
         &self,
         _transcript: &Path,

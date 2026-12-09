@@ -69,11 +69,29 @@ fn write<T: Serialize>(path: &Path, value: &T) {
 struct Own {
     main: String,
     own: String,
+    /// How many transcripts lay beside `own` when it was found.
+    #[serde(default)]
+    beside: usize,
+}
+
+/// The number of transcripts in `own`'s folder. A new one, such as a later
+/// subagent that reuses an earlier one's session name, makes the next write
+/// search again.
+fn beside(own: &Path) -> usize {
+    own.parent()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .map_or(0, |entries| {
+            entries
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+                .count()
+        })
 }
 
 /// The subagent transcript of work session `session`, from the cache in
 /// `cache_dir/own/`, else from [`Harness::own_transcript`]. Only a found
-/// file is kept: a later write may find one that this one could not.
+/// file is kept: a later write may find one that this one could not. The
+/// cache holds while no transcript joins or leaves the found file's folder.
 pub fn own_transcript(
     harness: &dyn Harness,
     transcript: &Path,
@@ -84,7 +102,8 @@ pub fn own_transcript(
     let path = cache_dir.join("own").join(session_file(session));
     let main = transcript.display().to_string();
     let kept: Own = read(&path);
-    if kept.main == main && Path::new(&kept.own).is_file() {
+    let kept_own = Path::new(&kept.own);
+    if kept.main == main && kept_own.is_file() && kept.beside == beside(kept_own) {
         return Some(PathBuf::from(kept.own));
     }
     let own = harness.own_transcript(transcript, session, harness_session)?;
@@ -93,6 +112,7 @@ pub fn own_transcript(
         &Own {
             main,
             own: own.display().to_string(),
+            beside: beside(&own),
         },
     );
     Some(own)
@@ -198,6 +218,47 @@ mod tests {
             .into(),
             active_seconds: requests,
         }
+    }
+
+    /// LLM-921, code review pass 2: two subagents use the same session
+    /// name one after the other. The first one's file was found and kept;
+    /// the second one's file joins the folder, so the next write searches
+    /// again and takes the newest file that sets the session.
+    #[test]
+    fn a_reused_session_name_finds_the_later_subagent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let main = dir.path().join("S.jsonl");
+        std::fs::write(&main, "{\"type\":\"user\"}\n").unwrap();
+        let subs = dir.path().join("S/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        let agent = |name: &str, at: u64| {
+            let path = subs.join(format!("agent-{name}.jsonl"));
+            let brief =
+                serde_json::json!({ "type": "user", "message": { "content": "Build it." } });
+            let ran = serde_json::json!({ "type": "assistant", "message": { "content": [
+                { "type": "tool_use", "input": { "command": "export LLMTODO_SESSION=S-x" } }
+            ] } });
+            std::fs::write(&path, format!("{brief}\n{ran}\n")).unwrap();
+            let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path
+        };
+        let harness = super::super::claude_code::ClaudeCode;
+        let own = || own_transcript(&harness, &main, "S-x", "S", &cache);
+        let first = agent("first", 1_000);
+        assert_eq!(own(), Some(first.clone()));
+        assert_eq!(own(), Some(first.clone()), "kept");
+        let second = agent("second", 2_000);
+        assert_eq!(own(), Some(second.clone()));
+        // A file that does not set the session changes nothing.
+        std::fs::write(subs.join("agent-other.jsonl"), "{\"type\":\"user\"}\n").unwrap();
+        assert_eq!(own(), Some(second));
     }
 
     fn report(own: Option<&str>, files: &[TranscriptFileTotals]) -> TranscriptFiles {

@@ -73,18 +73,20 @@ const OWN_HEAD_BYTES: u64 = 256 * 1024;
 /// The subagent transcript of the subagent whose `LLMTODO_SESSION` is
 /// `session`. Claude Code gives a subagent its parent's session ID and no
 /// ID of its own in the environment, so the file is found by its text.
-/// Three rules, in order:
+/// Two rules, in order:
 ///
 /// 1. its agent ran `LLMTODO_SESSION=<session>` in a command, in its first
 ///    tool calls;
-/// 2. its brief, the first user line, sets `LLMTODO_SESSION=<session>`;
-/// 3. its brief names the session.
+/// 2. its brief, the first user line, sets `LLMTODO_SESSION=<session>`.
 ///
-/// The first rule that exactly one file meets picks it. A rule that
-/// several files meet narrows the next rules to those files, and a rule no
-/// file meets is skipped. `$CLAUDE_CODE_SESSION_ID-x` in the text stands
+/// A brief that only names the session counts for nothing: a parent names
+/// its own session in the briefs it writes. The first rule that exactly one
+/// file meets picks it. A rule that several files meet narrows the next
+/// rule to those files, and a rule no file meets is skipped. When several
+/// files still meet a rule, a later subagent reused an earlier one's
+/// session name, and the newest file is the one at work. `$CLAUDE_CODE_SESSION_ID-x` in the text stands
 /// for `<harness_session>-x`, as the guide tells parents to write the
-/// brief, and the value may be quoted. None when no rule picks one file:
+/// brief, and the value may be quoted. None when no file meets a rule:
 /// then the caller counts as the main agent, as before LLM-921.
 fn own_subagent_transcript(
     transcript: &Path,
@@ -102,12 +104,13 @@ fn own_subagent_transcript(
         .flat_map(|n| ["", "\"", "'"].map(|q| format!("LLMTODO_SESSION={q}{n}")))
         .collect();
     let sets = |text: &str| assigns.iter().any(|a| names(text, a));
-    // Each file with the rules it meets.
-    let mut files: Vec<(PathBuf, [bool; 3])> = Vec::new();
+    // Each file with the rules it meets and when it last changed.
+    let mut files: Vec<(PathBuf, [bool; 2], Option<std::time::SystemTime>)> = Vec::new();
     for f in transcript_files(transcript).into_iter().skip(1) {
         let Ok(file) = std::fs::File::open(&f) else {
             continue;
         };
+        let changed = file.metadata().and_then(|m| m.modified()).ok();
         let mut head = Vec::new();
         if file.take(OWN_HEAD_BYTES).read_to_end(&mut head).is_err() {
             continue;
@@ -136,20 +139,19 @@ fn own_subagent_transcript(
                 });
             }
         }
-        let brief = brief.unwrap_or_default();
-        let named = needles.iter().any(|n| names(&brief, n));
-        files.push((f, [ran, sets(&brief), named]));
+        files.push((f, [ran, sets(&brief.unwrap_or_default())], changed));
     }
-    let mut left: Vec<&(PathBuf, [bool; 3])> = files.iter().collect();
-    for rule in 0..3 {
-        let meet: Vec<_> = left.iter().copied().filter(|f| f.1[rule]).collect();
+    let mut left: Option<Vec<&(PathBuf, [bool; 2], _)>> = None;
+    for rule in 0..2 {
+        let from = left.clone().unwrap_or_else(|| files.iter().collect());
+        let meet: Vec<_> = from.into_iter().filter(|f| f.1[rule]).collect();
         match meet.len() {
             0 => {}
             1 => return Some(meet[0].0.clone()),
-            _ => left = meet,
+            _ => left = Some(meet),
         }
     }
-    None
+    left?.into_iter().max_by_key(|f| f.2).map(|f| f.0.clone())
 }
 
 /// The text of a message's content: a string, or its text parts.
@@ -650,8 +652,9 @@ mod tests {
     }
 
     /// LLM-921: a subagent's own transcript is the one file whose agent ran
-    /// the export of its session, else the one file whose brief names it.
-    /// No file, or two, give None.
+    /// the export of its session, else the one file whose brief sets it. A
+    /// brief that only names the session counts for nothing: no file gives
+    /// None.
     #[test]
     fn own_subagent_transcript_is_found_by_its_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -682,7 +685,9 @@ mod tests {
         append(&c, &brief("Read the code."));
         let own = |session: &str| own_subagent_transcript(&main, session, "S");
         assert_eq!(own("S-a"), Some(a.clone()));
-        assert_eq!(own("S-b"), Some(b.clone()));
+        // A main agent with a session of its own names it in the briefs it
+        // writes; that does not make it a subagent (code review pass 2).
+        assert_eq!(own("S-b"), None);
         assert_eq!(own("S-x"), None);
         // b's agent runs the export of b's session: that settles b.
         append(&a, &brief("Also tell S-b hello."));
@@ -700,7 +705,7 @@ mod tests {
         );
         append(&subs.join("agent-g.jsonl"), &brief("S-f works beside you."));
         assert_eq!(own("S-f"), Some(f));
-        // Two briefs name c's session, and no agent ran its export.
+        // Two briefs name c's session, and none sets it.
         std::fs::write(&c, brief("You are S-c.")).unwrap();
         std::fs::write(subs.join("agent-e.jsonl"), brief("S-c and you share it.")).unwrap();
         assert_eq!(own("S-c"), None);
