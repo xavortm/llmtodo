@@ -55,30 +55,51 @@ pub fn commits_between(repo: &Path, first: &str, last: &str) -> Vec<String> {
 /// `HEAD` log counts. The branch log counts in any checkout of the repo.
 /// When no log reaches back to `since`, the session start in Unix seconds,
 /// nothing tells the two apart, and the bare range stays.
+///
+/// One session can build several tickets one after another in the same
+/// checkout, so its range on one ticket can hold commits it made for
+/// another (LLM-920). `issue_branch` is the ticket's own branch. When its
+/// log is whole, only the commits that log made stay, and the rule above
+/// does not apply. Tickets bundled on one branch share its commits. A
+/// deleted branch, or a log with its start expired, keeps the rule above.
 pub fn session_commits(
     repo: &Path,
     branch: Option<&str>,
     own_checkout: bool,
+    issue_branch: Option<&str>,
     first: &str,
     last: &str,
     since: i64,
 ) -> Vec<String> {
     session_commits_with(
         &mut RefLogs::default(),
-        repo,
-        branch,
-        own_checkout,
-        first,
-        last,
-        since,
+        &CommitsKey {
+            repo: repo.to_path_buf(),
+            branch: branch.map(str::to_string),
+            own_checkout,
+            issue_branch: issue_branch.map(str::to_string),
+            first: first.to_string(),
+            last: last.to_string(),
+            since,
+        },
     )
 }
 
 /// What one ref log says, read once per [`fill_commits`] call: the time
-/// of its oldest entry, and the commits its entries made.
+/// of its oldest entry, whether that entry created the branch, and the
+/// commits its entries made.
 struct RefLogSummary {
     oldest: i64,
+    created: bool,
     made: Vec<String>,
+}
+
+impl RefLogSummary {
+    /// True when the log holds every entry since `since`: it reaches back
+    /// to it, or it starts where the branch was made.
+    fn whole_since(&self, since: i64) -> bool {
+        self.created || self.oldest <= since
+    }
 }
 
 /// The ref logs one [`fill_commits`] call has read, by repo and ref. The
@@ -94,6 +115,11 @@ impl RefLogs {
                 let log = ref_log(repo, name)?;
                 Some(RefLogSummary {
                     oldest: log.iter().map(|e| e.time).min().unwrap_or(i64::MAX),
+                    // The log is newest first. `branch`, `checkout -b`,
+                    // `switch -c` and `worktree add -b` all write this.
+                    created: log
+                        .last()
+                        .is_some_and(|e| e.action.starts_with("branch: Created from")),
                     made: log.iter().flat_map(|e| e.made(repo)).collect(),
                 })
             })
@@ -101,38 +127,45 @@ impl RefLogs {
     }
 }
 
-fn session_commits_with(
-    logs: &mut RefLogs,
-    repo: &Path,
-    branch: Option<&str>,
-    own_checkout: bool,
-    first: &str,
-    last: &str,
-    since: i64,
-) -> Vec<String> {
-    let range = commits_between(repo, first, last);
+fn session_commits_with(logs: &mut RefLogs, k: &CommitsKey) -> Vec<String> {
+    let repo = k.repo.as_path();
+    let range = commits_between(repo, &k.first, &k.last);
     if range.is_empty() {
         return range;
     }
+    let branch_ref = |b: &Option<String>| {
+        b.as_deref()
+            .filter(|b| is_branch_name(b))
+            .map(|b| format!("refs/heads/{b}"))
+    };
+    if let Some(r) = branch_ref(&k.issue_branch)
+        && let Some(log) = logs.get(repo, &r)
+        && log.whole_since(k.since)
+    {
+        return keep_made(range, &log.made);
+    }
     let mut refs: Vec<String> = Vec::new();
-    if own_checkout {
+    if k.own_checkout {
         refs.push("HEAD".into());
     }
-    if let Some(b) = branch.filter(|b| is_branch_name(b)) {
-        refs.push(format!("refs/heads/{b}"));
-    }
+    refs.extend(branch_ref(&k.branch));
     let mut made: Vec<String> = Vec::new();
     let mut covered = false;
     for r in &refs {
         let Some(log) = logs.get(repo, r) else {
             continue;
         };
-        covered |= log.oldest <= since;
+        covered |= log.oldest <= k.since;
         made.extend(log.made.iter().cloned());
     }
     if !covered {
         return range;
     }
+    keep_made(range, &made)
+}
+
+/// The commits of `range` whose hash is in `made`.
+fn keep_made(range: Vec<String>, made: &[String]) -> Vec<String> {
     range
         .into_iter()
         .filter(|c| {
@@ -348,12 +381,16 @@ pub fn origin_url_cached(repo: &Path) -> Option<String> {
 }
 
 /// What a session's commit list depends on. A commit range never changes,
-/// so the list stays good until the session's last `HEAD` moves.
+/// so the list stays good until the session's last `HEAD` moves, or the
+/// issue's branch changes.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CommitsKey {
     repo: std::path::PathBuf,
+    /// The session's branch.
     branch: Option<String>,
     own_checkout: bool,
+    /// The issue's branch, from its git panel.
+    issue_branch: Option<String>,
     first: String,
     last: String,
     since: i64,
@@ -390,9 +427,11 @@ fn cached_commits(key: CommitsKey, read: impl FnOnce(&CommitsKey) -> Vec<String>
 /// local repos. Only sessions that ran on `host` count. A session reads its
 /// own worktree, or `fallback` when that folder is gone, such as after the
 /// worktree was removed. A session lists only the commits it made, not the
-/// ones it pulled in: see [`session_commits`]. Sessions on another host get a note on their
-/// worktree instead. The repo's web page comes from the `origin` remote of
-/// the newest repo it read, or of `fallback`.
+/// ones it pulled in, nor the ones it made for another ticket on another
+/// branch: see [`session_commits`]. The issue's branch comes from its git
+/// panel. Sessions on another host get a note on their worktree instead.
+/// The repo's web page comes from the `origin` remote of the newest repo it
+/// read, or of `fallback`.
 pub fn fill_commits(d: &mut IssueDetail, host: Option<&str>, fallback: Option<&Path>) {
     let mut all: Vec<String> = Vec::new();
     let mut web: Option<String> = None;
@@ -408,21 +447,12 @@ pub fn fill_commits(d: &mut IssueDetail, host: Option<&str>, fallback: Option<&P
                     repo: repo.to_path_buf(),
                     branch: s.branch.clone(),
                     own_checkout: own.is_some(),
+                    issue_branch: d.git.branch.clone(),
                     first: first.clone(),
                     last: last.clone(),
                     since: s.started_at.as_second(),
                 };
-                s.commits = cached_commits(key, |k| {
-                    session_commits_with(
-                        &mut logs,
-                        &k.repo,
-                        k.branch.as_deref(),
-                        k.own_checkout,
-                        &k.first,
-                        &k.last,
-                        k.since,
-                    )
-                });
+                s.commits = cached_commits(key, |k| session_commits_with(&mut logs, k));
                 if web.is_none() && !s.commits.is_empty() {
                     web = origin_url_cached(repo).as_deref().and_then(repo_web_url);
                 }
@@ -791,6 +821,7 @@ mod tests {
             repo: r.dir("."),
             branch: Some("main".into()),
             own_checkout: true,
+            issue_branch: None,
             first: first.clone(),
             last: last.to_string(),
             since: 0,
@@ -798,14 +829,7 @@ mod tests {
         let reads = std::cell::Cell::new(0);
         let read = |k: &CommitsKey| {
             reads.set(reads.get() + 1);
-            session_commits(
-                &k.repo,
-                k.branch.as_deref(),
-                k.own_checkout,
-                &k.first,
-                &k.last,
-                k.since,
-            )
+            session_commits_with(&mut RefLogs::default(), k)
         };
         let a = cached_commits(key(&last), read);
         let b = cached_commits(key(&last), read);
@@ -893,7 +917,7 @@ mod tests {
 
         let plain = commits_between(&r.dir("."), &first, &last);
         assert_eq!(plain.len(), 3, "the bare range holds every commit");
-        let own = session_commits(&r.dir("."), Some("main"), true, &first, &last, since);
+        let own = session_commits(&r.dir("."), Some("main"), true, None, &first, &last, since);
         assert_eq!(subjects(&own), ["own work"]);
     }
 
@@ -919,11 +943,89 @@ mod tests {
         let last = r.head("wt");
 
         assert_eq!(commits_between(&r.dir("wt"), &first, &last).len(), 3);
-        let own = session_commits(&r.dir("wt"), Some("feat"), true, &first, &last, since);
+        let own = session_commits(&r.dir("wt"), Some("feat"), true, None, &first, &last, since);
         assert_eq!(subjects(&own), ["feat two", "feat one"]);
 
         r.git(".", &["worktree", "remove", "--force", "wt"]);
-        let own = session_commits(&r.dir("."), Some("feat"), false, &first, &last, since);
+        let own = session_commits(&r.dir("."), Some("feat"), false, None, &first, &last, since);
+        assert_eq!(subjects(&own), ["feat two", "feat one"]);
+    }
+
+    /// LLM-920: one session in one checkout builds ABC-11 on its branch,
+    /// lands it, then builds ABC-10 on another branch. Its range on each
+    /// ticket holds both tickets' commits, and its `HEAD` log made both.
+    /// The ticket's branch log keeps each ticket's own. A deleted branch
+    /// keeps the old rule, and a shared branch lists the shared commits.
+    #[test]
+    fn a_session_on_two_tickets_lists_each_tickets_own_commits() {
+        let r = Repo::new();
+        let since = now_secs();
+        let first = r.head(".");
+        r.git(".", &["checkout", "-q", "-b", "abc-11"]);
+        r.commit(".", "ABC-11: c1");
+        r.git(".", &["checkout", "-q", "main"]);
+        r.git(".", &["merge", "-q", "--ff-only", "abc-11"]);
+        r.git(".", &["checkout", "-q", "-b", "abc-10"]);
+        r.commit(".", "ABC-10: c2");
+        let last = r.head(".");
+        let repo = r.dir(".");
+        let list = |issue_branch: Option<&str>| {
+            session_commits(
+                &repo,
+                Some("main"),
+                true,
+                issue_branch,
+                &first,
+                &last,
+                since,
+            )
+        };
+
+        assert_eq!(subjects(&list(None)), ["ABC-10: c2", "ABC-11: c1"]);
+        assert_eq!(subjects(&list(Some("abc-10"))), ["ABC-10: c2"]);
+        assert_eq!(subjects(&list(Some("abc-11"))), ["ABC-11: c1"]);
+
+        // A deleted branch has no log: the old rule lists both.
+        r.git(".", &["checkout", "-q", "main"]);
+        r.git(".", &["branch", "-q", "-D", "abc-11"]);
+        assert_eq!(
+            subjects(&list(Some("abc-11"))),
+            ["ABC-10: c2", "ABC-11: c1"]
+        );
+
+        // Two tickets bundled on one branch both list its commits.
+        let first = r.head(".");
+        r.git(".", &["checkout", "-q", "-b", "bundle"]);
+        r.commit(".", "ABC-12: one");
+        r.commit(".", "ABC-13: two");
+        let last = r.head(".");
+        let own = session_commits(
+            &repo,
+            Some("main"),
+            true,
+            Some("bundle"),
+            &first,
+            &last,
+            since,
+        );
+        assert_eq!(subjects(&own), ["ABC-13: two", "ABC-12: one"]);
+    }
+
+    /// A branch log that neither starts at the branch's creation nor
+    /// reaches back to the session start, such as one with old entries
+    /// expired, cannot say what was made on the branch. The old rule stays.
+    #[test]
+    fn a_branch_log_without_its_start_keeps_the_old_rule() {
+        let r = Repo::new();
+        let first = r.head(".");
+        r.git(".", &["checkout", "-q", "-b", "feat"]);
+        r.commit(".", "feat one");
+        r.commit(".", "feat two");
+        let last = r.head(".");
+        // Drop the creation entry and the first commit from the log.
+        r.git(".", &["reflog", "delete", "refs/heads/feat@{2}"]);
+        r.git(".", &["reflog", "delete", "refs/heads/feat@{1}"]);
+        let own = session_commits(&r.dir("."), None, false, Some("feat"), &first, &last, 0);
         assert_eq!(subjects(&own), ["feat two", "feat one"]);
     }
 
@@ -938,10 +1040,10 @@ mod tests {
         let last = r.head("wt");
         r.git(".", &["worktree", "remove", "--force", "wt"]);
         r.git(".", &["branch", "-q", "-D", "gone"]);
-        let own = session_commits(&r.dir("."), Some("gone"), false, &first, &last, 0);
+        let own = session_commits(&r.dir("."), Some("gone"), false, None, &first, &last, 0);
         assert_eq!(subjects(&own), ["gone one"]);
         // A log that starts after the session started cannot speak for it.
-        let own = session_commits(&r.dir("."), Some("main"), false, &first, &last, 0);
+        let own = session_commits(&r.dir("."), Some("main"), false, None, &first, &last, 0);
         assert_eq!(subjects(&own), ["gone one"]);
     }
 

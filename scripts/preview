@@ -179,6 +179,11 @@ case "$mode" in
 esac
 export LLMTODO_TRACKER_NAME="$tracker_name"
 export LLMTODO_DATA_DIR="$tmp" RUST_BACKTRACE=1
+# Set Up Agents in a preview links the CLI and installs the skill in this
+# temporary folder, never in /usr/local/bin or ~/.claude (LLM-917). A
+# preview build of a ticket shows its first-run button.
+mkdir -p "$tmp/bin" "$tmp/claude"
+export LLMTODO_CLI_LINK_DIR="$tmp/bin" CLAUDE_CONFIG_DIR="$tmp/claude"
 if [ -n "${LLMTODO_PREVIEW_APP:-}" ]; then
   sh -c "$LLMTODO_PREVIEW_APP" >"$tmp/app.log" 2>&1
 else

@@ -36,8 +36,8 @@ The CLI and the app both talk to one local API server, which stores everything i
 
 There are two ways to get llmtodo. Both need a Mac.
 
-- **[Download the app](#download).** For people who only use the desktop app. You get one DMG file, and you need no tools. The app starts its own server. The app holds the `llmtodo` CLI too, but it does not put it on your `PATH` yet, so agents cannot find it.
-- **[Build from source](#install-from-source).** For agents and developers. You need Rust. You get the `llmtodo` CLI on your `PATH`, and the app if you want it. Build this way if your agents use llmtodo.
+- **[Download the app](#download).** For people who only use the desktop app. You get one DMG file, and you need no tools. The app starts its own server. The app holds the `llmtodo` CLI too, and its **Set up agents** step puts it on your `PATH` for your agents.
+- **[Build from source](#install-from-source).** For agents and developers. You need Rust. You get the `llmtodo` CLI on your `PATH`, and the app if you want it. Build this way if you work on llmtodo itself.
 
 Your data is the same either way, so you can switch later.
 
@@ -48,6 +48,7 @@ For a Mac with Apple Silicon (M1 or later) and macOS 13 or later.
 1. Download `llmtodo-<version>-arm64.dmg` from the [latest release](https://github.com/xavortm/llmtodo/releases/latest).
 2. Open the DMG and drag llmtodo into Applications.
 3. Open llmtodo from Applications.
+4. Click **Set up agents** in the title bar, or choose **llmtodo → Set Up Agents…**. macOS asks for your password once, to add `llmtodo` to `/usr/local/bin`. Then agents can run `llmtodo`.
 
 Apple has not signed the app yet, so macOS blocks it the first time with "llmtodo Not Opened". Click **Done**, then:
 

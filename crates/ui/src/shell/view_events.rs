@@ -132,6 +132,8 @@ pub enum ViewEvent {
     ChooseBackground(crate::shell::backdrop::Slot),
     /// Opens a background image in a larger preview modal.
     PreviewBackground(std::path::PathBuf),
+    /// LLM-917: the Set up button in Settings.
+    SetUpAgents,
     /// LLM-652: a change that repeats, such as a held stepper or a typed
     /// digit. It shows at once, and saves once the steps rest.
     Step(Box<ViewEvent>),

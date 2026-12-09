@@ -70,6 +70,9 @@ fn main() {
             None => install_update::FakeInstall::from_env()
                 .map(|fake| workspace::fake_installer(fake, cx.background_executor().clone())),
         };
+        // LLM-917: Set Up Agents, for an app run from a bundle, or a preview
+        // whose link and skill go to its temporary folder.
+        let agents = workspace::AgentSetup::from_env(preview.is_some());
         let update_dir = target.data_dir.clone();
         let update_cli = target.spawn.clone();
         let shared_dir = target
@@ -103,6 +106,9 @@ fn main() {
                 }
                 if let Some(fetch) = releases {
                     workspace.check_releases(fetch, cx);
+                }
+                if let Some(setup) = agents {
+                    workspace.start_agents(setup, cx);
                 }
                 workspace
             })
