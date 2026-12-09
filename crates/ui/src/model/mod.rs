@@ -9,6 +9,7 @@ pub mod data;
 pub mod demo;
 pub mod drafts;
 pub mod external_editor;
+pub mod install_update;
 pub mod order;
 pub mod pipeline;
 pub mod preview;
@@ -35,6 +36,7 @@ mod boundary {
             ("pipeline.rs", include_str!("pipeline.rs")),
             ("preview.rs", include_str!("preview.rs")),
             ("external_editor.rs", include_str!("external_editor.rs")),
+            ("install_update.rs", include_str!("install_update.rs")),
             ("order.rs", include_str!("order.rs")),
             ("scope.rs", include_str!("scope.rs")),
             ("store.rs", include_str!("store.rs")),
