@@ -127,6 +127,7 @@ impl Live {
         Backend::start(Target {
             data_dir: self.dir.path().to_path_buf(),
             spawn: None,
+            upgrade_old_server: false,
             read_only,
             cache: false,
             slow_flush,
@@ -140,6 +141,7 @@ impl Live {
         Backend::start(Target {
             data_dir: self.dir.path().to_path_buf(),
             spawn: None,
+            upgrade_old_server: false,
             read_only: false,
             cache: false,
             slow_flush: Duration::ZERO,
@@ -2470,6 +2472,7 @@ fn a_full_load_is_cached_and_the_next_start_sends_it_first() {
     let target = || Target {
         data_dir: live.dir.path().to_path_buf(),
         spawn: None,
+        upgrade_old_server: false,
         read_only: false,
         cache: true,
         slow_flush: Duration::ZERO,

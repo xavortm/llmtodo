@@ -43,10 +43,13 @@ fn server_run_never_calls_git() {
     let bin = git_stub(dir.path());
 
     // Another command does call git, so the stub is the git the CLI finds.
+    // A broken `.llmtodo.toml` stops `init` before it starts a server.
+    std::fs::write(dir.path().join(".llmtodo.toml"), "team = [").unwrap();
     cli(dir.path(), &bin)
-        .args(["--json", "--no-input", "server", "status"])
+        .args(["--json", "--no-input", "init"])
         .output()
         .unwrap();
+    std::fs::remove_file(dir.path().join(".llmtodo.toml")).unwrap();
     let marker = dir.path().join("git-called");
     assert!(marker.exists(), "the git stub was not used");
     std::fs::remove_file(&marker).unwrap();

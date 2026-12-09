@@ -1422,6 +1422,13 @@ fn app_opens_the_installed_bundle() {
         err.contains("no app is installed") && err.contains("scripts/publish"),
         "{err}"
     );
+    // LLM-916: it names both install folders and links the download.
+    let home_apps = format!("{}/Applications or /Applications", dir.path().display());
+    assert!(
+        err.contains(&home_apps)
+            && err.contains("https://github.com/xavortm/llmtodo/releases/latest"),
+        "{err}"
+    );
 
     std::fs::create_dir_all(bundle.join("Contents/Resources")).unwrap();
     std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
@@ -1434,6 +1441,78 @@ fn app_opens_the_installed_bundle() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["commit"], "abc123");
+}
+
+/// LLM-916: commands that never use a repo run no git. On a Mac without the
+/// Xcode command line tools, `/usr/bin/git` asks to install them. A `git`
+/// first on `PATH` writes a marker on each call.
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_free_commands_run_no_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new().await;
+    let root = t.dir.path();
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = root.join("git-called");
+    let git = bin.join("git");
+    std::fs::write(
+        &git,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundle = root.join("llmtodo.app");
+    std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+    std::fs::write(bundle.join("Contents/Info.plist"), "<plist/>").unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    // A folder with no server, so `server stop` leaves the test's server up.
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+
+    let run = |args: &[&str], data_dir: &std::path::Path| {
+        let mut c = t.bare_cmd("no-git", args);
+        c.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("LLMTODO_DATA_DIR", data_dir)
+            .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+            .env("LLMTODO_APP_BUNDLE", &bundle)
+            .env("LLMTODO_OPEN_COMMAND", "true")
+            .current_dir(&repo)
+            .arg("--json")
+            .arg("--no-input");
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for args in [
+        &["server", "status"][..],
+        &["skill", "status"],
+        &["skill", "install"],
+        &["app"],
+        &["schema"],
+    ] {
+        run(args, root);
+        assert!(
+            !marker.exists(),
+            "{args:?} called git: {}",
+            std::fs::read_to_string(&marker).unwrap_or_default()
+        );
+    }
+    run(&["server", "stop"], &empty);
+    assert!(
+        !marker.exists(),
+        "server stop called git: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+    assert!(root.join("claude/skills/llmtodo/SKILL.md").is_file());
+
+    // The control: a command that reads the repo still calls this git.
+    run(&["issue", "query"], root);
+    assert!(marker.exists(), "issue query did not call the git stub");
+    t.stop().await;
 }
 
 /// `llmtodo init` writes `.llmtodo.toml` at the git root, keeps an existing

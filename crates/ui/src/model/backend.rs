@@ -393,6 +393,12 @@ pub struct Target {
     pub data_dir: PathBuf,
     /// Run as `<bin> server run` when no server answers.
     pub spawn: Option<PathBuf>,
+    /// Stop a running server older than the app and start `spawn` instead
+    /// (LLM-916). Only when `spawn` is the CLI inside the app's own bundle,
+    /// and that bundle sits in an `Applications` folder: a `cargo run` app,
+    /// a preview and a dev bundle in `target/release` must never stop the
+    /// owner's server.
+    pub upgrade_old_server: bool,
     /// Read only: the client refuses every write, and the app never starts
     /// a server here, because a start can migrate the database.
     pub read_only: bool,
@@ -414,13 +420,39 @@ impl Target {
     /// [`llmtodo_client::data_dir::resolve`]. The server binary is `llmtodo` next to the app, else
     /// the one on `PATH`.
     pub fn from_env() -> Self {
-        let data_dir = llmtodo_client::data_dir::resolve(None);
-        let beside = std::env::current_exe()
-            .ok()
+        let exe = std::env::current_exe().ok();
+        Self::for_exe(
+            llmtodo_client::data_dir::resolve(None),
+            exe.as_deref(),
+            std::env::var_os("PATH"),
+        )
+    }
+
+    /// [`Target::from_env`] for the app at `exe`, with `path` as `PATH`.
+    /// `upgrade_old_server` is set only when the server binary is the CLI
+    /// in the same bundle as `exe`, and the bundle is in an `Applications`
+    /// folder, such as `/Applications` or `~/Applications`.
+    pub fn for_exe(
+        data_dir: PathBuf,
+        exe: Option<&std::path::Path>,
+        path: Option<std::ffi::OsString>,
+    ) -> Self {
+        let beside = exe
             .and_then(|exe| exe.parent().map(|d| d.join("llmtodo")))
             .filter(|p| p.is_file());
+        let own_bundle = exe.and_then(llmtodo_core::bundle::bundle_of);
+        let upgrade_old_server = match (&beside, &own_bundle) {
+            (Some(cli), Some(bundle)) => {
+                llmtodo_core::bundle::bundle_of(cli).as_ref() == Some(bundle)
+                    && bundle
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .is_some_and(|n| n == "Applications")
+            }
+            _ => false,
+        };
         let on_path = || {
-            std::env::var_os("PATH").and_then(|paths| {
+            path.and_then(|paths| {
                 std::env::split_paths(&paths)
                     .map(|d| d.join("llmtodo"))
                     .find(|p| p.is_file())
@@ -429,6 +461,7 @@ impl Target {
         Self {
             data_dir,
             spawn: beside.or_else(on_path),
+            upgrade_old_server,
             read_only: false,
             cache: true,
             #[cfg(test)]
@@ -1227,8 +1260,9 @@ async fn session(
             ..Default::default()
         },
         spawn: state.spawn(target),
-        // The app never stops a running server; the CLI does upgrades.
-        upgrade_old_server: false,
+        // Only an app that starts the CLI in its own bundle replaces an
+        // older server. A dev or preview app never stops one (LLM-916).
+        upgrade_old_server: target.upgrade_old_server && !target.read_only,
     }
     .connect();
     // Each step before the live socket opens has its own limit, since there
@@ -3078,6 +3112,7 @@ mod tests {
         let target = Target {
             data_dir: PathBuf::from("/nowhere"),
             spawn: Some(PathBuf::from("/bin/llmtodo")),
+            upgrade_old_server: false,
             read_only: false,
             cache: false,
             slow_flush: Duration::ZERO,
@@ -3097,12 +3132,75 @@ mod tests {
         let target = Target {
             data_dir: PathBuf::from("/nowhere"),
             spawn: Some(PathBuf::from("/bin/llmtodo")),
+            upgrade_old_server: false,
             read_only: true,
             cache: false,
             slow_flush: Duration::ZERO,
             slow_fetch: Duration::ZERO,
         };
         assert!(State::default().spawn(&target).is_none());
+    }
+
+    /// LLM-916: only an app that starts the CLI in its own bundle replaces
+    /// an older server. A `cargo run` app, a preview build and an app that
+    /// falls back to the CLI on `PATH` leave the running server alone.
+    #[test]
+    fn only_the_bundle_cli_upgrades_an_old_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let touch = |p: &std::path::Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        };
+        let target = |exe: &std::path::Path, path: Option<&std::path::Path>| {
+            Target::for_exe(
+                root.join("data"),
+                Some(exe),
+                path.map(|p| p.as_os_str().to_owned()),
+            )
+        };
+
+        // A bundle with the CLI in it.
+        let macos = root.join("Applications/llmtodo.app/Contents/MacOS");
+        touch(&macos.join("llmtodo-app"));
+        touch(&macos.join("llmtodo"));
+        let t = target(&macos.join("llmtodo-app"), None);
+        assert_eq!(t.spawn, Some(macos.join("llmtodo")));
+        assert!(t.upgrade_old_server);
+
+        // A dev bundle from `scripts/bundle-macos`, opened from `target`.
+        let dev = root.join("target/release/llmtodo.app/Contents/MacOS");
+        touch(&dev.join("llmtodo-app"));
+        touch(&dev.join("llmtodo"));
+        let t = target(&dev.join("llmtodo-app"), None);
+        assert_eq!(t.spawn, Some(dev.join("llmtodo")));
+        assert!(!t.upgrade_old_server);
+
+        // `cargo run`: the CLI sits beside the app, but in no bundle.
+        let debug = root.join("target/debug");
+        touch(&debug.join("llmtodo-app"));
+        touch(&debug.join("llmtodo"));
+        let t = target(&debug.join("llmtodo-app"), None);
+        assert_eq!(t.spawn, Some(debug.join("llmtodo")));
+        assert!(!t.upgrade_old_server);
+
+        // A bundle without its CLI starts the one on `PATH`.
+        let bare = root.join("Bare/Applications/llmtodo.app/Contents/MacOS");
+        touch(&bare.join("llmtodo-app"));
+        let t = target(&bare.join("llmtodo-app"), Some(&debug));
+        assert_eq!(t.spawn, Some(debug.join("llmtodo")));
+        assert!(!t.upgrade_old_server);
+
+        // A bundle CLI that is a link to another CLI is not its own.
+        let linked = root.join("Linked/Applications/llmtodo.app/Contents/MacOS");
+        touch(&linked.join("llmtodo-app"));
+        std::os::unix::fs::symlink(debug.join("llmtodo"), linked.join("llmtodo")).unwrap();
+        assert!(!target(&linked.join("llmtodo-app"), None).upgrade_old_server);
+
+        // No CLI at all.
+        let t = target(&bare.join("llmtodo-app"), None);
+        assert_eq!(t.spawn, None);
+        assert!(!t.upgrade_old_server);
     }
 }
 
