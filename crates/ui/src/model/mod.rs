@@ -1,6 +1,7 @@
 //! The app's state and its link to the API server.
 
 pub mod activity;
+pub mod agents;
 pub mod backend;
 pub mod cache;
 pub mod data;
@@ -25,6 +26,7 @@ mod boundary {
     fn the_model_imports_no_gpui_and_nothing_outside_the_model() {
         let sources = [
             ("activity.rs", include_str!("activity.rs")),
+            ("agents.rs", include_str!("agents.rs")),
             ("backend.rs", include_str!("backend.rs")),
             ("cache.rs", include_str!("cache.rs")),
             ("data.rs", include_str!("data.rs")),
