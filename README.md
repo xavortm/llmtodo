@@ -57,6 +57,8 @@ Apple has not signed the app yet, so macOS blocks it the first time with "llmtod
 
 You do this once. After that, llmtodo opens like any other app. It starts its own server and keeps your data in `~/Library/Application Support/llmtodo`.
 
+**Updates.** The app checks GitHub for a new release once a day, and shows "Update to …" in the title bar when there is one. Click it to open the release page, then download the DMG, quit llmtodo and drag the new llmtodo into Applications. **Check for Updates…** in the app menu checks at once. Set `LLMTODO_NO_UPDATE_CHECK=1` to turn the check off.
+
 To build the DMG yourself, run `scripts/release`. It writes `target/release/llmtodo-<version>-arm64.dmg`. `scripts/release --publish` also creates the GitHub release.
 
 ## Install from source

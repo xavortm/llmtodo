@@ -7,7 +7,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
 use crate::model::update::{Restart, UpdateWatch};
-use crate::shell::workspace::Workspace;
+use crate::shell::workspace::{UpdateOffer, Workspace};
 
 static LAUNCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -195,4 +195,279 @@ fn the_x_hides_the_button_and_the_menu_still_restarts(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let launched = MENU_LAUNCHED.lock().unwrap().clone();
     assert_eq!(launched, [bundle.display().to_string()]);
+}
+
+// Update to a release (LLM-918). The fetch is a fake: no test asks the
+// network.
+
+const V010: &str = include_str!("../model/testdata/release-v0.1.0.json");
+
+/// The real v0.1.0 answer, moved to another version.
+fn answer(version: &str) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(V010).unwrap();
+    value["tag_name"] = format!("v{version}").into();
+    value["html_url"] =
+        format!("https://github.com/xavortm/llmtodo/releases/tag/v{version}").into();
+    value["assets"][0]["name"] = crate::model::update::dmg_name(version).into();
+    value.to_string()
+}
+
+/// A fetch that counts its calls and gives `result` each time.
+fn fake(
+    result: Result<String, String>,
+) -> (
+    crate::shell::workspace::ReleaseFetch,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use futures::FutureExt as _;
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let fetch: crate::shell::workspace::ReleaseFetch = std::sync::Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        futures::future::ready(result.clone()).boxed()
+    });
+    (fetch, calls)
+}
+
+fn open(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<Workspace>) {
+    cx.update(crate::init);
+    cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            cx.new(|cx| Workspace::new(window, cx))
+        })
+    })
+    .unwrap()
+}
+
+fn offer(cx: &TestAppContext, view: &gpui_kit::Entity<Workspace>) -> Option<UpdateOffer> {
+    cx.read(|cx| view.read(cx).update_offer())
+}
+
+fn message(cx: &TestAppContext, view: &gpui_kit::Entity<Workspace>) -> String {
+    cx.read(|cx| view.read(cx).message().to_string())
+}
+
+fn calls(n: &std::sync::atomic::AtomicUsize) -> usize {
+    n.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A newer release shows Update to X. A click opens the release page, and
+/// the check runs again a day later.
+#[gpui_kit::test]
+fn a_newer_release_shows_update_to_and_a_click_opens_its_page(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let (fetch, n) = fake(Ok(answer("99.0.0")));
+    view.update(cx, |this, cx| this.check_releases(fetch, cx));
+    cx.run_until_parked();
+    assert_eq!(calls(&n), 1, "one check after start");
+    assert_eq!(
+        offer(cx, &view),
+        Some(UpdateOffer::Release("99.0.0".into()))
+    );
+    // A timed check says nothing in the status line.
+    assert_eq!(message(cx, &view), "");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bounds = window
+            .find("release-update")
+            .bounds()
+            .scale(window.scale_factor());
+        let fill = window
+            .painted_quads()
+            .iter()
+            .find(|q| q.bounds == bounds)
+            .and_then(|q| q.background.as_solid());
+        assert_eq!(fill, Some(crate::shell::workspace::UPDATE_FILL));
+        window.click("release-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/xavortm/llmtodo/releases/tag/v99.0.0")
+    );
+    assert_eq!(
+        message(cx, &view),
+        "Download the DMG, quit llmtodo, then drag the new llmtodo into Applications"
+    );
+
+    cx.executor()
+        .advance_clock(crate::shell::workspace::RELEASE_CHECK_EVERY / 2);
+    cx.run_until_parked();
+    assert_eq!(calls(&n), 1, "the check runs once a day");
+    cx.executor()
+        .advance_clock(crate::shell::workspace::RELEASE_CHECK_EVERY);
+    cx.run_until_parked();
+    assert_eq!(calls(&n), 2);
+}
+
+/// The X hides Update to X until the next start.
+#[gpui_kit::test]
+fn the_x_hides_the_release_button(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let (fetch, _) = fake(Ok(answer("99.0.0")));
+    view.update(cx, |this, cx| this.check_releases(fetch, cx));
+    cx.run_until_parked();
+    assert!(offer(cx, &view).is_some());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("dismiss-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(offer(cx, &view), None);
+    // The next daily check does not bring it back.
+    cx.executor()
+        .advance_clock(crate::shell::workspace::RELEASE_CHECK_EVERY * 2);
+    cx.run_until_parked();
+    assert_eq!(offer(cx, &view), None);
+    assert_eq!(cx.opened_url(), None);
+}
+
+/// The same version, or an older one, shows nothing. Check for Updates
+/// asks again and says the app is up to date.
+#[gpui_kit::test]
+fn an_equal_or_older_release_shows_nothing(cx: &mut TestAppContext) {
+    let running = crate::model::update::running_version();
+    for version in [running, "0.0.1"] {
+        let (handle, view) = open(cx);
+        let (fetch, n) = fake(Ok(answer(version)));
+        view.update(cx, |this, cx| this.check_releases(fetch, cx));
+        cx.run_until_parked();
+        assert_eq!(offer(cx, &view), None, "{version}");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(crate::shell::app_menus::MenuCheckForUpdates), cx)
+        })
+        .unwrap();
+        assert_eq!(message(cx, &view), "Checking for updates…");
+        cx.run_until_parked();
+        assert_eq!(calls(&n), 2, "the menu asks GitHub now");
+        assert_eq!(
+            message(cx, &view),
+            format!("llmtodo {running} is up to date")
+        );
+        assert_eq!(offer(cx, &view), None);
+    }
+}
+
+/// A timed check that fails stays silent. Check for Updates shows why it
+/// failed.
+#[gpui_kit::test]
+fn a_manual_check_that_fails_shows_the_reason(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let (fetch, n) = fake(Err("GitHub answered 403 Forbidden".into()));
+    view.update(cx, |this, cx| this.check_releases(fetch, cx));
+    cx.run_until_parked();
+    assert_eq!(calls(&n), 1);
+    assert_eq!(message(cx, &view), "");
+    assert_eq!(offer(cx, &view), None);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::shell::app_menus::MenuCheckForUpdates), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        message(cx, &view),
+        "Could not check for updates: GitHub answered 403 Forbidden"
+    );
+
+    // An answer with no DMG for this Mac fails too.
+    let mut value: serde_json::Value = serde_json::from_str(&answer("99.0.0")).unwrap();
+    value["assets"] = serde_json::json!([]);
+    let (fetch, _) = fake(Ok(value.to_string()));
+    view.update(cx, |this, cx| this.check_releases(fetch, cx));
+    cx.run_until_parked();
+    assert_eq!(offer(cx, &view), None);
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::shell::app_menus::MenuCheckForUpdates), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        message(cx, &view),
+        "Could not check for updates: the latest release has no DMG for this Mac"
+    );
+}
+
+/// A newer local bundle shows Restart to update in place of Update to X,
+/// and Check for Updates restarts onto it without asking GitHub.
+#[gpui_kit::test]
+fn a_newer_local_bundle_wins_over_a_release(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("llmtodo.app");
+    install(&bundle, "own");
+    let (handle, view) = open(cx);
+    let watch = UpdateWatch {
+        bundle: bundle.clone(),
+        own: "own".into(),
+    };
+    let (fetch, n) = fake(Ok(answer("99.0.0")));
+    view.update(cx, |this, cx| {
+        this.watch_for_updates(watch, dir.path().to_path_buf(), None, cx);
+        this.check_releases(fetch, cx);
+        this.set_update_launcher(record_local);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        offer(cx, &view),
+        Some(UpdateOffer::Release("99.0.0".into()))
+    );
+
+    install(&bundle, "newer");
+    cx.executor()
+        .advance_clock(crate::shell::workspace::CHECK_EVERY * 2);
+    cx.run_until_parked();
+    assert_eq!(offer(cx, &view), Some(UpdateOffer::Restart("newer".into())));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("restart-update").is_some());
+        assert!(window.try_find("release-update").is_none());
+        window.dispatch_action(Box::new(crate::shell::app_menus::MenuCheckForUpdates), cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(calls(&n), 1, "a local build needs no call to GitHub");
+    assert_eq!(cx.opened_url(), None);
+    let launched = LOCAL_LAUNCHED.lock().unwrap().clone();
+    assert_eq!(launched, [bundle.display().to_string()]);
+}
+
+static LOCAL_LAUNCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn record_local(restart: &Restart) -> std::io::Result<()> {
+    LOCAL_LAUNCHED
+        .lock()
+        .unwrap()
+        .push(restart.bundle.display().to_string());
+    Ok(())
+}
+
+/// A preview gets Update to X from `LLMTODO_UPDATE_ANSWER`, which reads a
+/// file and asks no network, but never Restart to update.
+#[gpui_kit::test]
+fn a_preview_shows_a_release_from_a_fixed_answer(cx: &mut TestAppContext) {
+    let (_handle, view) = open(cx);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), answer("99.0.0")).unwrap();
+    let source = crate::model::update::ReleaseSource::choose(
+        false,
+        None,
+        Some(file.path().to_path_buf()),
+        None,
+    )
+    .unwrap();
+    let http = cx.update(|cx| cx.http_client());
+    let fetch = crate::shell::workspace::release_fetch(source, http);
+    view.update(cx, |this, cx| {
+        this.set_preview_ticket(Some("LLM-918".into()), cx);
+        this.check_releases(fetch, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        offer(cx, &view),
+        Some(UpdateOffer::Release("99.0.0".into()))
+    );
 }

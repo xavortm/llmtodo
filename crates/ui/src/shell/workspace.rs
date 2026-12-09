@@ -80,9 +80,9 @@ mod view_events;
 
 pub use bars::{StatusBarView, TitleBarView};
 pub use keys::*;
-pub use update::UpdateButton;
 #[cfg(test)]
-pub(crate) use update::{CHECK_EVERY, UPDATE_FILL};
+pub(crate) use update::{CHECK_EVERY, RELEASE_CHECK_EVERY, UPDATE_FILL};
+pub use update::{ReleaseFetch, UpdateButton, UpdateOffer, release_fetch};
 
 pub use crate::issues::list::Row;
 pub use crate::task::task_view::Detail;

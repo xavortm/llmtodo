@@ -55,6 +55,11 @@ fn main() {
         let trackers = trackers::from_env(&target.data_dir);
         let drafts = drafts::DraftStore::open(&target.data_dir);
         let update = update::UpdateWatch::from_env(&target.data_dir).filter(|_| preview.is_none());
+        // GitHub's latest release, once a day, only for the installed app.
+        // `LLMTODO_UPDATE_ANSWER` gives a preview a fixed answer instead
+        // (LLM-918).
+        let releases = update::ReleaseSource::from_env(update.is_some())
+            .map(|source| workspace::release_fetch(source, cx.http_client()));
         let update_dir = target.data_dir.clone();
         let update_cli = target.spawn.clone();
         let shared_dir = target
@@ -81,6 +86,9 @@ fn main() {
                 workspace.connect(backend, events, cx);
                 if let Some(watch) = update {
                     workspace.watch_for_updates(watch, update_dir, update_cli, cx);
+                }
+                if let Some(fetch) = releases {
+                    workspace.check_releases(fetch, cx);
                 }
                 workspace
             })
