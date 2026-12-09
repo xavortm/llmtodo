@@ -86,8 +86,13 @@ pub use agents::{
 pub use bars::{StatusBarView, TitleBarView};
 pub use keys::*;
 #[cfg(test)]
+pub(crate) use update::download;
+#[cfg(test)]
 pub(crate) use update::{CHECK_EVERY, RELEASE_CHECK_EVERY, UPDATE_FILL};
-pub use update::{ReleaseFetch, UpdateButton, UpdateOffer, release_fetch};
+pub use update::{
+    ReleaseFetch, UpdateButton, UpdateInstall, UpdateOffer, fake_installer, release_fetch,
+    release_installer,
+};
 
 pub use crate::issues::list::Row;
 pub use crate::task::task_view::Detail;

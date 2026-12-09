@@ -4609,6 +4609,7 @@ dependencies = [
  "gpui-pre-shared-string",
  "image",
  "jiff 0.2.46",
+ "libc",
  "llmtodo-api-types",
  "llmtodo-client",
  "llmtodo-core",
@@ -4622,10 +4623,12 @@ dependencies = [
  "objc2-metal 0.3.2",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tree-sitter",
+ "url",
  "uuid",
 ]
 
