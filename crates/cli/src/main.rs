@@ -649,16 +649,19 @@ fn check_stdin_once(args: &[std::ffi::OsString]) -> CliResult<()> {
     Ok(())
 }
 
+/// Whether a command never reads the repo, so it can run without git.
+fn needs_no_repo(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Server(_) | Cmd::Skill(_) | Cmd::App | Cmd::Schema)
+}
+
 async fn run(cli: Cli, out: Out) -> CliResult {
     check_stdin_once(&std::env::args_os().collect::<Vec<_>>())?;
     let cwd = std::env::current_dir()?;
-    // `server run` needs no repo and no caller, so it skips git. On a Mac
-    // without the Xcode command line tools, `/usr/bin/git` asks to install
-    // them, and the app starts its server with this command (LLM-913).
-    let detected = if matches!(
-        cli.command,
-        Cmd::Server(commands::server::ServerCmd::Run { .. })
-    ) {
+    // Commands that never use a repo skip git. On a Mac without the Xcode
+    // command line tools, `/usr/bin/git` asks to install them, and the app
+    // runs `server run`, `server stop` and the skill commands (LLM-913,
+    // LLM-916).
+    let detected = if needs_no_repo(&cli.command) {
         context::detect_without_repo(&cwd)
     } else {
         context::detect(&cwd)

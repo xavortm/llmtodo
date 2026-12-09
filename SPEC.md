@@ -237,7 +237,7 @@ Gap review additions:
 
 - **Browser protection.** A web page in the owner's browser can also reach `127.0.0.1`. The server rejects requests whose `Host` header is not `127.0.0.1` or `localhost`. It also rejects requests that carry an `Origin` header, until the web frontend exists.
 - **One server at a time.** The server holds a lock file in the data folder. It writes `server.json` next to it with the port, PID and version. Clients read `server.json` to find the port.
-- **Version check.** Every response carries the server version. When the CLI is newer than the running server, it asks the server to stop and starts its own binary. This covers the case where launchd still runs an old binary after an upgrade.
+- **Version check.** Every response carries the server version. When the CLI is newer than the running server, it asks the server to stop and starts its own binary. This covers the case where launchd still runs an old binary after an upgrade. The app does the same only when it starts the `llmtodo` inside its own bundle, and that bundle is in an `Applications` folder, so a newer app dragged into Applications replaces the old server. An app run from `target`, a dev bundle in `target/release` or a preview never stops a server.
 - **Paths.** All endpoints live under `/v1/`.
 - **Errors.** Every error returns `{"error": {"code", "message", "details"}}`. The `code` is a stable string, and the CLI maps it to an exit code.
 - **Lists.** List endpoints use cursor pagination with a `limit`. The CLI fetches all pages unless `--limit` is set.

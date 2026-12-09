@@ -73,6 +73,7 @@ fn main() {
             backend::Backend::start(backend::Target {
                 data_dir: tracker.data_dir.clone(),
                 spawn: target.spawn.clone(),
+                upgrade_old_server: target.upgrade_old_server && !tracker.read_only,
                 read_only: tracker.read_only,
                 cache: !tracker.read_only,
             })
