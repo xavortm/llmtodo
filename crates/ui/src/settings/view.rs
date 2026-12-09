@@ -190,6 +190,15 @@ fn whole_number() -> MaskPattern {
     }
 }
 
+/// The Agents section (LLM-917): the two status lines, as the workspace
+/// words them, and whether a setup run is on its way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentsInfo {
+    pub cli: SharedString,
+    pub skill: SharedString,
+    pub running: bool,
+}
+
 pub struct SettingsView {
     store: Entity<IssueStore>,
     events: ViewEvents,
@@ -204,6 +213,8 @@ pub struct SettingsView {
     /// Why changes do not reach `config.toml`, such as a read-only file.
     config_note: Option<SharedString>,
     database: Option<DatabaseInfo>,
+    /// LLM-917: the Agents section, once the app has read the status.
+    agents: Option<AgentsInfo>,
     /// LLM-567: the Background images section.
     backgrounds: Entity<crate::settings::backgrounds::BackgroundEditor>,
     _subscriptions: Vec<Subscription>,
@@ -321,6 +332,7 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             config_note: None,
             database: None,
+            agents: None,
             backgrounds,
             _subscriptions: subscriptions,
         }
@@ -353,6 +365,19 @@ impl SettingsView {
             self.database = database;
             cx.notify();
         }
+    }
+
+    /// The Agents section under the Database section, or none.
+    pub fn set_agents(&mut self, agents: Option<AgentsInfo>, cx: &mut Context<Self>) {
+        if self.agents != agents {
+            self.agents = agents;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn agents(&self) -> Option<&AgentsInfo> {
+        self.agents.as_ref()
     }
 
     #[cfg(test)]
@@ -941,12 +966,62 @@ impl Render for SettingsView {
                         )
                         .when_some(self.database.as_ref(), |el, db| {
                             el.child(render_database(db, cx))
+                        })
+                        .when_some(self.agents.clone(), |el, agents| {
+                            el.child(self.render_agents(agents, cx))
                         }),
                 ),
             );
         // The scrollbar sits over the view, beside the scroll container.
         crate::shell::scrollbar::scroll_area("settings-scrollbar", &self.scroll, view, cx)
             .size_full()
+    }
+}
+
+impl SettingsView {
+    /// The read-only Agents section: the CLI link and the skill, and a
+    /// Set up button that runs the same setup as the app menu.
+    fn render_agents(&self, agents: AgentsInfo, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let line = |id: &'static str, text: SharedString| {
+            div()
+                .id(id)
+                .test_support()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        let events = self.events.clone();
+        v_flex()
+            .id("settings-agents")
+            .test_support()
+            .mt_4()
+            .px_3()
+            .pt_4()
+            .gap_1()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(div().text_sm().child("Agents"))
+            .child(line("settings-agents-cli", agents.cli))
+            .child(line("settings-agents-skill", agents.skill))
+            .child(
+                h_flex().pt_1().child(
+                    Button::new("settings-set-up-agents")
+                        .outline()
+                        .small()
+                        .label(if agents.running {
+                            "Setting up…"
+                        } else {
+                            "Set up"
+                        })
+                        .loading(agents.running)
+                        .disabled(agents.running)
+                        .on_click(move |_, window, cx| {
+                            events.emit(ViewEvent::SetUpAgents, window, cx)
+                        }),
+                ),
+            )
+            .into_any_element()
     }
 }
 

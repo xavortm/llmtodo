@@ -26,6 +26,8 @@ pub mod widgets;
 pub mod workspace;
 
 #[cfg(test)]
+mod agents_tests;
+#[cfg(test)]
 mod app_menus_tests;
 #[cfg(test)]
 mod backdrop_tests;

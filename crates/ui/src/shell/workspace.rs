@@ -68,6 +68,7 @@ use crate::task::sections;
 use crate::task::task_view::{DetailMode, TaskView};
 use crate::task::vim_editor::{self, VimMode};
 
+mod agents;
 mod bars;
 mod commands;
 mod events;
@@ -78,6 +79,10 @@ mod try_it;
 mod update;
 mod view_events;
 
+pub use agents::{
+    AgentOps, AgentSetup, AgentStatus, SetupOutcome, SkillState, cli_line, read_status, run_setup,
+    setup_message, skill_line,
+};
 pub use bars::{StatusBarView, TitleBarView};
 pub use keys::*;
 #[cfg(test)]
@@ -364,6 +369,11 @@ pub struct Workspace {
     _external_poll: Option<gpui_kit::Task<()>>,
     /// Restart to update: set only for the owner's real app.
     update: Option<update::UpdateState>,
+    /// LLM-917: Set Up Agents. Set only when the app can set up.
+    agents: Option<agents::AgentState>,
+    /// The person closed the first-run Set up agents button. Saved as
+    /// `agent_setup_dismissed` in `config.toml`.
+    agent_setup_dismissed: bool,
     /// LLM-592: the ticket key when this app is a preview build of it.
     preview: Option<SharedString>,
     _events: Option<gpui_kit::Task<()>>,
@@ -872,6 +882,8 @@ impl Workspace {
             external: ExternalEdits::from_env(),
             _external_poll: None,
             update: None,
+            agents: None,
+            agent_setup_dismissed: false,
             preview: crate::model::preview::ticket_from_env().map(SharedString::from),
             _events: None,
             clock: Some(Self::start_clock(cx)),
@@ -1858,6 +1870,7 @@ impl Workspace {
         self.activity_strip = settings.activity_strip;
         self.backgrounds_on = settings.background_images;
         self.mascot_on = settings.mascot;
+        self.agent_setup_dismissed = settings.agent_setup_dismissed;
         crate::shell::motion::set(settings.animations, cx);
         crate::shell::simplify::set(settings.simplify_ui, cx);
         self.apply_backgrounds(&settings.background, cx);
@@ -1984,6 +1997,7 @@ impl Workspace {
             strike_done: list.strike_done,
             animations: crate::shell::motion::enabled(cx),
             simplify_ui: crate::shell::simplify::on(cx),
+            agent_setup_dismissed: self.agent_setup_dismissed,
             background: self.background.clone(),
         }
     }
@@ -2432,6 +2446,7 @@ impl Workspace {
         self.close_day_tasks_if_simplified(window, cx);
         self.apply_backgrounds(&now.background, cx);
         self.mascot_on = now.mascot;
+        self.agent_setup_dismissed = now.agent_setup_dismissed;
         self.sync_mascot(cx);
         self.open_last_view = now.open_last_view;
         self.hide_closed = now.hide_closed;
