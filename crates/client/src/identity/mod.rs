@@ -48,9 +48,24 @@ pub trait Harness: Send + Sync {
     /// `opus-5.5`.
     fn model(&self, transcript: &Path) -> Option<String>;
 
-    /// The usage and active time so far. `cache_dir` may keep state
-    /// between calls, so each call reads only what is new.
-    fn totals(&self, transcript: &Path, cache_dir: &Path) -> TranscriptTotals;
+    /// The caller's own transcript among the subagent transcripts of
+    /// `transcript`, for a subagent that names its work session `session`
+    /// while the harness gives it its parent's session `harness_session`.
+    /// None when the harness keeps no such files, or when no single file
+    /// names the session (LLM-921).
+    fn own_transcript(
+        &self,
+        _transcript: &Path,
+        _session: &str,
+        _harness_session: &str,
+    ) -> Option<PathBuf> {
+        None
+    }
+
+    /// The usage and active time so far. `own` is the caller's own
+    /// subagent transcript, from [`Harness::own_transcript`]. `cache_dir`
+    /// may keep state between calls, so each call reads only what is new.
+    fn totals(&self, transcript: &Path, own: Option<&Path>, cache_dir: &Path) -> TranscriptTotals;
 }
 
 /// Every harness with an implementation, in the order detection tries them.
@@ -75,6 +90,9 @@ pub struct Identity {
     pub harness: Option<&'static dyn Harness>,
     /// The agent's transcript, when usage should be sent.
     pub usage_transcript: Option<PathBuf>,
+    /// The caller's own subagent transcript, for a subagent with its own
+    /// session. Its model, usage and time are the caller's (LLM-921).
+    pub own_transcript: Option<PathBuf>,
 }
 
 impl Identity {
@@ -83,9 +101,10 @@ impl Identity {
     pub fn usage_source(&self, data_dir: &Path) -> Option<UsageFn> {
         let harness = self.harness?;
         let transcript = self.usage_transcript.clone()?;
+        let own = self.own_transcript.clone();
         let cache = data_dir.join("usage-cache");
         Some(std::sync::Arc::new(move || {
-            Some(harness.totals(&transcript, &cache))
+            Some(harness.totals(&transcript, own.as_deref(), &cache))
         }))
     }
 }
@@ -215,10 +234,17 @@ pub fn detect(
 
     // The transcript is named after the harness's own session ID, even when
     // LLMTODO_SESSION names the work session differently.
-    let transcript = match (reader, own_session.or(session), actor.kind) {
+    let transcript = match (reader, own_session.clone().or(session.clone()), actor.kind) {
         (Some(h), Some(s), ActorKind::Agent) => h
             .transcript(root.unwrap_or(cwd), &s)
             .or_else(|| h.transcript(cwd, &s)),
+        _ => None,
+    };
+    // A subagent shares its parent's harness session and transcript. When
+    // it names its own work session, its own subagent transcript holds its
+    // model, usage and time (LLM-921).
+    let own_transcript = match (reader, &transcript, &session, &own_session) {
+        (Some(h), Some(t), Some(s), Some(hs)) if s != hs => h.own_transcript(t, s, hs),
         _ => None,
     };
     if actor.kind == ActorKind::Agent {
@@ -226,7 +252,7 @@ pub fn detect(
             actor.model = Some(m);
         } else if actor.model.is_none() {
             actor.model = reader
-                .zip(transcript.as_deref())
+                .zip(own_transcript.as_deref().or(transcript.as_deref()))
                 .and_then(|(h, t)| h.model(t));
         }
         if actor.effort.is_none() {
@@ -257,6 +283,7 @@ pub fn detect(
         client_version: Some(VERSION.to_string()),
         usage: None,
         active_seconds: None,
+        transcript_files: None,
         actor_override,
     };
     // Usage is read later, and only for writes: see `usage_source`.
@@ -265,6 +292,7 @@ pub fn detect(
     Ok(Identity {
         context,
         harness: reader,
+        own_transcript,
         usage_transcript,
     })
 }

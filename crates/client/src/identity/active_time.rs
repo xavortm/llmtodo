@@ -7,9 +7,10 @@
 //! - A gap that ends at a prompt the owner typed. The agent was waiting.
 //! - A gap over [`IDLE_GAP_MS`]. Nothing runs that long inside one step.
 //!
-//! The lines of the main transcript and its subagent transcripts go on one
-//! timeline, so an agent that runs subagents in parallel counts that wall
-//! time once. Separate sessions report separately, and the server adds them.
+//! Each transcript file has its own time, and the server adds up the files
+//! a session counts (LLM-921), so parallel subagents add up. The whole
+//! transcript's time, its main file and subagent files on one timeline,
+//! still goes along for older servers and for marks from before LLM-921.
 
 use serde_json::Value;
 

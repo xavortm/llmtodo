@@ -1,9 +1,11 @@
 //! Token usage: attribution on write, totals and prices.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::store::backend::Conn;
-use llmtodo_api_types::{ModelPrice, TokenUsage, UsageSummary};
+use llmtodo_api_types::{
+    ModelPrice, TokenUsage, TranscriptFileTotals, TranscriptFiles, UsageSummary,
+};
 
 use crate::error::ApiResult;
 use crate::state::Ctx;
@@ -67,32 +69,229 @@ fn to_usage(r: &Row) -> TokenUsage {
     }
 }
 
-/// Adds what is new in the caller's cumulative usage to `issue_id`'s work
-/// session, and marks it as seen.
 /// True when the caller reported token usage or active time, so
-/// [`attribute`] or [`attribute_time`] has something to record.
+/// [`attribute_all`] has something to record.
 pub fn reported(ctx: &Ctx) -> bool {
-    ctx.client.transcript_path.is_some()
-        && (ctx.client.usage.is_some() || ctx.client.active_seconds.is_some())
+    ctx.client.transcript_files.is_some()
+        || (ctx.client.transcript_path.is_some()
+            && (ctx.client.usage.is_some() || ctx.client.active_seconds.is_some()))
 }
 
-pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str) -> ApiResult<()> {
-    let (Some(cumulative), Some(transcript)) = (&ctx.client.usage, &ctx.client.transcript_path)
-    else {
-        return Ok(());
-    };
+/// Where the seen marks of one kind of report live.
+#[derive(Clone, Copy)]
+enum Marks {
+    /// One mark for a main transcript and its subagent files together, as
+    /// clients before LLM-921 report.
+    Whole,
+    /// One mark for each transcript file (LLM-921).
+    File,
+}
+
+impl Marks {
+    fn usage_table(self) -> (&'static str, &'static str) {
+        match self {
+            Marks::Whole => ("transcript_usage_seen", "transcript"),
+            Marks::File => ("transcript_file_usage_seen", "path"),
+        }
+    }
+}
+
+/// Gives what is new in the caller's transcripts to `issue_id`'s work
+/// session, and marks it as seen. Run it after the work session row exists.
+///
+/// A current client reports each transcript file on its own (LLM-921). A
+/// subagent with its own session counts only its own file. The main agent
+/// counts the main transcript and each subagent file that no other session
+/// reports as its own. Each file keeps its own marks, so parallel agents
+/// never take each other's new time and tokens, and their time adds up.
+pub async fn attribute_all(
+    conn: &mut Conn,
+    ctx: &Ctx,
+    session: &str,
+    issue_id: &str,
+) -> ApiResult<()> {
     let ws_id: String =
         backend::query_scalar("SELECT id FROM work_sessions WHERE session_id = ? AND issue_id = ?")
             .bind(session)
             .bind(issue_id)
             .fetch_one(&mut *conn)
             .await?;
-    for (model, now) in cumulative {
-        let seen: Option<Row> = backend::query_as("SELECT model, requests, input, output, cache_write_5m, cache_write_1h, cache_read FROM transcript_usage_seen WHERE transcript = ? AND model = ?")
-            .bind(transcript)
-            .bind(model)
+    let c = &ctx.client;
+    let Some(report) = &c.transcript_files else {
+        // A client from before LLM-921: one mark for the whole transcript.
+        if let Some(t) = &c.transcript_path {
+            attribute_whole(conn, &ws_id, t, c.usage.as_ref(), c.active_seconds).await?;
+        }
+        return Ok(());
+    };
+    if has_whole_marks(conn, &report.main).await? {
+        // The first report per file of a transcript that has marks from
+        // before LLM-921. What is new since those marks counts the old way,
+        // once, so nothing counts twice and nothing is lost. Then each file
+        // starts from what it holds now.
+        attribute_whole(
+            conn,
+            &ws_id,
+            &report.main,
+            c.usage.as_ref(),
+            c.active_seconds,
+        )
+        .await?;
+        let mut main_listed = false;
+        for f in &report.files {
+            main_listed |= f.path == report.main;
+            mark_file(conn, &f.path, &f.usage, f.active_seconds).await?;
+        }
+        if !main_listed {
+            mark_file(conn, &report.main, &BTreeMap::new(), 0).await?;
+        }
+    } else {
+        let others = owned_by_others(conn, report, session).await?;
+        let counted = report.files.iter().filter(|f| match &report.own {
+            Some(own) => &f.path == own,
+            None => f.path == report.main || !others.contains(&f.path),
+        });
+        for f in counted {
+            attribute_file(conn, &ws_id, f).await?;
+        }
+    }
+    if let Some(own) = &report.own {
+        backend::query(
+            "INSERT INTO transcript_file_seen (path, active_seconds, owner_session) VALUES (?, 0, ?)
+             ON CONFLICT (path) DO UPDATE SET owner_session = excluded.owner_session",
+        )
+        .bind(own)
+        .bind(session)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// True when `main` has marks from before LLM-921 and no marks per file
+/// yet. Every report per file marks the main transcript, so this holds only
+/// until the first one.
+async fn has_whole_marks(conn: &mut Conn, main: &str) -> ApiResult<bool> {
+    Ok(backend::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM transcript_file_seen WHERE path = ?)
+           AND (EXISTS (SELECT 1 FROM transcript_time_seen WHERE transcript = ?)
+             OR EXISTS (SELECT 1 FROM transcript_usage_seen WHERE transcript = ?))",
+    )
+    .bind(main)
+    .bind(main)
+    .bind(main)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// The subagent files of `report` that another session reports as its own.
+async fn owned_by_others(
+    conn: &mut Conn,
+    report: &TranscriptFiles,
+    session: &str,
+) -> ApiResult<HashSet<String>> {
+    let paths: Vec<&str> = report
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .filter(|p| *p != report.main)
+        .collect();
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<String> = backend::query_scalar(
+        "SELECT path FROM transcript_file_seen
+         WHERE path IN (SELECT value FROM json_each(?)) AND owner_session IS NOT NULL AND owner_session <> ?",
+    )
+    .bind(serde_json::to_string(&paths)?)
+    .bind(session)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Counts what is new in one file for the work session `ws_id`.
+async fn attribute_file(conn: &mut Conn, ws_id: &str, f: &TranscriptFileTotals) -> ApiResult<()> {
+    let seen: Option<i64> =
+        backend::query_scalar("SELECT active_seconds FROM transcript_file_seen WHERE path = ?")
+            .bind(&f.path)
             .fetch_optional(&mut *conn)
             .await?;
+    // A lower total adds nothing: never invent time.
+    let delta = f
+        .active_seconds
+        .saturating_sub(seen.unwrap_or(0).max(0) as u64);
+    add_time(conn, ws_id, delta).await?;
+    add_usage(conn, Marks::File, ws_id, &f.path, &f.usage).await?;
+    mark_file_time(conn, &f.path, f.active_seconds).await
+}
+
+/// Sets one file's marks to what it holds now, and counts nothing.
+async fn mark_file(
+    conn: &mut Conn,
+    path: &str,
+    usage: &BTreeMap<String, TokenUsage>,
+    active_seconds: u64,
+) -> ApiResult<()> {
+    mark_file_time(conn, path, active_seconds).await?;
+    for (model, now) in usage {
+        if now.is_plausible() && now.requests <= MAX_REQUESTS {
+            set_usage_mark(conn, Marks::File, path, model, now).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn mark_file_time(conn: &mut Conn, path: &str, active_seconds: u64) -> ApiResult<()> {
+    backend::query(
+        "INSERT INTO transcript_file_seen (path, active_seconds) VALUES (?, ?)
+         ON CONFLICT (path) DO UPDATE SET active_seconds = excluded.active_seconds",
+    )
+    .bind(path)
+    .bind(active_seconds as i64)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Counts what is new in a whole transcript, as before LLM-921: one mark
+/// for a main transcript and its subagent files together.
+async fn attribute_whole(
+    conn: &mut Conn,
+    ws_id: &str,
+    transcript: &str,
+    usage: Option<&BTreeMap<String, TokenUsage>>,
+    active_seconds: Option<u64>,
+) -> ApiResult<()> {
+    // Time first: a transcript that reported usage before time tracking
+    // existed starts from the time it reports now.
+    if let Some(now) = active_seconds {
+        attribute_whole_time(conn, ws_id, transcript, now).await?;
+    }
+    if let Some(usage) = usage {
+        add_usage(conn, Marks::Whole, ws_id, transcript, usage).await?;
+    }
+    Ok(())
+}
+
+/// Adds what is new in `cumulative` to the work session `ws_id`, and marks
+/// it as seen under `key`.
+async fn add_usage(
+    conn: &mut Conn,
+    marks: Marks,
+    ws_id: &str,
+    key: &str,
+    cumulative: &BTreeMap<String, TokenUsage>,
+) -> ApiResult<()> {
+    let (table, col) = marks.usage_table();
+    for (model, now) in cumulative {
+        let seen: Option<Row> = backend::query_as(crate::sql!(
+            "SELECT model, requests, input, output, cache_write_5m, cache_write_1h, cache_read FROM {table} WHERE {col} = ? AND model = ?"
+        ))
+        .bind(key)
+        .bind(model)
+        .fetch_optional(&mut *conn)
+        .await?;
         // Counts that went down mean a new transcript under the same path:
         // start over from it.
         let delta = match &seen {
@@ -105,7 +304,7 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
         // on the whole transcript: a delta can add tokens to a request that
         // an earlier report already counted.
         if !(now.is_plausible() && now.requests <= MAX_REQUESTS) {
-            tracing::warn!(%transcript, %model, ?now, "ignored implausible token usage");
+            tracing::warn!(%key, %model, ?now, "ignored implausible token usage");
             continue;
         }
         if !delta.is_zero() {
@@ -114,7 +313,7 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
                  ON CONFLICT (work_session_id, model) DO UPDATE SET requests = work_session_usage.requests + excluded.requests, input = work_session_usage.input + excluded.input, output = work_session_usage.output + excluded.output,
                  cache_write_5m = work_session_usage.cache_write_5m + excluded.cache_write_5m, cache_write_1h = work_session_usage.cache_write_1h + excluded.cache_write_1h, cache_read = work_session_usage.cache_read + excluded.cache_read",
             )
-            .bind(&ws_id)
+            .bind(ws_id)
             .bind(model)
             .bind(delta.requests as i64)
             .bind(delta.input as i64)
@@ -125,39 +324,57 @@ pub async fn attribute(conn: &mut Conn, ctx: &Ctx, session: &str, issue_id: &str
             .execute(&mut *conn)
             .await?;
         }
-        backend::query(
-            "INSERT INTO transcript_usage_seen (transcript, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (transcript, model) DO UPDATE SET requests = excluded.requests, input = excluded.input, output = excluded.output,
-             cache_write_5m = excluded.cache_write_5m, cache_write_1h = excluded.cache_write_1h, cache_read = excluded.cache_read",
-        )
-        .bind(transcript)
-        .bind(model)
-        .bind(now.requests as i64)
-        .bind(now.input as i64)
-        .bind(now.output as i64)
-        .bind(now.cache_write_5m as i64)
-        .bind(now.cache_write_1h as i64)
-        .bind(now.cache_read as i64)
-        .execute(&mut *conn)
-        .await?;
+        set_usage_mark(conn, marks, key, model, now).await?;
     }
     Ok(())
 }
 
-/// Adds what is new in the caller's cumulative active time to `issue_id`'s
-/// work session. A transcript that already reported usage before time
-/// tracking existed starts from what it reports now, so past work gets no
-/// invented time. Run it before [`attribute`], which records that usage.
-pub async fn attribute_time(
+async fn set_usage_mark(
     conn: &mut Conn,
-    ctx: &Ctx,
-    session: &str,
-    issue_id: &str,
+    marks: Marks,
+    key: &str,
+    model: &str,
+    now: &TokenUsage,
 ) -> ApiResult<()> {
-    let (Some(now), Some(transcript)) = (ctx.client.active_seconds, &ctx.client.transcript_path)
-    else {
-        return Ok(());
-    };
+    let (table, col) = marks.usage_table();
+    backend::query(crate::sql!(
+        "INSERT INTO {table} ({col}, model, requests, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT ({col}, model) DO UPDATE SET requests = excluded.requests, input = excluded.input, output = excluded.output,
+         cache_write_5m = excluded.cache_write_5m, cache_write_1h = excluded.cache_write_1h, cache_read = excluded.cache_read"
+    ))
+    .bind(key)
+    .bind(model)
+    .bind(now.requests as i64)
+    .bind(now.input as i64)
+    .bind(now.output as i64)
+    .bind(now.cache_write_5m as i64)
+    .bind(now.cache_write_1h as i64)
+    .bind(now.cache_read as i64)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn add_time(conn: &mut Conn, ws_id: &str, delta: u64) -> ApiResult<()> {
+    if delta > 0 {
+        backend::query("UPDATE work_sessions SET active_seconds = active_seconds + ? WHERE id = ?")
+            .bind(delta as i64)
+            .bind(ws_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Adds what is new in a whole transcript's active time. A transcript that
+/// already reported usage before time tracking existed starts from what it
+/// reports now, so past work gets no invented time.
+async fn attribute_whole_time(
+    conn: &mut Conn,
+    ws_id: &str,
+    transcript: &str,
+    now: u64,
+) -> ApiResult<()> {
     let seen: Option<i64> = backend::query_scalar(
         "SELECT active_seconds FROM transcript_time_seen WHERE transcript = ?",
     )
@@ -177,16 +394,7 @@ pub async fn attribute_time(
             if older { 0 } else { now }
         }
     };
-    if delta > 0 {
-        backend::query(
-            "UPDATE work_sessions SET active_seconds = active_seconds + ? WHERE session_id = ? AND issue_id = ?",
-        )
-        .bind(delta as i64)
-        .bind(session)
-        .bind(issue_id)
-        .execute(&mut *conn)
-        .await?;
-    }
+    add_time(conn, ws_id, delta).await?;
     backend::query(
         "INSERT INTO transcript_time_seen (transcript, active_seconds) VALUES (?, ?)
          ON CONFLICT (transcript) DO UPDATE SET active_seconds = excluded.active_seconds",

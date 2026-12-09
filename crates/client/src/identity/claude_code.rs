@@ -44,12 +44,139 @@ impl Harness for ClaudeCode {
         model_from_transcript(transcript).map(|m| short_model(&m))
     }
 
-    fn totals(&self, transcript: &Path, cache_dir: &Path) -> TranscriptTotals {
+    fn own_transcript(
+        &self,
+        transcript: &Path,
+        session: &str,
+        harness_session: &str,
+    ) -> Option<PathBuf> {
+        own_subagent_transcript(transcript, session, harness_session)
+    }
+
+    fn totals(&self, transcript: &Path, own: Option<&Path>, cache_dir: &Path) -> TranscriptTotals {
         let (usage, active_seconds) = cached_transcript_totals(transcript, cache_dir);
         TranscriptTotals {
             usage,
             active_seconds,
+            files: Some(file_totals(transcript, own, cache_dir)),
         }
+    }
+}
+
+/// How much of the start of each subagent transcript
+/// [`own_subagent_transcript`] reads. The brief is the first line, and a
+/// subagent sets its session in one of its first commands.
+const OWN_HEAD_BYTES: u64 = 256 * 1024;
+
+/// The subagent transcript of the subagent whose `LLMTODO_SESSION` is
+/// `session`. Claude Code gives a subagent its parent's session ID and no
+/// ID of its own in the environment, so the file is found by its text:
+///
+/// 1. the one file whose agent ran `LLMTODO_SESSION=<session>` in its first
+///    commands, else
+/// 2. the one file whose brief, its first line, sets
+///    `LLMTODO_SESSION=<session>`, else
+/// 3. the one file whose brief names the session.
+///
+/// `$CLAUDE_CODE_SESSION_ID-x` in the text stands for
+/// `<harness_session>-x`, as the guide tells parents to write the brief.
+/// None when no file, or more than one, matches: then the caller counts as
+/// the main agent, as before LLM-921.
+fn own_subagent_transcript(
+    transcript: &Path,
+    session: &str,
+    harness_session: &str,
+) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut needles = vec![session.to_string()];
+    if let Some(rest) = session.strip_prefix(harness_session) {
+        needles.push(format!("$CLAUDE_CODE_SESSION_ID{rest}"));
+        needles.push(format!("${{CLAUDE_CODE_SESSION_ID}}{rest}"));
+    }
+    let assigns: Vec<String> = needles
+        .iter()
+        .map(|n| format!("LLMTODO_SESSION={n}"))
+        .collect();
+    let mut ran = Vec::new();
+    let mut set_in_brief = Vec::new();
+    let mut named_in_brief = Vec::new();
+    for f in transcript_files(transcript).into_iter().skip(1) {
+        let Ok(file) = std::fs::File::open(&f) else {
+            continue;
+        };
+        let mut head = Vec::new();
+        if file.take(OWN_HEAD_BYTES).read_to_end(&mut head).is_err() {
+            continue;
+        }
+        let head = String::from_utf8_lossy(&head);
+        let brief = head.split('\n').next().unwrap_or("");
+        if assigns.iter().any(|a| names(brief, a)) {
+            set_in_brief.push(f.clone());
+        }
+        if needles.iter().any(|n| names(brief, n)) {
+            named_in_brief.push(f.clone());
+        }
+        if head
+            .split('\n')
+            .any(|l| l.contains("\"type\":\"assistant\"") && assigns.iter().any(|a| names(l, a)))
+        {
+            ran.push(f);
+        }
+    }
+    [ran, set_in_brief, named_in_brief]
+        .into_iter()
+        .find(|found| !found.is_empty())
+        .filter(|found| found.len() == 1)
+        .and_then(|mut found| found.pop())
+}
+
+/// True when `text` holds `needle` as a whole session name: no name
+/// character follows it, so `s-build9` does not match `s-build92`.
+fn names(text: &str, needle: &str) -> bool {
+    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + needle.len()..].chars().next();
+        // A needle that starts with a name character must not continue one.
+        let starts_name = needle.chars().next().is_some_and(name_char);
+        !after.is_some_and(name_char) && !(starts_name && before.is_some_and(name_char))
+    })
+}
+
+/// The usage and active time of each file of a transcript, on its own,
+/// with the main transcript first. Files with nothing in them are left out,
+/// except the main transcript. Each file keeps its own cache in
+/// `cache_dir/files/<session>/`.
+fn file_totals(
+    transcript: &Path,
+    own: Option<&Path>,
+    cache_dir: &Path,
+) -> llmtodo_api_types::TranscriptFiles {
+    let family = transcript
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "transcript".into());
+    let dir = cache_dir.join("files").join(family);
+    let mut files = Vec::new();
+    for (i, f) in transcript_files(transcript).into_iter().enumerate() {
+        let name = f
+            .file_stem()
+            .map(|s| format!("{}.json", s.to_string_lossy()))
+            .unwrap_or_else(|| "transcript.json".into());
+        let (usage, active_seconds) = cached_totals(std::slice::from_ref(&f), &dir.join(name));
+        if i > 0 && usage.is_empty() && active_seconds == 0 {
+            continue;
+        }
+        files.push(llmtodo_api_types::TranscriptFileTotals {
+            path: f.display().to_string(),
+            usage,
+            active_seconds,
+        });
+    }
+    llmtodo_api_types::TranscriptFiles {
+        main: transcript.display().to_string(),
+        own: own.map(|p| p.display().to_string()),
+        files,
     }
 }
 
@@ -305,21 +432,26 @@ fn cached_transcript_usage(path: &Path, cache_dir: &Path) -> UsageMap {
     cached_transcript_totals(path, cache_dir).0
 }
 
-/// The usage by model and the active seconds of a transcript. The state is
-/// kept as [`cached_transcript_usage`] describes.
+/// The usage by model and the active seconds of a transcript and its
+/// subagent transcripts together, on one timeline. The state is kept as
+/// [`cached_transcript_usage`] describes.
 fn cached_transcript_totals(path: &Path, cache_dir: &Path) -> (UsageMap, u64) {
-    use std::io::{Read, Seek, SeekFrom};
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().replace(".jsonl", ".json"))
         .unwrap_or_else(|| "transcript.json".into());
-    let cache_path = cache_dir.join(name);
-    let mut cache: UsageCache = std::fs::read(&cache_path)
+    cached_totals(&transcript_files(path), &cache_dir.join(name))
+}
+
+/// The usage by model and the active seconds of `files` together, with
+/// the state kept in `cache_path`.
+fn cached_totals(files: &[PathBuf], cache_path: &Path) -> (UsageMap, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut cache: UsageCache = std::fs::read(cache_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(|c: &UsageCache| c.format == USAGE_CACHE_FORMAT)
         .unwrap_or_default();
-    let files = transcript_files(path);
     let shrunk = files.iter().any(|f| {
         let len = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
         cache
@@ -332,7 +464,7 @@ fn cached_transcript_totals(path: &Path, cache_dir: &Path) -> (UsageMap, u64) {
     }
     cache.format = USAGE_CACHE_FORMAT;
     let mut changed = shrunk;
-    for f in &files {
+    for f in files {
         let key = f.display().to_string();
         let from = cache.offsets.get(&key).copied().unwrap_or(0);
         let Ok(mut file) = std::fs::File::open(f) else {
@@ -362,13 +494,17 @@ fn cached_transcript_totals(path: &Path, cache_dir: &Path) -> (UsageMap, u64) {
     if changed {
         cache.settle();
     }
-    if changed && std::fs::create_dir_all(cache_dir).is_ok() {
+    if changed
+        && cache_path
+            .parent()
+            .is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+    {
         // Write to a temp file, then rename, so a parallel call never reads
         // half a file.
         let tmp = cache_path.with_extension(format!("json.{}.tmp", std::process::id()));
         if let Ok(bytes) = serde_json::to_vec(&cache)
             && std::fs::write(&tmp, bytes).is_ok()
-            && std::fs::rename(&tmp, &cache_path).is_err()
+            && std::fs::rename(&tmp, cache_path).is_err()
         {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -453,6 +589,107 @@ mod tests {
         );
         assert!(state.marks.len() < 200, "{}", state.marks.len());
         assert!(state.settled_ms > 0);
+    }
+
+    /// LLM-921: a session name matches only as a whole name.
+    #[test]
+    fn names_match_whole_session_names() {
+        assert!(names("LLMTODO_SESSION=s-a.", "s-a"));
+        assert!(names("\"s-a\"", "s-a"));
+        assert!(names("x=s-a\\n", "s-a"));
+        assert!(!names("LLMTODO_SESSION=s-a2", "s-a"));
+        assert!(!names("xs-a", "s-a"));
+        assert!(names(
+            "$CLAUDE_CODE_SESSION_ID-a and",
+            "$CLAUDE_CODE_SESSION_ID-a"
+        ));
+    }
+
+    /// LLM-921: a subagent's own transcript is the one file whose agent ran
+    /// the export of its session, else the one file whose brief names it.
+    /// No file, or two, give None.
+    #[test]
+    fn own_subagent_transcript_is_found_by_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("S.jsonl");
+        append(&main, "{\"type\":\"user\"}\n");
+        let subs = dir.path().join("S/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        let brief = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({ "type": "user", "message": { "content": text } })
+            )
+        };
+        let ran = |cmd: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({ "type": "assistant", "message": { "content": [
+                    { "type": "tool_use", "input": { "command": cmd } }
+                ] } })
+            )
+        };
+        let a = subs.join("agent-a.jsonl");
+        let b = subs.join("agent-b.jsonl");
+        let c = subs.join("agent-c.jsonl");
+        // a's brief uses the guide's form; b's names a's session in passing.
+        append(&a, &brief("Use LLMTODO_SESSION=$CLAUDE_CODE_SESSION_ID-a."));
+        append(&b, &brief("Agent S-a works beside you. You are S-b."));
+        append(&c, &brief("Read the code."));
+        let own = |session: &str| own_subagent_transcript(&main, session, "S");
+        assert_eq!(own("S-a"), Some(a.clone()));
+        assert_eq!(own("S-b"), Some(b.clone()));
+        assert_eq!(own("S-x"), None);
+        // b's agent runs the export of b's session: that settles b.
+        append(&a, &brief("Also tell S-b hello."));
+        append(
+            &b,
+            &ran("export LLMTODO_SESSION=S-b && llmtodo issue view ABC-1"),
+        );
+        assert_eq!(own("S-b"), Some(b.clone()));
+        // Two briefs name c's session, and no agent ran its export.
+        std::fs::write(&c, brief("You are S-c.")).unwrap();
+        std::fs::write(subs.join("agent-e.jsonl"), brief("S-c and you share it.")).unwrap();
+        assert_eq!(own("S-c"), None);
+        // A session with no subagent files.
+        let lone = dir.path().join("L.jsonl");
+        append(&lone, "{}\n");
+        assert_eq!(own_subagent_transcript(&lone, "L-a", "L"), None);
+    }
+
+    /// LLM-921: each file reports on its own, the main transcript first,
+    /// and a file with nothing in it is left out.
+    #[test]
+    fn file_totals_report_each_file_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let main = dir.path().join("S.jsonl");
+        let subs = dir.path().join("S/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        append(&main, &usage_line("m1", "claude-opus-5-5", 10, 1));
+        append(
+            &subs.join("agent-a.jsonl"),
+            &usage_line("a1", "claude-sonnet-5-5", 20, 2),
+        );
+        append(&subs.join("agent-b.jsonl"), "{\"type\":\"progress\"}\n");
+        let own = subs.join("agent-a.jsonl");
+        let r = file_totals(&main, Some(&own), &cache);
+        assert_eq!(r.main, main.display().to_string());
+        assert_eq!(r.own, Some(own.display().to_string()));
+        let paths: Vec<&str> = r.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [main.display().to_string(), own.display().to_string()]
+        );
+        assert_eq!(r.files[0].usage["claude-opus-5-5"].input, 10);
+        assert_eq!(r.files[1].usage["claude-sonnet-5-5"].input, 20);
+        // The whole transcript's cache is a separate file, as before.
+        assert_eq!(
+            cached_transcript_usage(&main, &cache).len(),
+            2,
+            "both models together"
+        );
+        assert!(cache.join("files/S/agent-a.json").is_file());
     }
 
     #[test]

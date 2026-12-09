@@ -232,9 +232,13 @@ pub type UsageFn = std::sync::Arc<dyn Fn() -> Option<TranscriptTotals> + Send + 
 
 /// What a transcript has used so far.
 pub struct TranscriptTotals {
+    /// Usage of the main transcript and its subagent transcripts together.
     pub usage: std::collections::BTreeMap<String, TokenUsage>,
-    /// Active working time, in seconds.
+    /// Active working time, in seconds, of all those files on one timeline.
     pub active_seconds: u64,
+    /// The same for each file on its own, which the server counts instead
+    /// (LLM-921).
+    pub files: Option<llmtodo_api_types::TranscriptFiles>,
 }
 
 #[derive(Clone)]
@@ -309,6 +313,7 @@ impl Client {
             if let Some(t) = usage() {
                 c.usage = Some(t.usage).filter(|u| !u.is_empty());
                 c.active_seconds = Some(t.active_seconds).filter(|s| *s > 0);
+                c.transcript_files = t.files;
             }
             encode_context(&c)
         })

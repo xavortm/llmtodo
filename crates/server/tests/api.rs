@@ -4721,6 +4721,250 @@ async fn time_tracking_invents_nothing_for_past_work() {
     t.stop().await;
 }
 
+const MAIN: &str = "/tmp/llm921/S.jsonl";
+const SUB_A: &str = "/tmp/llm921/S/subagents/agent-a.jsonl";
+const SUB_B: &str = "/tmp/llm921/S/subagents/agent-b.jsonl";
+const SUB_C: &str = "/tmp/llm921/S/subagents/agent-c.jsonl";
+
+/// Cumulative totals of one transcript file: `requests` requests of 100
+/// input tokens each, and `seconds` of active time.
+fn file(path: &str, requests: u64, seconds: u64) -> TranscriptFileTotals {
+    TranscriptFileTotals {
+        path: path.into(),
+        usage: [(
+            "claude-opus-5-5".to_string(),
+            TokenUsage {
+                requests,
+                input: 100 * requests,
+                ..TokenUsage::default()
+            },
+        )]
+        .into(),
+        active_seconds: seconds,
+    }
+}
+
+/// A caller in transcript `S` that reports each file on its own (LLM-921).
+/// `own` is its own subagent file; None is the main agent. The whole
+/// transcript's totals go along as an older server reads them: the sum of
+/// the usage, and `whole_seconds` of time on one timeline.
+fn per_file(
+    session: &str,
+    own: Option<&str>,
+    files: &[TranscriptFileTotals],
+    whole_seconds: u64,
+) -> Who {
+    let mut w = agent(session);
+    w.0.transcript_path = Some(MAIN.into());
+    let mut whole = TokenUsage::default();
+    for f in files {
+        whole.add(&f.usage["claude-opus-5-5"]);
+    }
+    w.0.usage = Some([("claude-opus-5-5".to_string(), whole)].into());
+    w.0.active_seconds = Some(whole_seconds);
+    w.0.transcript_files = Some(TranscriptFiles {
+        main: MAIN.into(),
+        own: own.map(str::to_string),
+        files: files.to_vec(),
+    });
+    w
+}
+
+/// The active seconds and the requests of one issue.
+async fn time_and_requests(t: &T, key: &str) -> (u64, u64) {
+    let v = t
+        .ok(&owner(), "GET", &format!("/v1/issues/{key}"), Value::Null)
+        .await;
+    (
+        v["active_seconds"].as_u64().unwrap_or(0),
+        v["usage"]["requests"].as_u64().unwrap_or(0),
+    )
+}
+
+/// LLM-921: two subagents share their parent's transcript and work in
+/// parallel on two tickets. Each ticket gets its own subagent's time and
+/// tokens, whatever the order of the writes. The parent keeps its own
+/// transcript and a subagent file that no session reports as its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_subagents_each_get_their_own_time_and_tokens() {
+    let t = T::new().await;
+    let a = t.issue("Subagent a's ticket", json!({})).await;
+    let b = t.issue("Subagent b's ticket", json!({})).await;
+    let p = t.issue("The parent's ticket", json!({})).await;
+    let patch = |n: &str| json!({ "priority": if n == "1" { "low" } else { "high" } });
+    let url = |k: &str| format!("/v1/issues/{k}");
+
+    // Both subagents ran 10 minutes at once; a writes first.
+    let all = |ra, rb| {
+        vec![
+            file(MAIN, 2, 60),
+            file(SUB_A, ra, 60 * ra),
+            file(SUB_B, rb, 60 * rb),
+            file(SUB_C, 3, 120),
+        ]
+    };
+    t.ok(
+        &per_file("S-a", Some(SUB_A), &all(10, 10), 660),
+        "PATCH",
+        &url(&a),
+        patch("1"),
+    )
+    .await;
+    t.ok(
+        &per_file("S-b", Some(SUB_B), &all(10, 10), 660),
+        "PATCH",
+        &url(&b),
+        patch("1"),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &a).await, (600, 10));
+    assert_eq!(time_and_requests(&t, &b).await, (600, 10));
+
+    // b goes on for a minute; a writes again and takes none of it.
+    t.ok(
+        &per_file("S-a", Some(SUB_A), &all(10, 11), 720),
+        "PATCH",
+        &url(&a),
+        patch("2"),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &a).await, (600, 10));
+    t.ok(
+        &per_file("S-b", Some(SUB_B), &all(10, 11), 720),
+        "PATCH",
+        &url(&b),
+        patch("2"),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &b).await, (660, 11));
+
+    // The parent counts its own file and c's, which no session claims,
+    // but not a's or b's.
+    t.ok(
+        &per_file("S", None, &all(10, 11), 720),
+        "PATCH",
+        &url(&p),
+        patch("1"),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &p).await, (60 + 120, 2 + 3));
+
+    // A subagent that writes after the parent counted its file keeps only
+    // what is new from then on: nothing counts twice.
+    let v = t.ok(&owner(), "GET", "/v1/usage", Value::Null).await;
+    assert_eq!(v["total"]["requests"], 2 + 10 + 11 + 3, "{v}");
+    assert_eq!(v["total_active_seconds"], 60 + 600 + 660 + 120, "{v}");
+    t.stop().await;
+}
+
+/// LLM-921: a session with no subagents counts as before. Each write adds
+/// what is new in its one transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_session_counts_per_file_as_before() {
+    let t = T::new().await;
+    let a = t.issue("A", json!({})).await;
+    let b = t.issue("B", json!({})).await;
+    let url = |k: &str| format!("/v1/issues/{k}");
+    t.ok(
+        &per_file("S", None, &[file(MAIN, 3, 100)], 100),
+        "PATCH",
+        &url(&a),
+        json!({ "priority": "low" }),
+    )
+    .await;
+    t.ok(
+        &per_file("S", None, &[file(MAIN, 5, 130)], 130),
+        "PATCH",
+        &url(&b),
+        json!({ "priority": "low" }),
+    )
+    .await;
+    t.ok(
+        &per_file("S", None, &[file(MAIN, 6, 150)], 150),
+        "PATCH",
+        &url(&a),
+        json!({ "priority": "high" }),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &a).await, (120, 4));
+    assert_eq!(time_and_requests(&t, &b).await, (30, 2));
+    t.stop().await;
+}
+
+/// LLM-921: a transcript with marks from before the upgrade, one for the
+/// main file and its subagent files together. Its first report per file
+/// counts what is new since those marks, once, and then each file counts
+/// on its own. No past work moves, and nothing counts twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_write_after_the_upgrade_counts_nothing_twice() {
+    let t = T::new().await;
+    let old = t.issue("Before the upgrade", json!({})).await;
+    let a = t.issue("Subagent a after", json!({})).await;
+    let b = t.issue("Subagent b after", json!({})).await;
+    let url = |k: &str| format!("/v1/issues/{k}");
+
+    // An older client: one report for the whole transcript.
+    let mut w = agent("S-a");
+    w.0.transcript_path = Some(MAIN.into());
+    w.0.usage = Some(
+        [(
+            "claude-opus-5-5".to_string(),
+            TokenUsage {
+                requests: 12,
+                input: 1_200,
+                ..TokenUsage::default()
+            },
+        )]
+        .into(),
+    );
+    w.0.active_seconds = Some(500);
+    t.ok(&w, "PATCH", &url(&old), json!({ "priority": "low" }))
+        .await;
+    assert_eq!(time_and_requests(&t, &old).await, (500, 12));
+
+    // After the upgrade, subagent b writes first. What is new in the whole
+    // transcript since the old mark goes to b, once, as before the upgrade.
+    let files = |ra, rb| {
+        vec![
+            file(MAIN, 2, 60),
+            file(SUB_A, ra, 60 * ra),
+            file(SUB_B, rb, 60 * rb),
+        ]
+    };
+    t.ok(
+        &per_file("S-b", Some(SUB_B), &files(6, 6), 560),
+        "PATCH",
+        &url(&b),
+        json!({ "priority": "low" }),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &b).await, (60, 2));
+    // From then on each file counts on its own.
+    t.ok(
+        &per_file("S-a", Some(SUB_A), &files(8, 7), 680),
+        "PATCH",
+        &url(&a),
+        json!({ "priority": "low" }),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &a).await, (120, 2));
+    t.ok(
+        &per_file("S-b", Some(SUB_B), &files(8, 7), 680),
+        "PATCH",
+        &url(&b),
+        json!({ "priority": "high" }),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &b).await, (120, 3));
+    // The ticket from before the upgrade keeps what it had.
+    assert_eq!(time_and_requests(&t, &old).await, (500, 12));
+
+    // Every request counts exactly once.
+    let v = t.ok(&owner(), "GET", "/v1/usage", Value::Null).await;
+    assert_eq!(v["total"]["requests"], 2 + 8 + 7, "{v}");
+    t.stop().await;
+}
+
 /// An issue from the API, as the shared filter reads it.
 struct Subject(Issue);
 

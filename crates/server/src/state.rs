@@ -796,8 +796,7 @@ impl<'a> Write<'a> {
             if store::usage::reported(self.ctx) || !pg {
                 touch.execute(&mut self.tx).await?;
                 let first = &touched[0];
-                store::usage::attribute_time(&mut self.tx, self.ctx, &session, first).await?;
-                store::usage::attribute(&mut self.tx, self.ctx, &session, first).await?;
+                store::usage::attribute_all(&mut self.tx, self.ctx, &session, first).await?;
             } else {
                 parts.push(touch);
             }
