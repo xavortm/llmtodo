@@ -55,6 +55,11 @@ async fn a_server_backs_up_and_migrates_a_database_one_migration_behind() {
             .await
             .unwrap();
     }
+    // Any other copy refuses a database that lacks a table.
+    let err = llmtodo_server::db::backup(&pool, dir.path(), "daily")
+        .await
+        .expect_err("a daily backup of a database that lacks a table fails");
+    assert!(err.to_string().contains("is missing"), "{err}");
     backend::query("DELETE FROM _sqlx_migrations WHERE version = ?")
         .bind(NEWEST)
         .execute(&pool)

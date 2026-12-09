@@ -30,8 +30,9 @@ const TABLES: &[Table] = &[
     t("statuses", "id", &[]),
     // Groups first, so each label goes in with its group. A label written
     // without its group would clash with a same-named label of another group
-    // in `labels_name`. Groups never sit inside a group.
-    t("labels", "group_id IS NOT NULL, id", &[]),
+    // in `labels_name`. A Linear import can nest groups, so a label whose
+    // group is not in yet still gets it in the second pass.
+    t("labels", "group_id IS NOT NULL, id", &["group_id"]),
     t("projects", "id", &[]),
     t("project_teams", "project_id, team_id", &[]),
     t("project_repos", "project_id, repo", &[]),
@@ -206,10 +207,15 @@ pub async fn issue_count(c: &mut Conn) -> ApiResult<i64> {
 ///
 /// `files_dir` is the source's `files/` folder. Copying into Postgres reads
 /// a file's bytes from there when its row holds none (LLM-458).
+///
+/// `older_source` lets the source lack tables, which then copy no rows. Only
+/// the pre-migrate backup sets it: its source has not run the migrations
+/// that add the newest tables. Anywhere else a missing table is an error.
 pub async fn copy_workspace(
     from: &mut Conn,
     to: &mut Conn,
     files_dir: Option<&std::path::Path>,
+    older_source: bool,
 ) -> ApiResult<Report> {
     if from.is_postgres() {
         backend::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -231,9 +237,11 @@ pub async fn copy_workspace(
     // (table, column, kind, id, value) for the second pass.
     let mut late: Vec<(&'static str, String, Arg, Arg)> = Vec::new();
     for table in TABLES {
-        // A source on an older schema, such as Postgres before its
-        // migrations run, lacks the newest tables. They hold no rows yet.
-        let source = table_columns(from, table.name).await?;
+        let source = if older_source {
+            table_columns(from, table.name).await?
+        } else {
+            columns(from, table.name).await?
+        };
         if source.is_empty() {
             report.tables.push((table.name.to_string(), 0));
             continue;
@@ -255,6 +263,8 @@ pub async fn copy_workspace(
         };
         let mut copied = 0u64;
         let mut offset = 0i64;
+        // IDs of this table's rows written so far, for its late columns.
+        let mut written = std::collections::HashSet::new();
         loop {
             let rows = backend::query(crate::sql!(
                 "SELECT {list} FROM {}{filter} ORDER BY {} LIMIT ? OFFSET ?",
@@ -295,7 +305,12 @@ pub async fn copy_workspace(
                     {
                         v = Arg::Blob(Some(bytes));
                     }
-                    if table.late.contains(&col.as_str()) {
+                    // A late column that points at a row of this table that
+                    // is already in, earlier in this statement included, is
+                    // written now: foreign keys are checked at the end of
+                    // each statement.
+                    let parent_in = matches!(&v, Arg::Text(Some(p)) if written.contains(p));
+                    if table.late.contains(&col.as_str()) && !parent_in {
                         if !is_null(&v) {
                             late.push((table.name, col.clone(), v, id.clone().expect("late id")));
                         }
@@ -305,6 +320,9 @@ pub async fn copy_workspace(
                     }
                 }
                 insert.push(")");
+                if let Some(Arg::Text(Some(id))) = id {
+                    written.insert(id);
+                }
             }
             insert.build().execute(&mut *to).await?;
             copied += rows.len() as u64;

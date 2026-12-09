@@ -390,6 +390,61 @@ async fn a_postgres_backup_keeps_same_named_labels_of_different_groups() {
     a.stop().await;
 }
 
+/// A Linear import writes labels as Linear has them, so a group can sit
+/// inside a group. A backup still copies a label whose group comes after it,
+/// in a later page of the copy.
+#[tokio::test]
+async fn a_postgres_backup_copies_a_label_in_a_nested_group() {
+    needs_postgres!(admin);
+    let (a, b) = pair().await;
+    b.stop().await;
+    let pool = a.running.state.pool();
+    // The child's ID sorts first among the labels in a group, and 400 more
+    // labels push its group into the next page of the copy.
+    for (id, name, group, is_group) in [
+        ("label-z-top", "Top", None, 1i64),
+        ("label-n-nested", "Nested", Some("label-z-top"), 1),
+        ("label-a-child", "child", Some("label-n-nested"), 0),
+    ] {
+        backend::query(
+            "INSERT INTO labels (id, name, group_id, is_group, color, created_at)
+             VALUES (?, ?, ?, ?, '#8b8d98', '2026-12-09T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(group)
+        .bind(is_group)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    backend::query(
+        "INSERT INTO labels (id, name, group_id, is_group, color, created_at)
+         SELECT 'label-f-' || lpad(n::text, 3, '0'), 'filler ' || n, 'label-z-top', 0,
+                '#8b8d98', '2026-12-09T00:00:00Z'
+         FROM generate_series(1, 400) AS n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    drop(pool);
+    let path = a.ok("POST", "/v1/server/backup", json!({})).await["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let copy = llmtodo_server::db::open_sqlite_file(std::path::Path::new(&path))
+        .await
+        .unwrap();
+    let group: Option<String> =
+        backend::query_scalar("SELECT group_id FROM labels WHERE id = 'label-a-child'")
+            .fetch_one(&copy)
+            .await
+            .unwrap();
+    assert_eq!(group.as_deref(), Some("label-n-nested"));
+    copy.close().await;
+    a.stop().await;
+}
+
 /// LLM-458: a file one server stored is served by the other, from the
 /// shared database.
 #[tokio::test]
