@@ -146,7 +146,10 @@ pub async fn attribute_all(
             mark_file(conn, &report.main, &BTreeMap::new(), 0).await?;
         }
     } else {
-        let others = owned_by_others(conn, report, session).await?;
+        let others = match report.own {
+            Some(_) => HashSet::new(),
+            None => owned_by_others(conn, report, session).await?,
+        };
         let counted = report.files.iter().filter(|f| match &report.own {
             Some(own) => &f.path == own,
             None => f.path == report.main || !others.contains(&f.path),

@@ -4849,11 +4849,34 @@ async fn parallel_subagents_each_get_their_own_time_and_tokens() {
     .await;
     assert_eq!(time_and_requests(&t, &p).await, (60 + 120, 2 + 3));
 
-    // A subagent that writes after the parent counted its file keeps only
-    // what is new from then on: nothing counts twice.
+    // c writes after the parent counted its file. It keeps only what is
+    // new from then on, and from then on the parent no longer counts c.
+    let c = t.issue("Subagent c's ticket", json!({})).await;
+    let mut later = all(10, 11);
+    later[3] = file(SUB_C, 4, 180);
+    t.ok(
+        &per_file("S-c", Some(SUB_C), &later, 780),
+        "PATCH",
+        &url(&c),
+        patch("1"),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &c).await, (60, 1));
+    later[0] = file(MAIN, 3, 90);
+    later[3] = file(SUB_C, 5, 240);
+    t.ok(
+        &per_file("S", None, &later, 840),
+        "PATCH",
+        &url(&p),
+        patch("2"),
+    )
+    .await;
+    assert_eq!(time_and_requests(&t, &p).await, (60 + 120 + 30, 2 + 3 + 1));
+
+    // Nothing counts twice.
     let v = t.ok(&owner(), "GET", "/v1/usage", Value::Null).await;
-    assert_eq!(v["total"]["requests"], 2 + 10 + 11 + 3, "{v}");
-    assert_eq!(v["total_active_seconds"], 60 + 600 + 660 + 120, "{v}");
+    assert_eq!(v["total"]["requests"], 3 + 10 + 11 + 4, "{v}");
+    assert_eq!(v["total_active_seconds"], 90 + 600 + 660 + 180, "{v}");
     t.stop().await;
 }
 

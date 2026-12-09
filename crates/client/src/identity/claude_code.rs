@@ -131,16 +131,33 @@ fn own_subagent_transcript(
 }
 
 /// True when `text` holds `needle` as a whole session name: no name
-/// character follows it, so `s-build9` does not match `s-build92`.
+/// character follows it, so `s-build9` does not match `s-build92`. `text`
+/// is a raw JSON line, so an escaped line break or tab, such as `\n`, ends
+/// a name the way a space does.
 fn names(text: &str, needle: &str) -> bool {
     let name_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    // A needle that starts with a name character must not continue one.
+    let starts_name = needle.chars().next().is_some_and(name_char);
     text.match_indices(needle).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
+        let pre = &text[..at];
         let after = text[at + needle.len()..].chars().next();
-        // A needle that starts with a name character must not continue one.
-        let starts_name = needle.chars().next().is_some_and(name_char);
-        !after.is_some_and(name_char) && !(starts_name && before.is_some_and(name_char))
+        let continues_name =
+            pre.chars().next_back().is_some_and(name_char) && !ends_with_json_space(pre);
+        !after.is_some_and(name_char) && !(starts_name && continues_name)
     })
+}
+
+/// True when `text` ends with a JSON escape for a line break or a tab:
+/// `\n`, `\r` or `\t` after an odd number of backslashes.
+fn ends_with_json_space(text: &str) -> bool {
+    let Some(rest) = text
+        .strip_suffix('n')
+        .or_else(|| text.strip_suffix('r'))
+        .or_else(|| text.strip_suffix('t'))
+    else {
+        return false;
+    };
+    rest.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
 /// The usage and active time of each file of a transcript, on its own,
@@ -599,6 +616,12 @@ mod tests {
         assert!(names("x=s-a\\n", "s-a"));
         assert!(!names("LLMTODO_SESSION=s-a2", "s-a"));
         assert!(!names("xs-a", "s-a"));
+        // An escaped line break or tab in a JSON line ends a name. An
+        // escaped backslash before a letter does not.
+        assert!(names(r"cd /x\nLLMTODO_SESSION=s-a", "LLMTODO_SESSION=s-a"));
+        assert!(names(r"a\ts-a b", "s-a"));
+        assert!(names(r"a\rs-a", "s-a"));
+        assert!(!names(r"a\\ns-a", "s-a"));
         assert!(names(
             "$CLAUDE_CODE_SESSION_ID-a and",
             "$CLAUDE_CODE_SESSION_ID-a"
@@ -644,9 +667,18 @@ mod tests {
         append(&a, &brief("Also tell S-b hello."));
         append(
             &b,
-            &ran("export LLMTODO_SESSION=S-b && llmtodo issue view ABC-1"),
+            &ran("cd /repo\nLLMTODO_SESSION=S-b llmtodo issue view ABC-1"),
         );
         assert_eq!(own("S-b"), Some(b.clone()));
+        // A brief over several lines sets the session on a line of its own,
+        // and another brief names it in passing.
+        let f = subs.join("agent-f.jsonl");
+        append(
+            &f,
+            &brief("Build ABC-9.\nLLMTODO_SESSION=S-f\nThen report."),
+        );
+        append(&subs.join("agent-g.jsonl"), &brief("S-f works beside you."));
+        assert_eq!(own("S-f"), Some(f));
         // Two briefs name c's session, and no agent ran its export.
         std::fs::write(&c, brief("You are S-c.")).unwrap();
         std::fs::write(subs.join("agent-e.jsonl"), brief("S-c and you share it.")).unwrap();
