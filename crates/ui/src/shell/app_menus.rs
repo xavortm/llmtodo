@@ -43,6 +43,7 @@ actions!(
         MenuEditBackgrounds,
         MenuHelp,
         MenuCheckForUpdates,
+        MenuSetUpAgents,
     ]
 );
 
@@ -111,6 +112,8 @@ pub fn menus_for(state: MenuState) -> Vec<Menu> {
     vec![
         Menu::new(APP_NAME).items([
             MenuItem::action("Check for Updates…", MenuCheckForUpdates),
+            // LLM-917: links the CLI onto the PATH and installs the skill.
+            MenuItem::action("Set Up Agents…", MenuSetUpAgents),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),

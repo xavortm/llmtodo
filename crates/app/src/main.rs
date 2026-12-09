@@ -60,6 +60,9 @@ fn main() {
         // (LLM-918).
         let releases = update::ReleaseSource::from_env(update.is_some())
             .map(|source| workspace::release_fetch(source, cx.http_client()));
+        // LLM-917: Set Up Agents, for an app run from a bundle, or a preview
+        // whose link and skill go to its temporary folder.
+        let agents = workspace::AgentSetup::from_env(preview.is_some());
         let update_dir = target.data_dir.clone();
         let update_cli = target.spawn.clone();
         let shared_dir = target
@@ -90,6 +93,9 @@ fn main() {
                 }
                 if let Some(fetch) = releases {
                     workspace.check_releases(fetch, cx);
+                }
+                if let Some(setup) = agents {
+                    workspace.start_agents(setup, cx);
                 }
                 workspace
             })

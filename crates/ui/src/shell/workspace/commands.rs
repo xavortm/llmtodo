@@ -302,6 +302,11 @@ impl Workspace {
                 self.show_settings(window, cx);
                 None
             }
+            // LLM-917: links the CLI onto the PATH and installs the skill.
+            ("set", _) if arg == "up agents" => {
+                self.set_up_agents(cx);
+                None
+            }
             ("step", _) => Some(self.command_step(arg, cx)),
             ("depends" | "blocks" | "undepend" | "unblock", Some(id)) => {
                 self.change_dependency(id, verb, arg, cx);

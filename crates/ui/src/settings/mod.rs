@@ -113,6 +113,8 @@ pub struct UiSettings {
     pub animations: bool,
     /// LLM-586: hide all but the essentials. See `shell::simplify`.
     pub simplify_ui: bool,
+    /// LLM-917: the person closed the first-run Set up agents button.
+    pub agent_setup_dismissed: bool,
     /// LLM-566: background images, `[app.background.<slot>]` in
     /// `config.toml`. A settings save never writes them; the Background
     /// section writes one key at a time (LLM-567).
@@ -162,6 +164,7 @@ impl Default for UiSettings {
             strike_done: true,
             animations: false,
             simplify_ui: false,
+            agent_setup_dismissed: false,
             background: Default::default(),
         }
     }
@@ -185,6 +188,7 @@ struct Preferences {
     hide_closed_days: u32,
     open_last_view: bool,
     zoom: f32,
+    agent_setup_dismissed: bool,
     /// Read only: a save never writes it, see `changed_since`.
     #[serde(skip_serializing)]
     background: crate::shell::backdrop::BackgroundsConfig,
@@ -239,6 +243,7 @@ impl Preferences {
             hide_closed_days: s.hide_closed_days,
             open_last_view: s.open_last_view,
             zoom: s.zoom,
+            agent_setup_dismissed: s.agent_setup_dismissed,
             background: s.background.clone(),
         }
     }
@@ -257,6 +262,7 @@ impl Preferences {
         s.hide_closed_days = self.hide_closed_days;
         s.open_last_view = self.open_last_view;
         s.zoom = self.zoom;
+        s.agent_setup_dismissed = self.agent_setup_dismissed;
         s.background = self.background;
     }
 
