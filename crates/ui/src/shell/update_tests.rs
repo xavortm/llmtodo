@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 
+use crate::model::install_update::{InstallError, Installed};
 use crate::model::update::{Restart, UpdateWatch};
 use crate::shell::workspace::{UpdateOffer, Workspace};
 
@@ -482,10 +483,10 @@ fn gated_installer(
     bundle: Option<std::path::PathBuf>,
 ) -> (
     crate::shell::workspace::UpdateInstall,
-    futures::channel::oneshot::Sender<Result<String, String>>,
+    futures::channel::oneshot::Sender<Result<String, InstallError>>,
 ) {
     use futures::FutureExt as _;
-    let (send, receive) = futures::channel::oneshot::channel::<Result<String, String>>();
+    let (send, receive) = futures::channel::oneshot::channel::<Result<String, InstallError>>();
     let receive = std::sync::Arc::new(Mutex::new(Some(receive)));
     let install: crate::shell::workspace::UpdateInstall = std::sync::Arc::new(move |_| {
         let receive = receive.lock().unwrap().take();
@@ -496,7 +497,10 @@ fn gated_installer(
             if let Some(bundle) = bundle {
                 install(&bundle, &commit);
             }
-            Ok(commit)
+            Ok(Installed {
+                commit,
+                leftover: None,
+            })
         }
         .boxed()
     });
@@ -594,9 +598,9 @@ fn a_failed_install_shows_the_reason_and_opens_the_page(cx: &mut TestAppContext)
     assert_eq!(label(cx, &view).as_deref(), Some("Downloading…"));
     assert_eq!(cx.opened_url(), None);
 
-    send.send(Err(
-        "the download's SHA-256 does not match the release".into()
-    ))
+    send.send(Err(InstallError::Failed(
+        "the download's SHA-256 does not match the release".into(),
+    )))
     .unwrap();
     cx.run_until_parked();
     assert_eq!(
@@ -642,4 +646,122 @@ fn a_preview_shows_each_state_with_the_fake_installer(cx: &mut TestAppContext) {
     view.update(cx, |this, cx| this.restart_to_update(cx));
     assert_eq!(message(cx, &view), "A preview does not restart");
     assert!(!cx.read(|cx| view.read(cx).update_restarting()));
+}
+
+/// A fake HTTP client that answers each URL from `routes`: a redirect to
+/// another URL, or a body.
+fn routes(
+    routes: &'static [(&'static str, Result<&'static str, &'static str>)],
+) -> std::sync::Arc<dyn gpui_kit::http_client::HttpClient> {
+    use gpui_kit::http_client::{AsyncBody, FakeHttpClient, Response};
+    FakeHttpClient::create(move |request| {
+        let url = request.uri().to_string();
+        async move {
+            let answer = routes.iter().find(|(from, _)| *from == url).map(|r| r.1);
+            Ok(match answer {
+                Some(Ok(body)) => Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(body.to_string()))
+                    .unwrap(),
+                Some(Err(location)) => Response::builder()
+                    .status(302)
+                    .header("location", location)
+                    .body(AsyncBody::empty())
+                    .unwrap(),
+                None => Response::builder()
+                    .status(404)
+                    .body(AsyncBody::empty())
+                    .unwrap(),
+            })
+        }
+    })
+}
+
+/// The download follows GitHub's redirect to its file host, but no
+/// redirect may end on plain HTTP or carry a user name.
+#[test]
+fn the_download_checks_every_redirect() {
+    use crate::shell::workspace::download;
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("x.part");
+    let get = |http, url: &str| futures::executor::block_on(download(url, 3, &part, http));
+
+    let http = routes(&[
+        (
+            "https://github.com/a.dmg",
+            Err("https://objects.example/a.dmg"),
+        ),
+        ("https://objects.example/a.dmg", Ok("abc")),
+    ]);
+    assert_eq!(get(http.as_ref(), "https://github.com/a.dmg"), Ok(()));
+    assert_eq!(std::fs::read_to_string(&part).unwrap(), "abc");
+
+    let http = routes(&[(
+        "https://github.com/a.dmg",
+        Err("http://objects.example/a.dmg"),
+    )]);
+    let err = get(http.as_ref(), "https://github.com/a.dmg").unwrap_err();
+    assert!(err.contains("not HTTPS"), "{err}");
+
+    let http = routes(&[(
+        "https://github.com/a.dmg",
+        Err("http://localhost:@evil.example/a.dmg"),
+    )]);
+    let err = get(http.as_ref(), "https://github.com/a.dmg").unwrap_err();
+    assert!(err.contains("user name"), "{err}");
+
+    // A relative Location resolves against the URL it came from.
+    let http = routes(&[
+        ("https://github.com/a.dmg", Err("/b.dmg")),
+        ("https://github.com/b.dmg", Ok("abc")),
+    ]);
+    assert_eq!(get(http.as_ref(), "https://github.com/a.dmg"), Ok(()));
+
+    let http = routes(&[("https://github.com/a.dmg", Err("https://github.com/a.dmg"))]);
+    let err = get(http.as_ref(), "https://github.com/a.dmg").unwrap_err();
+    assert!(err.contains("too often"), "{err}");
+
+    let http = routes(&[("https://github.com/a.dmg", Ok("abcd"))]);
+    let err = get(http.as_ref(), "https://github.com/a.dmg").unwrap_err();
+    assert!(err.contains("larger than 3 bytes"), "{err}");
+}
+
+/// `scripts/publish` swapped in a new build while the update downloaded:
+/// the app offers Restart to update for that build, and opens no page.
+#[gpui_kit::test]
+fn a_build_published_during_the_download_offers_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("llmtodo.app");
+    install(&bundle, "own");
+    let (handle, view) = open(cx);
+    let watch = UpdateWatch {
+        bundle: bundle.clone(),
+        own: "own".into(),
+    };
+    let (fetch, _) = fake(Ok(answer("99.0.0")));
+    let (installer, send) = gated_installer(None);
+    view.update(cx, |this, cx| {
+        this.watch_for_updates(watch, dir.path().to_path_buf(), None, cx);
+        this.check_releases(fetch, cx);
+        this.set_update_installer(installer, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("release-update", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    install(&bundle, "published");
+    send.send(Err(InstallError::BundleChanged)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        offer(cx, &view),
+        Some(UpdateOffer::Restart("published".into()))
+    );
+    assert_eq!(cx.opened_url(), None);
+    assert_eq!(
+        message(cx, &view),
+        "A new llmtodo build was installed while the update downloaded"
+    );
 }

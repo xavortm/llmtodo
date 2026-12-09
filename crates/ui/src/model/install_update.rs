@@ -3,15 +3,19 @@
 //! the running bundle. The title bar then offers Restart to update.
 //!
 //! The app writes the download itself, so the file carries no
-//! `com.apple.quarantine` flag and Gatekeeper does not ask again. That is
-//! only safe because every step checks what it got: the size and SHA-256
-//! GitHub reports, the code signature, the bundle ID and the version. Any
-//! failure leaves the running bundle untouched, and the app falls back to
-//! the release page.
+//! `com.apple.quarantine` flag and Gatekeeper does not ask again. So the
+//! app must check what it got, and the trust rests on one thing: the
+//! SHA-256 in GitHub's answer, which comes over HTTPS. Releases are ad-hoc
+//! signed (SPEC decision 55), and `codesign --verify` passes for any ad-hoc
+//! signature, so the signature check proves only that the copy is whole,
+//! not who built it. When the running app carries a real Team ID, the copy
+//! must carry the same one. The bundle ID and the version are checked too.
+//! Any failure leaves the running bundle untouched, and the app falls back
+//! to the release page.
 //!
 //! This file has no GPUI and no network: the caller passes the download.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::future::Future;
 use std::io::Read as _;
 use std::os::unix::ffi::OsStrExt as _;
@@ -84,6 +88,33 @@ pub fn in_place_bundle(watch: &UpdateWatch) -> Option<PathBuf> {
     (running == watched).then_some(running)
 }
 
+/// A finished install.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The new bundle's commit.
+    pub commit: String,
+    /// The old bundle, when it could not be deleted after the swap. The
+    /// next install's sweep removes it.
+    pub leftover: Option<PathBuf>,
+}
+
+/// Why an install did not swap the bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallError {
+    /// A step failed. The app opens the release page.
+    Failed(String),
+    /// The bundle changed while the update downloaded, for example because
+    /// `scripts/publish` ran. Nothing was swapped, and the update watch
+    /// offers Restart to update for what is there now.
+    BundleChanged,
+}
+
+impl From<String> for InstallError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 /// The preview's fake installer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeInstall {
@@ -105,10 +136,13 @@ impl FakeInstall {
     }
 
     /// What the fake reports: a made-up commit, or a reason.
-    pub fn result(self) -> Result<String, String> {
+    pub fn result(self) -> Result<Installed, InstallError> {
         match self {
-            Self::Succeed => Ok("preview".into()),
-            Self::Fail => Err("the fake installer failed".into()),
+            Self::Succeed => Ok(Installed {
+                commit: "preview".into(),
+                leftover: None,
+            }),
+            Self::Fail => Err(InstallError::Failed("the fake installer failed".into())),
         }
     }
 }
@@ -133,10 +167,14 @@ impl InstallPlan {
         &self.bundle
     }
 
-    /// Installs `release` over the bundle and returns the new bundle's
-    /// commit. `download` writes the DMG to the path it gets. The download
-    /// and the mount are gone afterwards, on success and on failure.
-    pub async fn install<F, Fut>(&self, release: &Release, download: F) -> Result<String, String>
+    /// Installs `release` over the bundle. `download` writes the DMG to the
+    /// path it gets. The download and the mount are gone afterwards, on
+    /// success and on failure. It first sweeps what earlier installs left.
+    pub async fn install<F, Fut>(
+        &self,
+        release: &Release,
+        download: F,
+    ) -> Result<Installed, InstallError>
     where
         F: FnOnce(PathBuf) -> Fut,
         Fut: Future<Output = Result<(), String>>,
@@ -147,41 +185,138 @@ impl InstallPlan {
         check_version(&release.version)?;
         std::fs::create_dir_all(&self.updates)
             .map_err(|err| format!("could not create {}: {err}", self.updates.display()))?;
-        let dmg = self.updates.join(dmg_name(&release.version));
+        self.sweep(llmtodo_alive);
+        let expect = Expect {
+            commit: bundle::bundle_commit(&self.bundle),
+            team: team_id(&self.bundle),
+        };
+        // The pid keeps two apps on one data folder from sharing a file.
+        let pid = std::process::id();
+        let dmg = self
+            .updates
+            .join(format!("{pid}.{}", dmg_name(&release.version)));
         let part = self
             .updates
-            .join(format!("{}.part", dmg_name(&release.version)));
+            .join(format!("{pid}.{}.part", dmg_name(&release.version)));
         let clean = || {
             let _ = std::fs::remove_file(&part);
             let _ = std::fs::remove_file(&dmg);
         };
         clean();
-        let result = async {
+        let result: Result<Installed, InstallError> = async {
             download(part.clone()).await?;
             std::fs::rename(&part, &dmg)
                 .map_err(|err| format!("could not keep the download: {err}"))?;
             check_download(&dmg, release.size, &sha256)?;
-            install_dmg(&dmg, &self.bundle, &release.version)
+            install_dmg(&dmg, &self.bundle, &release.version, &expect)
         }
         .await;
         clean();
         result
     }
+
+    /// Removes what an install left when its app quit or crashed during
+    /// it: a copy beside the bundle, a mount, a download. Each name holds
+    /// the pid of the app that made it; only those whose app is gone, or
+    /// this app's own, go. `alive` says whether a pid is a running llmtodo
+    /// app. A stale mount is detached first, and a mount folder is never
+    /// deleted recursively.
+    pub fn sweep(&self, alive: impl Fn(u32) -> bool) {
+        let own = std::process::id();
+        let stale = |pid: u32| pid == own || !alive(pid);
+        if let Some(parent) = self.bundle.parent() {
+            for (name, path) in entries(parent) {
+                let pid = name.strip_prefix(COPY_PREFIX).and_then(|p| p.parse().ok());
+                if pid.is_some_and(stale) {
+                    remove_tree(&path);
+                }
+            }
+        }
+        for (name, path) in entries(&self.updates) {
+            if let Some(pid) = name.strip_prefix("mount.").and_then(|p| p.parse().ok()) {
+                if stale(pid) {
+                    if is_mounted(&path) {
+                        detach_mount(&path);
+                    }
+                    if !is_mounted(&path) {
+                        let _ = std::fs::remove_dir(&path);
+                    }
+                }
+                continue;
+            }
+            let pid = name
+                .split_once('.')
+                .filter(|(_, rest)| rest.starts_with("llmtodo-"))
+                .and_then(|(pid, _)| pid.parse().ok());
+            if pid.is_some_and(stale) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// The names and paths in a folder. Empty when it cannot be read.
+fn entries(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    read.flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect()
+}
+
+/// Whether `pid` is a running llmtodo process: its executable's name starts
+/// with `llmtodo`.
+#[cfg(target_os = "macos")]
+pub fn llmtodo_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` is writable for the length passed.
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let Ok(n) = usize::try_from(n) else {
+        return false;
+    };
+    n > 0
+        && Path::new(OsStr::from_bytes(&buf[..n]))
+            .file_name()
+            .is_some_and(|name| name.as_bytes().starts_with(b"llmtodo"))
+}
+
+/// Elsewhere every pid counts as alive, so the sweep removes nothing.
+#[cfg(not(target_os = "macos"))]
+pub fn llmtodo_alive(_pid: u32) -> bool {
+    true
+}
+
+/// What the running bundle was when the install began.
+#[derive(Debug, Clone, Default)]
+pub struct Expect {
+    /// Its commit. The swap waits for it to be the same.
+    pub commit: Option<String>,
+    /// Its Team ID, when it has a real signature.
+    pub team: Option<String>,
 }
 
 /// The DMG comes over HTTPS. Plain HTTP only from this Mac, for a manual
-/// test with a local server.
+/// test with a local server. The caller checks every redirect too.
 pub fn check_url(url: &str) -> Result<(), String> {
-    let local = [
-        "http://127.0.0.1:",
-        "http://127.0.0.1/",
-        "http://localhost:",
-        "http://localhost/",
-    ];
-    if url.starts_with("https://") || local.iter().any(|p| url.starts_with(p)) {
-        Ok(())
-    } else {
-        Err(format!("the download is not HTTPS: {url}"))
+    let parsed =
+        url::Url::parse(url).map_err(|err| format!("the download URL is not valid: {err}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("the download URL holds a user name: {url}"));
+    }
+    let local = match parsed.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match parsed.scheme() {
+        "https" if parsed.host().is_some() => Ok(()),
+        "http" if local => Ok(()),
+        _ => Err(format!("the download is not HTTPS: {url}")),
     }
 }
 
@@ -243,9 +378,16 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Copies the app out of `dmg` beside `bundle`, checks the copy, then swaps
-/// it in. Returns the new bundle's commit. The copy, which holds the old
-/// bundle after the swap, is removed on every path.
-pub fn install_dmg(dmg: &Path, bundle: &Path, version: &str) -> Result<String, String> {
+/// it in. Right before the swap, the bundle must still be the one the
+/// install began with. The copy, which holds the old bundle after the swap,
+/// is removed on every path; when that fails, `Installed::leftover` names
+/// it and the next sweep removes it.
+pub fn install_dmg(
+    dmg: &Path,
+    bundle: &Path,
+    version: &str,
+    expect: &Expect,
+) -> Result<Installed, InstallError> {
     let parent = bundle
         .parent()
         .ok_or_else(|| format!("{} has no folder", bundle.display()))?;
@@ -253,17 +395,22 @@ pub fn install_dmg(dmg: &Path, bundle: &Path, version: &str) -> Result<String, S
     let copy = parent.join(format!("{COPY_PREFIX}{pid}"));
     let mount = dmg.with_file_name(format!("mount.{pid}"));
     remove_tree(&copy);
-    let result = copy_out(dmg, &mount, &copy)
-        .and_then(|()| check_copy(&copy, version))
-        .and_then(|commit| swap(&copy, bundle).map(|()| commit));
-    remove_tree(&copy);
-    result
+    let result = (|| {
+        copy_out(dmg, &mount, &copy)?;
+        let commit = check_copy(&copy, version, expect.team.as_deref())?;
+        if bundle::bundle_commit(bundle) != expect.commit {
+            return Err(InstallError::BundleChanged);
+        }
+        swap(&copy, bundle)?;
+        Ok(commit)
+    })();
+    let leftover = (!remove_tree(&copy)).then(|| copy.clone());
+    result.map(|commit| Installed { commit, leftover })
 }
 
-fn remove_tree(path: &Path) {
-    if std::fs::symlink_metadata(path).is_ok() {
-        let _ = std::fs::remove_dir_all(path);
-    }
+/// Deletes a folder tree. Whether it is gone.
+fn remove_tree(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err() || std::fs::remove_dir_all(path).is_ok()
 }
 
 /// Mounts the DMG read-only, copies its app to `copy`, and always detaches.
@@ -280,6 +427,10 @@ fn copy_out(dmg: &Path, mount: &Path, copy: &Path) -> Result<(), String> {
         ])
         .arg(mount)
         .arg(dmg));
+    // The image's whole disk, from attach's first line. Detaching it
+    // detaches every volume; a detach by mount point can unmount the
+    // volume and leave the image attached.
+    let device = attached.as_deref().ok().and_then(whole_disk);
     let result = attached.and_then(|_| {
         let app = mount.join(APP_IN_DMG);
         let real_dir = std::fs::symlink_metadata(&app).is_ok_and(|m| m.is_dir());
@@ -288,19 +439,53 @@ fn copy_out(dmg: &Path, mount: &Path, copy: &Path) -> Result<(), String> {
         }
         run(Command::new("/usr/bin/ditto").arg(&app).arg(copy)).map(|_| ())
     });
-    detach(mount);
+    match device {
+        Some(device) => detach(&device),
+        None => detach_mount(mount),
+    }
     // Never a recursive delete here: a mount that would not detach must
     // keep its files.
-    let _ = std::fs::remove_dir(mount);
+    if !is_mounted(mount) {
+        let _ = std::fs::remove_dir(mount);
+    }
     result
 }
 
-fn detach(mount: &Path) {
-    let detached = run(Command::new("/usr/bin/hdiutil").arg("detach").arg(mount));
-    if detached.is_err() && is_mounted(mount) {
-        let _ = run(Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-force"])
-            .arg(mount));
+/// The first `/dev/disk…` in `hdiutil` output: the image's whole disk.
+fn whole_disk(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .find(|dev| dev.starts_with("/dev/disk"))
+        .map(str::to_string)
+}
+
+/// Detaches an image by its device. A busy image gets two more tries,
+/// then a forced detach.
+fn detach(device: &str) {
+    for _ in 0..3 {
+        if run(Command::new("/usr/bin/hdiutil").arg("detach").arg(device)).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let _ = run(Command::new("/usr/bin/hdiutil")
+        .args(["detach", "-force"])
+        .arg(device));
+}
+
+/// Detaches whatever image is mounted at `mount`, found in `hdiutil info`.
+fn detach_mount(mount: &Path) {
+    let Ok(info) = run(Command::new("/usr/bin/hdiutil").arg("info")) else {
+        return;
+    };
+    let suffix = format!("\t{}", mount.display());
+    for image in info.split("\n=") {
+        if image.lines().any(|line| line.trim_end().ends_with(&suffix))
+            && let Some(device) = whole_disk(image.trim_start_matches('='))
+        {
+            detach(&device);
+        }
     }
 }
 
@@ -317,11 +502,17 @@ fn is_mounted(mount: &Path) -> bool {
 
 /// The copy is signed, is llmtodo, and is the release's version. Returns its
 /// commit.
-fn check_copy(copy: &Path, version: &str) -> Result<String, String> {
+///
+/// `codesign --verify` passes for any ad-hoc signature, and releases are
+/// ad-hoc signed, so this proves the copy is whole, not who built it. The
+/// SHA-256 from GitHub's HTTPS answer is what ties it to the release. When
+/// the running app has a real Team ID (`team`), the copy must have it too.
+fn check_copy(copy: &Path, version: &str, team: Option<&str>) -> Result<String, String> {
     run(Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict", "--deep"])
         .arg(copy))
     .map_err(|err| format!("the new app's signature is not valid: {err}"))?;
+    check_team(team, team_id(copy).as_deref())?;
     let plist = copy.join("Contents/Info.plist");
     let id = plist_value(&plist, "CFBundleIdentifier")?;
     if id != BUNDLE_ID {
@@ -332,6 +523,36 @@ fn check_copy(copy: &Path, version: &str) -> Result<String, String> {
         return Err(format!("the new app is version {found}, not {version}"));
     }
     bundle::bundle_commit(copy).ok_or_else(|| "the new app has no build commit".into())
+}
+
+/// The Team ID a bundle is signed with. `None` for an ad-hoc signature or
+/// no signature.
+pub fn team_id(bundle: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-d", "--verbose=2"])
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    // codesign prints the details on stderr.
+    let details = String::from_utf8_lossy(&out.stderr);
+    details
+        .lines()
+        .find_map(|line| line.strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .filter(|team| !team.is_empty() && *team != "not set")
+        .map(str::to_string)
+}
+
+/// A running app with a Team ID takes an update only from the same team.
+/// An ad-hoc running app takes any signature that verifies.
+pub fn check_team(running: Option<&str>, copy: Option<&str>) -> Result<(), String> {
+    match running {
+        Some(team) if copy != Some(team) => Err(format!(
+            "the new app is not signed by the same team ({team}) as this one"
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn plist_value(plist: &Path, key: &str) -> Result<String, String> {
@@ -430,11 +651,16 @@ mod tests {
         }
     }
 
+    /// One `hdiutil create` at a time: on this macOS, several at once can
+    /// leave their images attached.
+    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A DMG at `root/<name>` that holds a fake llmtodo.app.
     fn make_dmg(root: &Path, name: &str, version: &str, commit: &str, sign: bool) -> PathBuf {
         let stage = root.join(format!("stage-{name}"));
         fake_app(&stage.join(APP_IN_DMG), BUNDLE_ID, version, commit, sign);
         let dmg = root.join(name);
+        let _one = CREATE.lock().unwrap_or_else(|e| e.into_inner());
         ok(Command::new("/usr/bin/hdiutil")
             .args([
                 "create",
@@ -487,7 +713,7 @@ mod tests {
     }
 
     /// The fake download: copies the local DMG. No test asks the network.
-    fn install(s: &Setup, release: &Release, dmg: &Path) -> Result<String, String> {
+    fn install(s: &Setup, release: &Release, dmg: &Path) -> Result<Installed, InstallError> {
         let dmg = dmg.to_path_buf();
         futures::executor::block_on(s.plan.install(release, |part| async move {
             std::fs::copy(&dmg, &part)
@@ -527,12 +753,26 @@ mod tests {
         bundle::bundle_commit(&s.bundle)
     }
 
+    /// The reason of a failed install.
+    fn reason(result: Result<Installed, InstallError>) -> String {
+        match result {
+            Err(InstallError::Failed(reason)) => reason,
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_good_dmg_replaces_the_running_bundle() {
         let s = setup();
         let dmg = make_dmg(&s.root, "good.dmg", "0.2.0", "new", true);
         let release = release_for(&dmg, "0.2.0");
-        assert_eq!(install(&s, &release, &dmg).as_deref(), Ok("new"));
+        assert_eq!(
+            install(&s, &release, &dmg),
+            Ok(Installed {
+                commit: "new".into(),
+                leftover: None
+            })
+        );
         assert_eq!(commit(&s).as_deref(), Some("new"));
         let version = plist_value(
             &s.bundle.join("Contents/Info.plist"),
@@ -552,7 +792,7 @@ mod tests {
             sha256: Some("0".repeat(64)),
             ..good.clone()
         };
-        let err = install(&s, &wrong_sha, &dmg).unwrap_err();
+        let err = reason(install(&s, &wrong_sha, &dmg));
         assert!(err.contains("SHA-256 does not match"), "{err}");
         assert_eq!(commit(&s).as_deref(), Some("old"));
         assert_clean(&s);
@@ -561,21 +801,21 @@ mod tests {
             sha256: None,
             ..good.clone()
         };
-        let err = install(&s, &no_sha, &dmg).unwrap_err();
+        let err = reason(install(&s, &no_sha, &dmg));
         assert!(err.contains("no SHA-256"), "{err}");
 
         let wrong_size = Release {
             size: good.size + 1,
             ..good.clone()
         };
-        let err = install(&s, &wrong_size, &dmg).unwrap_err();
+        let err = reason(install(&s, &wrong_size, &dmg));
         assert!(err.contains("bytes, not"), "{err}");
         assert_eq!(commit(&s).as_deref(), Some("old"));
         assert_clean(&s);
 
         // The DMG holds 0.3.0, but the release says 0.2.0.
         let other = make_dmg(&s.root, "other.dmg", "0.3.0", "new", true);
-        let err = install(&s, &release_for(&other, "0.2.0"), &other).unwrap_err();
+        let err = reason(install(&s, &release_for(&other, "0.2.0"), &other));
         assert!(err.contains("version 0.3.0, not 0.2.0"), "{err}");
         assert_eq!(commit(&s).as_deref(), Some("old"));
         assert_clean(&s);
@@ -583,7 +823,10 @@ mod tests {
         let failed = futures::executor::block_on(s.plan.install(&good, |_| async {
             Err("the network went away".to_string())
         }));
-        assert_eq!(failed, Err("the network went away".into()));
+        assert_eq!(
+            failed,
+            Err(InstallError::Failed("the network went away".into()))
+        );
         assert_eq!(commit(&s).as_deref(), Some("old"));
         assert_clean(&s);
     }
@@ -592,7 +835,7 @@ mod tests {
     fn an_unsigned_app_is_refused() {
         let s = setup();
         let dmg = make_dmg(&s.root, "unsigned.dmg", "0.2.0", "new", false);
-        let err = install(&s, &release_for(&dmg, "0.2.0"), &dmg).unwrap_err();
+        let err = reason(install(&s, &release_for(&dmg, "0.2.0"), &dmg));
         assert!(err.contains("signature is not valid"), "{err}");
         assert_eq!(commit(&s).as_deref(), Some("old"));
         assert_clean(&s);
@@ -641,6 +884,12 @@ mod tests {
         assert!(check_url("http://github.com/x.dmg").is_err());
         assert!(check_url("http://127.0.0.1.evil.com/x.dmg").is_err());
         assert!(check_url("file:///tmp/x.dmg").is_err());
+        // A user name before the host does not make the host local.
+        assert!(check_url("http://localhost:@evil.example/x.dmg").is_err());
+        assert!(check_url("http://127.0.0.1@evil.example/x.dmg").is_err());
+        assert!(check_url("https://user@github.com/x.dmg").is_err());
+        assert!(check_url("http://[::1]:8000/x.dmg").is_ok());
+        assert!(check_url("not a url").is_err());
     }
 
     #[test]
@@ -658,5 +907,179 @@ mod tests {
         assert_eq!(FakeInstall::parse("fail"), Some(FakeInstall::Fail));
         assert_eq!(FakeInstall::parse(""), None);
         assert!(FakeInstall::Fail.result().is_err());
+    }
+
+    /// A pid that no process has: a child that has exited and been waited.
+    fn dead_pid() -> u32 {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    /// A running process whose executable is named `llmtodo-app`: a copy
+    /// of `sleep`, signed again, since macOS kills a moved Apple binary.
+    /// Killed on drop.
+    struct FakeLlmtodo(std::process::Child);
+
+    impl FakeLlmtodo {
+        fn start(dir: &Path) -> Self {
+            let exe = dir.join("llmtodo-app");
+            std::fs::copy("/bin/sleep", &exe).unwrap();
+            ok(Command::new("/usr/bin/codesign")
+                .args(["--force", "-s", "-"])
+                .arg(&exe));
+            let app = Self(Command::new(&exe).arg("60").spawn().unwrap());
+            // Give exec a moment, so the process path is the copy's.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            app
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for FakeLlmtodo {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn only_a_running_llmtodo_counts_as_alive() {
+        let (_dir, root) = temp();
+        let app = FakeLlmtodo::start(&root);
+        assert!(llmtodo_alive(app.pid()));
+        let mut other = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        assert!(!llmtodo_alive(other.id()));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(!llmtodo_alive(dead_pid()));
+    }
+
+    /// An install that quit halfway left a copy, a download and a mount.
+    /// The next install sweeps them, but keeps what a running app is using.
+    #[test]
+    fn an_install_sweeps_what_a_dead_app_left_and_keeps_a_live_ones() {
+        let s = setup();
+        let apps = s.bundle.parent().unwrap();
+        let updates = s.root.join("data").join(UPDATES_DIR);
+        std::fs::create_dir_all(&updates).unwrap();
+        let dead = dead_pid();
+        let live = FakeLlmtodo::start(&s.root);
+
+        let dead_copy = apps.join(format!("{COPY_PREFIX}{dead}"));
+        fake_app(&dead_copy, BUNDLE_ID, "0.2.0", "half", false);
+        let live_copy = apps.join(format!("{COPY_PREFIX}{}", live.pid()));
+        std::fs::create_dir_all(&live_copy).unwrap();
+        let dead_part = updates.join(format!("{dead}.llmtodo-0.2.0-arm64.dmg.part"));
+        std::fs::write(&dead_part, "half").unwrap();
+        let dead_dmg = updates.join(format!("{dead}.llmtodo-0.2.0-arm64.dmg"));
+        std::fs::write(&dead_dmg, "whole").unwrap();
+        // Another app on the same data folder downloads the same version.
+        let live_part = updates.join(format!("{}.llmtodo-0.2.0-arm64.dmg.part", live.pid()));
+        std::fs::write(&live_part, "other app").unwrap();
+        // A mount the dead app never detached.
+        let stale = make_dmg(&s.root, "stale.dmg", "0.2.0", "stale", true);
+        let dead_mount = updates.join(format!("mount.{dead}"));
+        std::fs::create_dir_all(&dead_mount).unwrap();
+        ok(Command::new("/usr/bin/hdiutil")
+            .args([
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noautoopen",
+                "-mountpoint",
+            ])
+            .arg(&dead_mount)
+            .arg(&stale));
+        assert!(is_mounted(&dead_mount));
+        assert!(dead_mount.join(APP_IN_DMG).exists());
+
+        let dmg = make_dmg(&s.root, "good.dmg", "0.2.0", "new", true);
+        let installed = install(&s, &release_for(&dmg, "0.2.0"), &dmg).unwrap();
+        assert_eq!(installed.commit, "new");
+
+        assert!(!dead_copy.exists());
+        assert!(!dead_part.exists());
+        assert!(!dead_dmg.exists());
+        assert!(
+            !dead_mount.exists(),
+            "the stale mount was detached and removed"
+        );
+        assert!(live_copy.exists(), "a running app's copy stays");
+        assert_eq!(std::fs::read_to_string(&live_part).unwrap(), "other app");
+
+        drop(live);
+        s.plan.sweep(llmtodo_alive);
+        assert_clean(&s);
+    }
+
+    /// The old bundle could not be deleted after the swap: the install
+    /// says so, and the next sweep deletes it.
+    #[test]
+    fn an_old_bundle_that_will_not_delete_is_named_and_swept_later() {
+        let s = setup();
+        let locked = s.bundle.join("Contents/Locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), "x").unwrap();
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .unwrap()
+        };
+        set_mode(&locked, 0o555);
+
+        let dmg = make_dmg(&s.root, "good.dmg", "0.2.0", "new", true);
+        let installed = install(&s, &release_for(&dmg, "0.2.0"), &dmg).unwrap();
+        assert_eq!(commit(&s).as_deref(), Some("new"));
+        let old = installed.leftover.expect("the old bundle is named");
+        assert!(old.join("Contents/Locked/file").exists());
+        assert!(
+            old.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(COPY_PREFIX)
+        );
+
+        set_mode(&old.join("Contents/Locked"), 0o755);
+        s.plan.sweep(llmtodo_alive);
+        assert!(!old.exists());
+        assert_clean(&s);
+    }
+
+    /// `scripts/publish` swapped in another build while the update
+    /// downloaded. The install does not swap over it.
+    #[test]
+    fn a_bundle_that_changed_during_the_download_is_not_replaced() {
+        let s = setup();
+        let dmg = make_dmg(&s.root, "good.dmg", "0.2.0", "new", true);
+        let release = release_for(&dmg, "0.2.0");
+        let bundle = s.bundle.clone();
+        let result = futures::executor::block_on(s.plan.install(&release, |part| async move {
+            std::fs::write(bundle.join(bundle::COMMIT_FILE), "published\n").unwrap();
+            std::fs::copy(&dmg, &part)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }));
+        assert_eq!(result, Err(InstallError::BundleChanged));
+        assert_eq!(commit(&s).as_deref(), Some("published"));
+        assert_clean(&s);
+    }
+
+    /// An ad-hoc app has no Team ID. A running app with one takes only a
+    /// copy with the same one.
+    #[test]
+    fn a_team_id_must_match_only_when_the_running_app_has_one() {
+        let (_dir, root) = temp();
+        let app = root.join("llmtodo.app");
+        fake_app(&app, BUNDLE_ID, "0.1.0", "old", true);
+        assert_eq!(team_id(&app), None);
+        assert_eq!(check_team(None, None), Ok(()));
+        assert_eq!(check_team(None, Some("ABCDE12345")), Ok(()));
+        assert_eq!(check_team(Some("ABCDE12345"), Some("ABCDE12345")), Ok(()));
+        assert!(check_team(Some("ABCDE12345"), None).is_err());
+        assert!(check_team(Some("ABCDE12345"), Some("ZZZZZ99999")).is_err());
     }
 }

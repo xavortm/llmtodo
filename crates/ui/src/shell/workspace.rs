@@ -81,6 +81,8 @@ mod view_events;
 pub use bars::{StatusBarView, TitleBarView};
 pub use keys::*;
 #[cfg(test)]
+pub(crate) use update::download;
+#[cfg(test)]
 pub(crate) use update::{CHECK_EVERY, RELEASE_CHECK_EVERY, UPDATE_FILL};
 pub use update::{
     ReleaseFetch, UpdateButton, UpdateInstall, UpdateOffer, fake_installer, release_fetch,

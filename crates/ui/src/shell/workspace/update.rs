@@ -11,7 +11,7 @@ use gpui_kit::http_client::{self, AsyncBody, HttpClient, HttpRequestExt as _, Re
 use gpui_kit::{BackgroundExecutor, EventEmitter, Hsla, hsla, px};
 
 use super::*;
-use crate::model::install_update::{FakeInstall, InstallPlan};
+use crate::model::install_update::{FakeInstall, InstallError, InstallPlan, Installed, check_url};
 use crate::model::update::{
     self as model, Release, ReleaseSource, Restart, UpdateWatch, is_newer, parse_latest,
     running_version,
@@ -68,13 +68,15 @@ async fn fetch_url(url: &str, http: &dyn HttpClient) -> Result<String, String> {
     Ok(body)
 }
 
-/// Installs a release in place and gives the new bundle's commit, or the
-/// reason it could not. It runs off the main thread. Tests pass a fake.
+/// Installs a release in place, or says why it did not. It runs off the
+/// main thread. Tests pass a fake.
 pub type UpdateInstall =
-    Arc<dyn Fn(Release) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+    Arc<dyn Fn(Release) -> BoxFuture<'static, Result<Installed, InstallError>> + Send + Sync>;
 
 /// How long the whole DMG download may take.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How many redirects the download follows. GitHub sends one.
+const MAX_REDIRECTS: usize = 10;
 
 /// The installer for the running bundle: it downloads the DMG through
 /// GPUI's HTTP client into `<data_dir>/updates`, then `InstallPlan` checks
@@ -112,22 +114,45 @@ pub fn fake_installer(fake: FakeInstall, executor: BackgroundExecutor) -> Update
 }
 
 /// Writes the DMG at `url` to `part`. GitHub answers with a redirect to
-/// its file host. A body longer than the release says stops the download.
-async fn download(
+/// its file host. The client follows no redirect itself: each hop is
+/// checked with `check_url`, so none can end on plain HTTP. A body longer
+/// than the release says stops the download.
+pub(crate) async fn download(
     url: &str,
     size: u64,
     part: &std::path::Path,
     http: &dyn HttpClient,
 ) -> Result<(), String> {
     use std::io::Write as _;
-    let request = http_client::Request::builder()
-        .uri(url)
-        .header("User-Agent", model::user_agent())
-        .follow_redirects(RedirectPolicy::FollowLimit(10))
-        .timeout(DOWNLOAD_TIMEOUT)
-        .body(AsyncBody::empty())
-        .map_err(|err| err.to_string())?;
-    let mut response = http.send(request).await.map_err(|err| err.to_string())?;
+    let mut current = url.to_string();
+    let mut hops = 0;
+    let mut response = loop {
+        check_url(&current)?;
+        let request = http_client::Request::builder()
+            .uri(current.as_str())
+            .header("User-Agent", model::user_agent())
+            .follow_redirects(RedirectPolicy::NoFollow)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .body(AsyncBody::empty())
+            .map_err(|err| err.to_string())?;
+        let response = http.send(request).await.map_err(|err| err.to_string())?;
+        if !response.status().is_redirection() {
+            break response;
+        }
+        hops += 1;
+        if hops > MAX_REDIRECTS {
+            return Err("the download redirected too often".into());
+        }
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or("the download redirected with no Location")?;
+        current = http_client::Url::parse(&current)
+            .and_then(|base| base.join(location))
+            .map_err(|err| format!("the download redirected to a bad URL: {err}"))?
+            .to_string();
+    };
     let status = response.status();
     if !status.is_success() {
         return Err(format!("the download answered {status}"));
@@ -482,7 +507,7 @@ impl Workspace {
     /// say why it failed and open the release page.
     fn release_installed(
         &mut self,
-        result: Result<String, String>,
+        result: Result<Installed, InstallError>,
         release: &Release,
         cx: &mut Context<Self>,
     ) {
@@ -490,25 +515,41 @@ impl Workspace {
             return;
         };
         state.installing = false;
+        let app = app_menus::APP_NAME;
         match result {
-            Ok(commit) => {
+            Ok(installed) => {
                 // The watch reads the new bundle now, with no wait for its
                 // next check. A preview has no watch, so the fake's commit
                 // stands in.
                 let newer = state.watch.as_ref().and_then(UpdateWatch::newer);
                 state.installed = true;
                 state.dismissed = false;
-                self.found_update(Some(newer.unwrap_or(commit)), cx);
+                self.found_update(Some(newer.unwrap_or(installed.commit)), cx);
                 self.sync_update_button(cx);
-                self.message = format!(
-                    "{} {} is installed. Restart to update",
-                    app_menus::APP_NAME,
-                    release.version
-                )
-                .into();
+                let mut message =
+                    format!("{app} {} is installed. Restart to update", release.version);
+                if let Some(old) = installed.leftover {
+                    message.push_str(&format!(
+                        ". The old app at {} could not be deleted; the next update deletes it",
+                        old.display()
+                    ));
+                }
+                self.message = message.into();
                 cx.notify();
             }
-            Err(reason) => {
+            Err(InstallError::BundleChanged) => {
+                // Another build landed in the bundle meanwhile, such as
+                // from `scripts/publish`. Offer a restart onto it, not the
+                // release page.
+                let newer = state.watch.as_ref().and_then(UpdateWatch::newer);
+                state.dismissed = false;
+                self.found_update(newer, cx);
+                self.sync_update_button(cx);
+                self.message =
+                    format!("A new {app} build was installed while the update downloaded").into();
+                cx.notify();
+            }
+            Err(InstallError::Failed(reason)) => {
                 self.sync_update_button(cx);
                 self.open_release_page(release, Some(&reason), cx);
             }
