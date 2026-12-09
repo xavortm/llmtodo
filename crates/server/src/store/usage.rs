@@ -176,12 +176,12 @@ pub async fn attribute_all(
 async fn marks_of(conn: &mut Conn, main: &str) -> ApiResult<(bool, bool)> {
     let folder = format!("{}/", main.strip_suffix(".jsonl").unwrap_or(main));
     Ok(backend::query_as(
-        "SELECT EXISTS (SELECT 1 FROM transcript_file_seen WHERE path = ? OR substr(path, 1, ?) = ?),
+        "SELECT EXISTS (SELECT 1 FROM transcript_file_seen WHERE path = ? OR substr(path, 1, length(?)) = ?),
                 EXISTS (SELECT 1 FROM transcript_time_seen WHERE transcript = ?)
              OR EXISTS (SELECT 1 FROM transcript_usage_seen WHERE transcript = ?)",
     )
     .bind(main)
-    .bind(folder.chars().count() as i64)
+    .bind(&folder)
     .bind(&folder)
     .bind(main)
     .bind(main)
