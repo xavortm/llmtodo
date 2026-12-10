@@ -141,3 +141,7 @@ This command writes `.llmtodo.toml` and installs the agent skill in `~/.claude/s
 
 - [SPEC.md](SPEC.md): scope, stack and decisions
 - [ARCHITECTURE.md](ARCHITECTURE.md): which crate may depend on which
+
+## License
+
+MIT. See [LICENSE](LICENSE).
