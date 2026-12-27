@@ -98,6 +98,9 @@ pub fn strip(
                     .child(
                         img(SharedString::from(url.clone()))
                             .size_full()
+                            // GPUI does not clip a child to its
+                            // parent's rounded corners.
+                            .rounded(theme.radius)
                             .object_fit(ObjectFit::Cover)
                             .with_fallback(missing),
                     )
