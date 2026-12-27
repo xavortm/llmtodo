@@ -903,3 +903,45 @@ async fn a_test_database_belongs_to_its_data_folder() {
         .await
         .unwrap();
 }
+
+/// LLM-976: a slow upload does not keep other laptops waiting. The bytes
+/// are stored before the write takes the lock that all servers share.
+#[tokio::test]
+async fn an_image_is_stored_before_its_write_takes_the_lock() {
+    use base64::Engine as _;
+    needs_postgres!(admin);
+    let (a, b) = pair().await;
+    let issue = a
+        .ok("POST", "/v1/issues", json!({ "title": "Has an image" }))
+        .await;
+    let path = format!("/v1/issues/{}/images", issue["key"].as_str().unwrap());
+    let stored = async || -> i64 {
+        backend::query_scalar("SELECT count(*) FROM files")
+            .fetch_one(&b.running.state.pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(stored().await, 0);
+
+    // B writes, so no other write can start.
+    let writing = b.running.state.pool().begin_write().await.unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+    let mut upload = Box::pin(a.ok("POST", &path, json!({ "data": data })));
+    let mut done = false;
+    for _ in 0..100 {
+        tokio::select! {
+            _ = &mut upload => panic!("the write did not wait for the lock"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        done = stored().await == 1;
+        if done {
+            break;
+        }
+    }
+    assert!(done, "the bytes wait for the lock");
+    drop(writing);
+    assert_eq!(upload.as_mut().await["title"], "image-1.png");
+    drop(upload);
+    a.stop().await;
+    b.stop().await;
+}

@@ -10,9 +10,9 @@ use sha2::Digest;
 
 use crate::db::new_id;
 use crate::error::{ApiError, ApiResult};
-use crate::state::Write;
+use crate::state::{AppState, Write};
+use crate::store;
 use crate::store::backend::Conn;
-use crate::store::{self, issues};
 
 /// Stores `bytes` under their hash and returns it. The same bytes again
 /// change nothing. `source` is the URL they came from, if any.
@@ -58,51 +58,70 @@ async fn write_file(data_dir: &Path, hash: &str, bytes: Vec<u8>) -> ApiResult<()
     .map_err(|e: std::io::Error| ApiError::internal(format!("could not store the file: {e}")))
 }
 
-/// Stores an image and attaches it to an issue. Returns the attachment's ID.
-pub async fn attach_image(w: &mut Write<'_>, r: &str, req: UploadImage) -> ApiResult<String> {
-    let row = issues::resolve_live(w.c(), r).await?;
-    add_image(w, &row.id, req).await
+/// An image the server holds, not yet attached to an issue.
+pub struct StoredImage {
+    name: Option<String>,
+    hash: String,
+    format: ImageType,
+    size: usize,
 }
 
-/// Stores the images a new issue brings, and attaches them.
-pub async fn attach_images(
-    w: &mut Write<'_>,
-    issue_id: &str,
-    images: Vec<UploadImage>,
-) -> ApiResult<()> {
-    // Four base64 characters hold three bytes.
-    let total: usize = images.iter().map(|i| i.data.len() / 4 * 3).sum();
-    if total > MAX_IMAGES_BYTES {
+/// Checks uploaded images and stores their bytes. It runs before the write
+/// that attaches them: that write holds a lock on the whole database, and a
+/// slow upload to a shared one would keep every laptop waiting. When the
+/// write then fails, the bytes stay under their hash and harm nothing.
+pub async fn store_images(st: &AppState, images: Vec<UploadImage>) -> ApiResult<Vec<StoredImage>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut checked = Vec::new();
+    for image in images {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image.data.as_bytes())
+            .map_err(|e| refused(format!("the image data is not base64: {e}")))?;
+        if let Some(reason) = images::too_big(bytes.len()) {
+            return Err(refused(reason));
+        }
+        let format = ImageType::of(&bytes)
+            .ok_or_else(|| refused("the file is not a PNG, JPEG, GIF or WebP image".into()))?;
+        checked.push((image.name, format, bytes));
+    }
+    if checked.iter().map(|(_, _, b)| b.len()).sum::<usize>() > MAX_IMAGES_BYTES {
         return Err(refused(format!(
             "the images of one new issue can be {} MB together",
             MAX_IMAGES_BYTES / (1024 * 1024)
         )));
     }
-    for image in images {
-        add_image(w, issue_id, image).await?;
+    let _guard = st.writable().await?;
+    let mut stored = Vec::new();
+    for (name, format, bytes) in checked {
+        let size = bytes.len();
+        let mut c = st.pool().acquire().await?;
+        let mime = Some(format.mime().to_string());
+        let hash = put(&mut c, &st.data_dir, bytes, mime, None).await?;
+        stored.push(StoredImage {
+            name,
+            hash,
+            format,
+            size,
+        });
     }
-    Ok(())
+    Ok(stored)
 }
 
-async fn add_image(w: &mut Write<'_>, issue_id: &str, req: UploadImage) -> ApiResult<String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(req.data.as_bytes())
-        .map_err(|e| refused(format!("the image data is not base64: {e}")))?;
-    if let Some(reason) = images::too_big(bytes.len()) {
-        return Err(refused(reason));
-    }
-    let format = ImageType::of(&bytes)
-        .ok_or_else(|| refused("the file is not a PNG, JPEG, GIF or WebP image".into()))?;
-    let size = bytes.len();
-    let data_dir = w.data_dir().to_path_buf();
-    let hash = put(w.c(), &data_dir, bytes, Some(format.mime().into()), None).await?;
-    let url = images::file_url(&hash);
+/// Attaches a stored image to an issue. Returns the attachment's ID.
+pub async fn attach_image(
+    w: &mut Write<'_>,
+    issue_id: &str,
+    image: StoredImage,
+) -> ApiResult<String> {
+    let url = images::file_url(&image.hash);
     // The same image again keeps its attachment and its name.
     if let Some(id) = store::attachments::id_by_url(w.c(), issue_id, &url).await? {
         return Ok(id);
     }
     let held = store::attachments::attachments(w.c(), issue_id).await?;
-    let name = images::image_name(req.name.as_deref(), format, |name| {
+    let name = images::image_name(image.name.as_deref(), image.format, |name| {
         held.iter().any(|a| a.title.as_deref() == Some(name))
     });
     super::attachments::attach(
@@ -112,9 +131,20 @@ async fn add_image(w: &mut Write<'_>, issue_id: &str, req: UploadImage) -> ApiRe
         Some(&name),
         Some(AttachmentKind::File),
         "manual",
-        json!({ "mime": format.mime(), "size": size }),
+        json!({ "mime": image.format.mime(), "size": image.size }),
     )
     .await
+}
+
+/// The ID of a stored file's attachment to an issue. It follows from both,
+/// so an image attached offline has the same ID after the replay, and a
+/// change made to it offline, such as its removal, still finds it.
+pub fn attachment_id(issue_id: &str, url: &str) -> String {
+    let hash = sha2::Sha256::digest(format!("{issue_id} {url}"));
+    let bytes: [u8; 16] = hash[..16].try_into().expect("a SHA-256 has 32 bytes");
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 fn refused(reason: String) -> ApiError {

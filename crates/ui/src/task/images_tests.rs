@@ -260,3 +260,37 @@ fn attached_images_show_under_the_description_and_can_be_removed(cx: &mut TestAp
     })
     .unwrap();
 }
+
+/// A TIFF or BMP file is often not compressed. Its PNG counts, not the file.
+#[gpui_kit::test]
+fn a_big_bmp_file_counts_as_the_png_it_becomes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("screen.bmp");
+    image::RgbImage::new(2800, 2600).save(&path).unwrap();
+    let size = std::fs::metadata(&path).unwrap().len() as usize;
+    assert!(size > llmtodo_core::MAX_IMAGE_BYTES);
+    let (handle, _view, mut requests) = open(true, cx);
+    paste(handle, files(&[&path]), cx);
+    let images = sent(&mut requests);
+    assert_eq!(images[0].name, "screen.png");
+    assert!(images[0].bytes.len() < 1024 * 1024);
+}
+
+/// Images are read off the main thread, so the editor can close first.
+#[gpui_kit::test]
+fn an_image_read_after_the_editor_closed_is_not_linked(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(true, cx);
+    cx.update_window(handle, |_, window, cx| {
+        cx.write_to_clipboard(screenshot("late"));
+        window.press("cmd-v", cx);
+        assert_eq!(view.read(cx).message(), "Reading the image");
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(sent(&mut requests).is_empty());
+    cx.read(|cx| {
+        let message = view.read(cx).message();
+        assert!(message.contains("Paste it again"), "{message}");
+    });
+}

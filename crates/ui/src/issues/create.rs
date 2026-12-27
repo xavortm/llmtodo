@@ -25,7 +25,7 @@ use gpui_kit::{
 use llmtodo_api_types::Priority;
 use llmtodo_core::MAX_IMAGES_BYTES;
 
-use crate::model::images::{NamedImage, Pasted, place};
+use crate::model::images::{NamedImage, NewImage, Pasted, place};
 use crate::task::images::from_clipboard;
 
 pub const CONTEXT: &str = "CreateForm";
@@ -100,8 +100,13 @@ struct Kept {
 pub struct CreateForm {
     pub input: Entity<InputState>,
     pub description: Entity<TextareaState>,
-    /// The images pasted into the description. They go out with the issue.
+    /// Every image pasted since the form opened. One whose link is cut stays,
+    /// because an undo can bring the link back.
     images: Vec<NamedImage>,
+    /// How many pastes are being read, and which opening of the form they
+    /// belong to.
+    reading: usize,
+    opened: usize,
     open: bool,
     /// Where the issue goes, such as `in llmtodo, project App`.
     place: SharedString,
@@ -146,6 +151,8 @@ impl CreateForm {
             input,
             description,
             images: Vec::new(),
+            reading: 0,
+            opened: 0,
             open: false,
             place: "".into(),
             key: (None, None),
@@ -181,6 +188,8 @@ impl CreateForm {
         self.key = key;
         self.notice = None;
         self.images = kept.images;
+        self.reading = 0;
+        self.opened += 1;
         self.description.update(cx, |state, cx| {
             state.set_value(kept.description, window, cx)
         });
@@ -196,11 +205,13 @@ impl CreateForm {
         if !self.open {
             return;
         }
+        let description = self.description.read(cx).value().to_string();
         let kept = Kept {
             title: self.input.read(cx).value().to_string(),
-            description: self.description.read(cx).value().to_string(),
-            images: std::mem::take(&mut self.images),
+            images: self.linked_images(&description),
+            description,
         };
+        self.images.clear();
         if kept.title.trim().is_empty() && kept.description.trim().is_empty() {
             self.kept.remove(&self.key);
         } else {
@@ -247,6 +258,10 @@ impl CreateForm {
             self.input.update(cx, |state, cx| state.focus(window, cx));
             return;
         }
+        if self.reading > 0 {
+            self.show_notice("Wait until the pasted image is read".into(), cx);
+            return;
+        }
         let description = self.description.read(cx).value().trim().to_string();
         // An image whose link the owner deleted stays behind.
         let images = self.linked_images(&description);
@@ -265,28 +280,50 @@ impl CreateForm {
             .collect()
     }
 
-    /// Links pasted images in the description, in place of the selection.
+    /// Reads pasted images on a background thread, then links them.
     fn paste_images(&mut self, pasted: Pasted, window: &mut Window, cx: &mut Context<Self>) {
-        let images = match pasted {
-            Pasted::Images(images) => images,
-            Pasted::Refused(why) => return self.show_notice(why.into(), cx),
-        };
+        self.reading += 1;
+        let opened = self.opened;
+        let read = cx.background_spawn(async move { pasted.read() });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            this.update_in(cx, |this, window, cx| {
+                // The form closed meanwhile, and may be open for another
+                // issue now.
+                if !this.open || this.opened != opened {
+                    return;
+                }
+                this.reading -= 1;
+                match read {
+                    Ok(images) => this.link_images(images, window, cx),
+                    Err(why) => this.show_notice(why.into(), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Links images in the description, in place of the selection.
+    fn link_images(&mut self, images: Vec<NewImage>, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.description.read(cx).value();
-        let (links, new) = place(images, &text, &[]);
-        let mut all = self.linked_images(&text);
-        for image in new {
-            if !all.iter().any(|i| i.url == image.url) {
-                all.push(image);
-            }
-        }
-        if all.iter().map(|i| i.bytes.len()).sum::<usize>() > MAX_IMAGES_BYTES {
+        let held: Vec<(&str, &str)> = self
+            .images
+            .iter()
+            .map(|i| (i.name.as_str(), i.url.as_str()))
+            .collect();
+        let (links, new) = place(images, &text, &held);
+        let bytes = |images: &[NamedImage]| images.iter().map(|i| i.bytes.len()).sum::<usize>();
+        // An image pasted again after its link was cut counts again.
+        let linked = self.linked_images(&format!("{text}{links}"));
+        if bytes(&linked) + bytes(&new) > MAX_IMAGES_BYTES {
             let limit = MAX_IMAGES_BYTES / (1024 * 1024);
             let notice = format!(
                 "The images of a new issue can be {limit} MB together. Create it, then paste the rest"
             );
             return self.show_notice(notice.into(), cx);
         }
-        self.images = all;
+        self.images.extend(new);
         self.clear_notice(cx);
         self.description
             .update(cx, |state, cx| state.replace(links, window, cx));

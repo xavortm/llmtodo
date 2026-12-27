@@ -699,23 +699,8 @@ fn the_first_issue_with_no_team_asks_for_the_first_team(cx: &mut TestAppContext)
     }
 }
 
-/// LLM-976: images pasted into a new issue's description go out with it.
-/// One whose link was deleted does not.
-#[gpui_kit::test]
-fn pasted_images_go_out_with_the_new_issue(cx: &mut TestAppContext) {
-    use gpui_kit::{ClipboardItem, Image, ImageFormat};
-    let (handle, view, mut requests) = open(cx);
-    let paste = |tail: &str, cx: &mut TestAppContext| {
-        let bytes = [b"\x89PNG\r\n\x1a\n", tail.as_bytes()].concat();
-        let image = Image::from_bytes(ImageFormat::Png, bytes);
-        cx.update_window(handle, |_, window, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_image(&image));
-            window.press("cmd-v", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-    };
+/// Opens the form, types a title and moves to the description.
+fn open_description(handle: AnyWindowHandle, cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.press("c", cx);
@@ -724,26 +709,89 @@ fn pasted_images_go_out_with_the_new_issue(cx: &mut TestAppContext) {
         window.press("tab", cx);
     })
     .unwrap();
-    paste("one", cx);
+}
+
+fn press(handle: AnyWindowHandle, keys: &[&str], cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
-        window.press("cmd-a", cx);
-        window.press("backspace", cx);
+        for key in keys {
+            window.press(key, cx);
+        }
+        window.render_frame(cx);
     })
     .unwrap();
-    paste("two", cx);
+}
+
+/// Puts a screenshot on the clipboard. Each `tail` is a different image.
+fn copy_screenshot(tail: &str, cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardItem, Image, ImageFormat};
+    let bytes = [b"\x89PNG\r\n\x1a\n", tail.as_bytes()].concat();
+    let image = Image::from_bytes(ImageFormat::Png, bytes);
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
+}
+
+/// LLM-976: images pasted into a new issue's description go out with it.
+/// One whose link was deleted does not.
+#[gpui_kit::test]
+fn pasted_images_go_out_with_the_new_issue(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    open_description(handle, cx);
+    copy_screenshot("one", cx);
+    press(handle, &["cmd-v"], cx);
+    cx.run_until_parked();
+    press(handle, &["cmd-a", "backspace"], cx);
+    copy_screenshot("two", cx);
+    press(handle, &["cmd-v"], cx);
+    cx.run_until_parked();
     let text = cx.read(|cx| view.read(cx).create_description(cx));
-    assert!(text.starts_with("[image-1.png](/v1/files/"), "{text}");
-    cx.update_window(handle, |_, window, cx| window.press("cmd-enter", cx))
-        .unwrap();
+    assert!(text.starts_with("[image-2.png](/v1/files/"), "{text}");
+    press(handle, &["cmd-enter"], cx);
     cx.run_until_parked();
     let create = created(&mut requests).expect("a create request");
     assert_eq!(create.description, text);
     let images: Vec<_> = create.images.iter().map(|i| i.name.as_deref()).collect();
+    assert_eq!(images, [Some("image-2.png")]);
+}
+
+/// An undo brings back a link whose image was pasted before another one.
+/// The image still goes out.
+#[gpui_kit::test]
+fn an_undo_brings_back_a_pasted_image(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    open_description(handle, cx);
+    copy_screenshot("one", cx);
+    press(handle, &["cmd-v"], cx);
+    cx.run_until_parked();
+    press(handle, &["cmd-a", "backspace"], cx);
+    copy_screenshot("two", cx);
+    press(handle, &["cmd-v"], cx);
+    cx.run_until_parked();
+    press(handle, &["cmd-z", "cmd-z"], cx);
+    let text = cx.read(|cx| view.read(cx).create_description(cx));
+    assert!(text.starts_with("[image-1.png](/v1/files/"), "{text}");
+    press(handle, &["cmd-enter"], cx);
+    cx.run_until_parked();
+    let create = created(&mut requests).expect("a create request");
+    let images: Vec<_> = create.images.iter().map(|i| i.name.as_deref()).collect();
     assert_eq!(images, [Some("image-1.png")]);
-    let (_, expected) = crate::model::images::place(
-        vec![crate::model::images::load(None, b"\x89PNG\r\n\x1a\ntwo".to_vec()).unwrap()],
-        "",
-        &[],
-    );
-    assert!(text.contains(&expected[0].url), "{text}");
+}
+
+/// Images are read off the main thread. The form waits for them.
+#[gpui_kit::test]
+fn the_form_waits_until_a_pasted_image_is_read(cx: &mut TestAppContext) {
+    let (handle, view, mut requests) = open(cx);
+    open_description(handle, cx);
+    copy_screenshot("one", cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-v", cx);
+        window.press("cmd-enter", cx);
+    })
+    .unwrap();
+    // No background task ran yet.
+    let notice = cx.read(|cx| view.read(cx).create_notice(cx).unwrap());
+    assert!(notice.contains("Wait until"), "{notice}");
+    assert!(created(&mut requests).is_none());
+    cx.run_until_parked();
+    press(handle, &["cmd-enter"], cx);
+    cx.run_until_parked();
+    assert_eq!(created(&mut requests).unwrap().images.len(), 1);
 }

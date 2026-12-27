@@ -111,7 +111,11 @@ pub async fn attach(
         }
         return Ok(id);
     }
-    let id = new_id();
+    let id = if url.starts_with(llmtodo_core::images::FILES_PATH) {
+        super::files::attachment_id(issue_id, url)
+    } else {
+        new_id()
+    };
     store::attachments::insert(
         w.c(),
         &id,

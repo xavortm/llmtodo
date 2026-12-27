@@ -19,34 +19,31 @@ use gpui_kit::{
 use llmtodo_api_types::Attachment;
 
 use crate::model::data::IssueId;
-use crate::model::images::{NewImage, Pasted, is_image_file, load, read_file};
+use crate::model::images::{Pasted, is_image_file};
 use crate::shell::tooltip::{Card, with_card};
 use crate::shell::view_events::{ViewEvent, ViewEvents};
 
 /// The images on the clipboard, or `None` when the paste is text: words, or
 /// copied files that are not all images.
 pub fn from_clipboard(item: &ClipboardItem) -> Option<Pasted> {
-    let mut paths: Vec<&PathBuf> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
     let mut image = None;
     let mut text = false;
     for entry in item.entries() {
         match entry {
-            ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths()),
+            ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().iter().cloned()),
             ClipboardEntry::Image(i) => image = image.or(Some(i)),
             ClipboardEntry::String(s) => text |= !s.text().is_empty(),
         }
     }
-    let read: Result<Vec<NewImage>, String> = if !paths.is_empty() {
-        if !paths.iter().all(|p| is_image_file(p)) {
-            return None;
-        }
-        paths.into_iter().map(|p| read_file(p)).collect()
+    if !paths.is_empty() {
+        let images = paths.iter().all(|p| is_image_file(p));
+        images.then_some(Pasted::Files(paths))
     } else if text {
-        return None;
+        None
     } else {
-        load(None, image?.bytes().to_vec()).map(|i| vec![i])
-    };
-    Some(read.map_or_else(Pasted::Refused, Pasted::Images))
+        Some(Pasted::Bytes(image?.bytes().to_vec()))
+    }
 }
 
 /// The width of one image in the strip, and the height of its picture.

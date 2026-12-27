@@ -38,8 +38,15 @@ pub async fn attach_image(
         )),
         e => ApiError::bad_request(e.body_text()),
     })?;
+    // An unknown issue is refused before its image is stored.
+    crate::store::issues::resolve_live(&mut st.pool().acquire().await?, &r).await?;
+    let stored = ops::files::store_images(&st, vec![req]).await?;
     let mut w = Write::begin(&st, &ctx).await?;
-    let id = ops::files::attach_image(&mut w, &r, req).await?;
+    let issue = crate::store::issues::resolve_live(w.c(), &r).await?;
+    let mut id = String::new();
+    for image in stored {
+        id = ops::files::attach_image(&mut w, &issue.id, image).await?;
+    }
     w.commit().await?;
     let mut c = st.pool().acquire().await?;
     Ok(Json(attachments::attachment_by_id(&mut c, &id).await?.1))

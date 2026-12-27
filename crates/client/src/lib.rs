@@ -490,6 +490,16 @@ impl Client {
                 "the path arguments do not match the endpoint's path"
             )
         };
+        self.call_within::<E, P>(args, req, E::LONG).await
+    }
+
+    /// [`Self::call`] with the limit for long work when `long` is set.
+    async fn call_within<E: Endpoint, P: PathArgs>(
+        &self,
+        args: P,
+        req: &E::Request,
+        long: bool,
+    ) -> Result<E::Response> {
         let req = serde_json::to_value(req).map_err(|e| ClientError::Other(e.to_string()))?;
         let mut path = fill_path(E::PATH, &args.values());
         let body = if E::METHOD.has_query() {
@@ -498,7 +508,7 @@ impl Client {
         } else {
             Some(req).filter(|v| !v.is_null())
         };
-        let timeout = if E::LONG {
+        let timeout = if long {
             self.long_timeout
         } else {
             self.timeout
@@ -693,7 +703,9 @@ impl Client {
         self.call::<ep::Frontier, _>((), q).await
     }
     pub async fn create_issue(&self, c: &CreateIssue) -> Result<IssueDetail> {
-        self.call::<ep::CreateIssue, _>((), c).await
+        // Images can take longer than a minute to reach a shared database.
+        self.call_within::<ep::CreateIssue, _>((), c, !c.images.is_empty())
+            .await
     }
     pub async fn issue(&self, r: &str) -> Result<IssueDetail> {
         self.call::<ep::Issue, _>(r, &()).await

@@ -3,12 +3,11 @@
 use llmtodo_api_types::AttachmentId;
 
 use super::*;
-use crate::model::images::{Pasted, place};
+use crate::model::images::{NewImage, Pasted, place};
 
 impl Workspace {
-    /// Links the pasted images in the open editor, in place of the
-    /// selection, and sends them to the server. The link holds the image's
-    /// hash, so it is right before the server answers.
+    /// Reads the pasted images on a background thread, then links them in
+    /// the editor and sends them.
     pub(super) fn paste_images(
         &mut self,
         pasted: Pasted,
@@ -20,13 +19,6 @@ impl Workspace {
         };
         let id = detail.issue;
         cx.notify();
-        let images = match pasted {
-            Pasted::Images(images) => images,
-            Pasted::Refused(why) => {
-                self.message = why.into();
-                return;
-            }
-        };
         // An agent may have claimed the task while the editor was open.
         if !self.editable(id, cx) {
             return;
@@ -35,7 +27,47 @@ impl Workspace {
             self.message = "No server to store the image on".into();
             return;
         }
+        self.message = "Reading the image".into();
+        let read = cx.background_spawn(async move { pasted.read() });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            this.update_in(cx, |this, window, cx| {
+                cx.notify();
+                match read {
+                    Ok(images) => this.link_images(id, images, window, cx),
+                    Err(why) => this.message = why.into(),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Links images in the open editor, in place of the selection, and sends
+    /// them to the server. The link holds the image's hash, so it is right
+    /// before the server answers.
+    fn link_images(
+        &mut self,
+        id: IssueId,
+        images: Vec<NewImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let open = self
+            .detail(cx)
+            .is_some_and(|d| d.issue == id && d.mode == DetailMode::Editing);
+        if !open {
+            self.message = "The editor closed before the image was read. Paste it again".into();
+            return;
+        }
+        if !self.editable(id, cx) {
+            return;
+        }
         let held = self.store.read(cx).images(id);
+        let held: Vec<(&str, &str)> = held
+            .iter()
+            .filter_map(|a| Some((a.title.as_deref()?, a.url.as_str())))
+            .collect();
         let editor = self.task.read(cx).editor.clone();
         let (links, send) = place(images, &editor.read(cx).value(), &held);
         editor.update(cx, |state, cx| state.replace(links, window, cx));

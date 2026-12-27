@@ -817,9 +817,15 @@ async fn images_show_offline_and_replay_with_their_bytes() {
     let url = on_a["url"].as_str().unwrap();
     assert_eq!(file(&a, url).await, (200, offline.clone()));
     assert_eq!(file(&b, url).await.0, 404, "not shared yet");
+    // One attached and removed offline does not come back on replay.
+    let wrong = a.ok("POST", &images, upload(&png("wrong one"))).await;
+    let id = wrong["id"].as_str().unwrap();
+    a.ok("DELETE", &format!("/v1/attachments/{id}"), json!(null))
+        .await;
 
     proxy.restore();
-    a.wait_online().await;
+    let h = a.wait_online().await;
+    assert_eq!(h["database"]["failed"], 0, "{h}");
     assert_eq!(file(&b, url).await, (200, offline.clone()));
     assert_eq!(file(&a, url).await, (200, offline));
     let v = b.ok("GET", &format!("/v1/issues/{x}"), json!({})).await;
