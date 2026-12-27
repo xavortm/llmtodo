@@ -274,6 +274,7 @@ endpoints! {
     AddRelation: Post "/v1/issues/{issue}/relations", "Add a relation", (t::CreateRelation), (t::IssueDetail), "issue relation add";
     RemoveRelation: Post "/v1/issues/{issue}/relations/remove", "Remove a relation", (t::RemoveRelation), (t::IssueDetail), "issue relation remove";
     Attach: Post "/v1/issues/{issue}/attachments", "Attach a link or a local path", (t::CreateAttachment), (t::Attachment), "issue attach";
+    AttachImage: Post "/v1/issues/{issue}/images" [long], "Store an image and attach it to an issue", (t::UploadImage), (t::Attachment), "issue attach --upload";
     Detach: Delete "/v1/attachments/{id}", "Remove an attachment", -, -, "issue detach";
     // sessions
     Session: Get "/v1/sessions/{session}", "Tickets a session touched, with notes", -, (t::SessionView), "session show";
@@ -297,7 +298,7 @@ endpoints! {
     GithubSync: Post "/v1/github/sync" [long], "Poll linked GitHub repos now", -, (t::GithubReport), "github sync";
     // import and files
     ImportLinear: Post "/v1/import/linear" [long], "Import or update everything from Linear. Idempotent by Linear ID", (t::LinearImportRequest), (t::ImportReport), "import linear";
-    File: Get "/v1/files/{hash}", "A stored file, such as an image copied from Linear", -, -, "file get";
+    File: Get "/v1/files/{hash}", "A stored file, such as an image attached to an issue", -, -, "file get";
     // offline mode (LLM-471)
     Outbox: Get "/v1/outbox", "Changes made offline that wait to replay, and those the shared database refused", -, (t::Outbox), "db outbox";
     DropOutbox: Delete "/v1/outbox/{id}", "Discard one change from the outbox. Only after the owner says so", -, (t::Outbox), "db outbox drop";

@@ -67,10 +67,14 @@ pub async fn history(
 pub async fn create(
     State(st): State<AppState>,
     ctx: Ctx,
-    Json(req): Json<CreateIssue>,
+    Json(mut req): Json<CreateIssue>,
 ) -> ApiResult<Json<IssueDetail>> {
+    let images = ops::files::store_images(&st, std::mem::take(&mut req.images)).await?;
     let mut w = Write::begin(&st, &ctx).await?;
     let id = ops::issues::create(&mut w, req, None).await?;
+    for image in images {
+        ops::files::attach_image(&mut w, &id, image).await?;
+    }
     let catalog = w.catalog_for_response().await;
     w.commit().await?;
     issue_detail_with(&st, &id, catalog).await

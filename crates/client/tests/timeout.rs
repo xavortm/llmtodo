@@ -37,5 +37,22 @@ async fn silent_server_times_out_as_unreachable() {
         .expect("the long request hung past its timeout")
         .expect_err("a silent server cannot answer");
     assert_eq!(err.exit_code(), 7);
+
+    // A new issue waits as long as an upload when it brings images, and no
+    // longer than before when it has none.
+    let mut issue: llmtodo_client::types::CreateIssue =
+        serde_json::from_value(serde_json::json!({ "title": "One" })).unwrap();
+    for (images, millis) in [(0, 300), (1, 600)] {
+        issue.images = vec![llmtodo_client::upload_image(None, b"png"); images];
+        let started = Instant::now();
+        client.create_issue(&issue).await.unwrap_err();
+        let took = started.elapsed();
+        let limit = Duration::from_millis(millis);
+        assert!(took >= limit, "{images} images: {took:?}");
+        assert!(
+            took < limit + Duration::from_millis(250),
+            "{images} images: {took:?}"
+        );
+    }
     hold.abort();
 }

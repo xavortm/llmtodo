@@ -60,6 +60,8 @@ impl Workspace {
             ViewEvent::ChangeDependency { id, verb, other } => {
                 self.change_dependency(id, &verb, &other, cx);
             }
+            ViewEvent::PasteImages(pasted) => self.paste_images(pasted, window, cx),
+            ViewEvent::RemoveImage { issue, id } => self.remove_image(issue, id, cx),
             ViewEvent::AnswerQuestion {
                 issue,
                 number,

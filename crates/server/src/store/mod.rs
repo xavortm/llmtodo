@@ -7,6 +7,7 @@ pub mod claims;
 pub mod comments;
 pub mod deps;
 pub mod documents;
+pub mod files;
 pub mod filter;
 pub mod github;
 pub mod import;

@@ -7204,3 +7204,165 @@ async fn a_create_cannot_name_its_own_next_key() {
     assert_eq!(child, "ABC-2");
     t.stop().await;
 }
+
+/// A one-pixel PNG, followed by `tail`, so each test image has its own hash.
+fn png(tail: &[u8]) -> Vec<u8> {
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        .unwrap();
+    bytes.extend_from_slice(tail);
+    bytes
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// LLM-976: an uploaded image is stored by its hash, attached to its issue
+/// under a free name, and served with the type its bytes have.
+#[tokio::test]
+async fn an_uploaded_image_is_attached_and_served() {
+    let t = T::new().await;
+    let o = owner();
+    let k = t.issue("Broken login", json!({})).await;
+    let images = format!("/v1/issues/{k}/images");
+    let first = png(b"1");
+    let a = t
+        .ok(&o, "POST", &images, json!({ "data": b64(&first) }))
+        .await;
+    assert_eq!(a["title"], "image-1.png", "{a}");
+    assert_eq!(a["kind"], "file");
+    assert_eq!(
+        a["metadata"],
+        json!({ "mime": "image/png", "size": first.len() })
+    );
+    let url = a["url"].as_str().unwrap();
+    assert!(url.starts_with("/v1/files/"), "{a}");
+
+    let res = t.http.get(format!("{}{url}", t.url)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "image/png");
+    assert_eq!(res.bytes().await.unwrap().to_vec(), first);
+
+    // The next image gets the next number. The same bytes again keep their
+    // attachment, whatever name comes with them.
+    let b = t
+        .ok(&o, "POST", &images, json!({ "data": b64(&png(b"2")) }))
+        .await;
+    assert_eq!(b["title"], "image-2.png");
+    let again = t
+        .ok(
+            &o,
+            "POST",
+            &images,
+            json!({ "name": "other.png", "data": b64(&first) }),
+        )
+        .await;
+    assert_eq!((&again["id"], &again["title"]), (&a["id"], &a["title"]));
+
+    // Detaching leaves the file, so a link in the text still opens.
+    let id = a["id"].as_str().unwrap();
+    t.ok(&o, "DELETE", &format!("/v1/attachments/{id}"), json!(null))
+        .await;
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{k}"), json!(null))
+        .await;
+    assert_eq!(v["attachments"].as_array().unwrap().len(), 1, "{v}");
+    let res = t.http.get(format!("{}{url}", t.url)).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+
+    // The activity names the image, not its hash.
+    let h = t
+        .ok(&o, "GET", &format!("/v1/issues/{k}/history"), json!(null))
+        .await;
+    assert!(
+        h["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["field"] == "attached" && e["new"]["title"] == "image-1.png"),
+        "{h}"
+    );
+}
+
+/// LLM-976: a Retina screenshot is far over axum's 2 MB default. Bytes that
+/// are no image, such as an SVG with a script, and an image over the limit
+/// are refused, and nothing is attached.
+#[tokio::test]
+async fn image_uploads_are_checked_by_their_bytes_and_size() {
+    let t = T::new().await;
+    let o = owner();
+    let k = t.issue("Sizes", json!({})).await;
+    let images = format!("/v1/issues/{k}/images");
+    let big = png(&vec![7; 8 * 1024 * 1024]);
+    t.ok(
+        &o,
+        "POST",
+        &images,
+        json!({ "name": "big.png", "data": b64(&big) }),
+    )
+    .await;
+    let over = png(&vec![7; 20 * 1024 * 1024]);
+    for (data, says) in [
+        (b64(b"<svg onload=\"alert(1)\"/>"), "not a PNG"),
+        ("not base64!".to_string(), "not base64"),
+        (b64(&over), "the limit is 20 MB"),
+        ("A".repeat(65 * 1024 * 1024), "the limit is 20 MB"),
+    ] {
+        let (s, v) = t
+            .call(
+                &o,
+                "POST",
+                &images,
+                json!({ "name": "x.png", "data": data }),
+            )
+            .await;
+        assert_eq!(s, 422, "{says}: {v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains(says), "{message}");
+    }
+    let v = t
+        .ok(&o, "GET", &format!("/v1/issues/{k}"), json!(null))
+        .await;
+    assert_eq!(v["attachments"].as_array().unwrap().len(), 1, "{v}");
+}
+
+/// LLM-976: a new issue brings its images in the same write. A bad image
+/// creates no issue.
+#[tokio::test]
+async fn a_new_issue_brings_its_images() {
+    let t = T::new().await;
+    let o = owner();
+    let (s, v) = t
+        .call(
+            &o,
+            "POST",
+            "/v1/issues",
+            json!({ "team": "ABC", "title": "Bad", "images": [{ "data": b64(b"text") }] }),
+        )
+        .await;
+    assert_eq!(s, 422, "{v}");
+    let v = t
+        .ok(
+            &o,
+            "POST",
+            "/v1/issues",
+            json!({
+                "team": "ABC",
+                "title": "With images",
+                "images": [
+                    { "name": "a.png", "data": b64(&png(b"a")) },
+                    { "name": "a.png", "data": b64(&png(&vec![1; 3 * 1024 * 1024])) },
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(v["key"], "ABC-1", "the refused create took no number: {v}");
+    let names: Vec<&str> = v["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a.png", "a-2.png"]);
+}

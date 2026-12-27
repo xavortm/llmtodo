@@ -111,7 +111,11 @@ pub async fn attach(
         }
         return Ok(id);
     }
-    let id = new_id();
+    let id = if url.starts_with(llmtodo_core::images::FILES_PATH) {
+        super::files::attachment_id(issue_id, url)
+    } else {
+        new_id()
+    };
     store::attachments::insert(
         w.c(),
         &id,
@@ -130,7 +134,13 @@ pub async fn attach(
         Some(issue_id),
         ActivityField::Attached,
         None,
-        j(json!({ "url": url, "kind": kind })),
+        // A stored image has a name, which says more than its hash.
+        j(match (kind, title) {
+            (AttachmentKind::File, Some(title)) => {
+                json!({ "url": url, "kind": kind, "title": title })
+            }
+            _ => json!({ "url": url, "kind": kind }),
+        }),
     )
     .await?;
     touch_updated(w, issue_id).await?;

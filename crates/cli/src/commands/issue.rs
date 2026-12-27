@@ -83,13 +83,22 @@ pub enum IssueCmd {
     Order(super::order::OrderCmd),
     /// Attach an http(s) link, a PR link, a file:// URL or a local path.
     /// A relative path that exists is made absolute. Each URL once.
+    /// --upload stores an image on the server instead of linking its path,
+    /// so it shows under the description in the app. The answer's `url` is
+    /// its address: name it in the description as `[title](url)`.
     Attach {
         key: String,
+        /// The link or path. With --upload, the path of a PNG, JPEG, GIF or
+        /// WebP image, up to 20 MB.
         url: String,
+        /// The name to show. With --upload, the file's name by default.
         #[arg(long)]
         title: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "upload")]
         kind: Option<AttachmentKind>,
+        /// Store the image at this path on the server.
+        #[arg(long)]
+        upload: bool,
     },
     /// Remove an attachment by its ID.
     Detach { id: String },
@@ -726,7 +735,15 @@ pub async fn run(app: &App, cmd: IssueCmd) -> CliResult {
             url,
             title,
             kind,
+            upload: false,
         } => attach(app, c, &key, &url, title, kind).await?,
+        IssueCmd::Attach {
+            key,
+            url,
+            title,
+            upload: true,
+            ..
+        } => upload_image(app, c, &key, &url, title).await?,
         IssueCmd::Detach { id } => app.out.ser(&c.detach(&id).await?),
         IssueCmd::Ask {
             key,
@@ -793,6 +810,7 @@ async fn create_issue(app: &App, c: &llmtodo_client::Client, a: CreateArgs) -> C
         relations,
         estimate_minutes: a.estimate_minutes,
         estimate_cost_usd: a.estimate_cost,
+        images: Vec::new(),
     };
     let d = c.create_issue(&req).await?;
     app.out.issue_detail(&d);
@@ -954,6 +972,34 @@ async fn attach(
         &c.attach(key, &CreateAttachment { url, title, kind })
             .await?,
     );
+    Ok(())
+}
+
+async fn upload_image(
+    app: &App,
+    c: &llmtodo_client::Client,
+    key: &str,
+    path: &str,
+    title: Option<String>,
+) -> CliResult {
+    // The size first, so a wrong path to a huge file is not read whole.
+    let read = |path: &str| {
+        let size = std::fs::metadata(path)?.len();
+        match llmtodo_core::images::too_big(usize::try_from(size).unwrap_or(usize::MAX)) {
+            Some(reason) => Ok(Err(reason)),
+            None => std::fs::read(path).map(Ok),
+        }
+    };
+    let bytes = read(path)
+        .map_err(|e: std::io::Error| CliError::Usage(format!("cannot read {path}: {e}")))?
+        .map_err(|reason| CliError::Usage(format!("{path}: {reason}")))?;
+    let name = title.or_else(|| {
+        std::path::Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    });
+    let image = llmtodo_client::upload_image(name, &bytes);
+    app.out.ser(&c.attach_image(key, &image).await?);
     Ok(())
 }
 

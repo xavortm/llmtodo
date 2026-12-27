@@ -9,9 +9,11 @@ use crate::{App, CliError, CliResult};
 
 #[derive(Subcommand)]
 pub enum FileCmd {
-    /// Save a stored file. Without --output it writes the raw bytes to
-    /// stdout, which must then be a pipe or a file, not a terminal.
+    /// Save a stored file, such as an image in a description. Without
+    /// --output it writes the raw bytes to stdout, which must then be a pipe
+    /// or a file, not a terminal.
     Get {
+        /// The file's hash, or its address, such as `/v1/files/<hash>`.
         hash: String,
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
@@ -29,6 +31,15 @@ fn check_stdout(output: &Option<PathBuf>, terminal: bool) -> CliResult<()> {
     Ok(())
 }
 
+/// The hash in a stored file's address, as a description or an attachment
+/// holds it, or `address` itself.
+fn hash_of(address: &str) -> &str {
+    let address = address.trim();
+    address
+        .rsplit_once(llmtodo_core::images::FILES_PATH)
+        .map_or(address, |(_, hash)| hash)
+}
+
 pub async fn run(app: &App, cmd: FileCmd) -> CliResult {
     match cmd {
         FileCmd::Get { hash, output } => {
@@ -39,7 +50,7 @@ pub async fn run(app: &App, cmd: FileCmd) -> CliResult {
             }
             check_stdout(&output, std::io::stdout().is_terminal())?;
             let c = app.client().await?;
-            let bytes = c.file(&hash).await?;
+            let bytes = c.file(hash_of(&hash)).await?;
             match output {
                 Some(p) => std::fs::write(&p, &bytes)?,
                 None => std::io::Write::write_all(&mut std::io::stdout(), &bytes)?,
@@ -52,6 +63,13 @@ pub async fn run(app: &App, cmd: FileCmd) -> CliResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_named_by_hash_or_address() {
+        assert_eq!(hash_of("0f3a"), "0f3a");
+        assert_eq!(hash_of(" /v1/files/0f3a "), "0f3a");
+        assert_eq!(hash_of("http://127.0.0.1:7878/v1/files/0f3a"), "0f3a");
+    }
 
     #[test]
     fn raw_bytes_never_go_to_a_terminal() {

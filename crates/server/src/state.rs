@@ -125,6 +125,21 @@ impl Inner {
         self.is_primary.load(Ordering::SeqCst)
     }
 
+    /// Refuses a machine that is not the primary copy, and keeps a pull from
+    /// replacing the database while the guard lives. Drop it before
+    /// [`Write::begin`], which takes its own.
+    pub async fn writable(&self) -> ApiResult<tokio::sync::OwnedRwLockReadGuard<()>> {
+        // Take the guard before the check, so a pull cannot start between them.
+        let guard = self.writes.clone().read_owned().await;
+        if !self.primary() {
+            return Err(ApiError::new(
+                ErrorCode::NotPrimary,
+                "this machine is not the primary copy; run `llmtodo sync pull` to take over",
+            ));
+        }
+        Ok(guard)
+    }
+
     /// True while the server works on its offline copy (LLM-471).
     pub fn is_offline(&self) -> bool {
         self.shared.as_ref().is_some_and(|s| s.is_offline())
@@ -438,14 +453,7 @@ pub struct Mark {
 
 impl<'a> Write<'a> {
     pub async fn begin(state: &AppState, ctx: &'a Ctx) -> ApiResult<Self> {
-        // Take the guard before the check, so a pull cannot start between them.
-        let guard = state.writes.clone().read_owned().await;
-        if !state.primary() {
-            return Err(ApiError::new(
-                ErrorCode::NotPrimary,
-                "this machine is not the primary copy; run `llmtodo sync pull` to take over",
-            ));
-        }
+        let guard = state.writable().await?;
         let queue = state.write_queue.clone().lock_owned().await;
         let tx = state.pool().begin_write().await?;
         let prefetch = tx

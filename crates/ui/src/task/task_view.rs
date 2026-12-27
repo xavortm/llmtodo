@@ -733,6 +733,17 @@ impl TaskView {
             })
         });
         let review_panel = review_panel.flatten();
+        let images = {
+            let store = self.store.read(cx);
+            crate::task::images::strip(
+                issue.id,
+                &store.images(issue.id),
+                store.server_url.as_deref(),
+                issue.claim.is_some(),
+                &self.events,
+                cx,
+            )
+        };
         // With animations on, each panel eases to its height on a move to
         // another task.
         let motion = &self.panel_motion;
@@ -822,7 +833,10 @@ impl TaskView {
                                 .when(dragged, |this| {
                                     this.min_h(gpui_kit::rems(panel_resize::BODY_MIN_REM))
                                 })
-                                .child(body),
+                                .child(body)
+                                // Under the text in the preview and in the
+                                // editor, so a pasted image shows at once.
+                                .children(images),
                         )
                     }),
             )
@@ -1885,6 +1899,7 @@ impl TaskView {
             };
         }
 
+        let events = self.events.clone();
         let wrapper = div()
             .flex_1()
             .min_h_0()
@@ -1928,7 +1943,15 @@ impl TaskView {
             ed::DeleteToNextWordEnd,
             ed::DeleteToPreviousWordStart
         )
-        .child(Editor::new(&self.editor).bordered(false).h_full())
+        .child(Editor::new(&self.editor).bordered(false).h_full().on_paste(
+            move |item, window, cx| match crate::task::images::from_clipboard(item) {
+                Some(pasted) => {
+                    events.emit(ViewEvent::PasteImages(pasted), window, cx);
+                    true
+                }
+                None => false,
+            },
+        ))
     }
 
     /// A canvas that records the preview's width after layout.

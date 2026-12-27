@@ -43,8 +43,9 @@ use crate::store::backend::Pool;
 /// The copy's file name in the data folder.
 pub const MIRROR_FILE: &str = "mirror.db";
 
-/// The biggest request body offline mode buffers.
-const BODY_LIMIT: usize = 64 * 1024 * 1024;
+/// The biggest request body offline mode buffers, and the biggest one a
+/// route with images reads.
+pub const BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// More changed events than this since the last refresh, and the copy is
 /// written again whole instead.
@@ -383,6 +384,7 @@ async fn refresh(state: &AppState) -> anyhow::Result<()> {
             .execute(&mut m)
             .await?;
         store::transfer::refresh_issues(&mut p, &mut m, &issues).await?;
+        store::transfer::refresh_files(&mut p, &mut m, &issues).await?;
         if catalog {
             store::transfer::refresh_catalog(&mut p, &mut m).await?;
         } else if !issues.is_empty() {

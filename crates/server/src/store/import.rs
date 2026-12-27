@@ -15,29 +15,6 @@ pub async fn source_hash(c: &mut Conn, url: &str) -> ApiResult<Option<String>> {
     )
 }
 
-/// Records a file. `content` holds its bytes on a shared database, so every
-/// server can serve it, and is `None` on SQLite, which keeps them in the
-/// data folder's `files/`.
-pub async fn insert_file(
-    c: &mut Conn,
-    hash: &str,
-    mime: Option<String>,
-    size: i64,
-    url: &str,
-    content: Option<Vec<u8>>,
-) -> ApiResult<()> {
-    backend::query("INSERT INTO files (hash, mime, size, original_url, created_at, content) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (hash) DO UPDATE SET original_url = coalesce(files.original_url, excluded.original_url), content = coalesce(files.content, excluded.content)")
-        .bind(hash)
-        .bind(mime)
-        .bind(size)
-        .bind(url)
-        .bind(now())
-        .bind(content)
-        .execute(&mut *c)
-        .await?;
-    Ok(())
-}
-
 pub async fn link_file_source(c: &mut Conn, url: &str, hash: &str) -> ApiResult<()> {
     backend::query("INSERT INTO file_sources (url, hash) VALUES (?, ?) ON CONFLICT (url) DO UPDATE SET hash = excluded.hash")
         .bind(url)
@@ -789,24 +766,4 @@ pub async fn insert_comment(
         .execute(&mut *c)
         .await?;
     Ok(())
-}
-
-/// A file's bytes, when the database holds them.
-pub async fn file_content(c: &mut Conn, hash: &str) -> ApiResult<Option<Vec<u8>>> {
-    Ok(
-        backend::query_scalar::<Option<Vec<u8>>>("SELECT content FROM files WHERE hash = ?")
-            .bind(hash)
-            .fetch_optional(&mut *c)
-            .await?
-            .flatten(),
-    )
-}
-
-pub async fn file_mime(c: &mut Conn, hash: &str) -> ApiResult<Option<Option<String>>> {
-    Ok(
-        backend::query_scalar("SELECT mime FROM files WHERE hash = ?")
-            .bind(hash)
-            .fetch_optional(&mut *c)
-            .await?,
-    )
 }

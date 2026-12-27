@@ -67,6 +67,10 @@ const LOCAL_SETTINGS: &str = "key NOT LIKE 'sync\\_%' ESCAPE '\\'";
 
 const PAGE: i64 = 400;
 
+/// About how many bytes of stored files one page of `files` holds. One
+/// statement has to fit in memory and in Postgres's 1 GB message.
+const PAGE_BYTES: i64 = 32 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Int,
@@ -261,17 +265,24 @@ pub async fn copy_workspace(
         } else {
             String::new()
         };
+        let mut pages = if table.name == "files" {
+            file_pages(from, table.order).await?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
         let mut copied = 0u64;
         let mut offset = 0i64;
         // IDs of this table's rows written so far, for its late columns.
         let mut written = std::collections::HashSet::new();
         loop {
+            let page = pages.next().unwrap_or(PAGE);
             let rows = backend::query(crate::sql!(
                 "SELECT {list} FROM {}{filter} ORDER BY {} LIMIT ? OFFSET ?",
                 table.name,
                 table.order
             ))
-            .bind(PAGE)
+            .bind(page)
             .bind(offset)
             .fetch_all(&mut *from)
             .await?;
@@ -326,7 +337,7 @@ pub async fn copy_workspace(
             }
             insert.build().execute(&mut *to).await?;
             copied += rows.len() as u64;
-            offset += PAGE;
+            offset += page;
         }
         report.tables.push((table.name.to_string(), copied));
     }
@@ -527,6 +538,56 @@ pub async fn refresh_issues(from: &mut Conn, to: &mut Conn, issue_ids: &[String]
     Ok(())
 }
 
+/// How many rows of `files` each page takes, in `order`, so a page holds
+/// about [`PAGE_BYTES`] of content. A bigger file is a page of its own.
+async fn file_pages(c: &mut Conn, order: &str) -> ApiResult<Vec<i64>> {
+    let sizes: Vec<i64> =
+        backend::query_scalar(crate::sql!("SELECT size FROM files ORDER BY {order}"))
+            .fetch_all(&mut *c)
+            .await?;
+    Ok(split_pages(&sizes))
+}
+
+fn split_pages(sizes: &[i64]) -> Vec<i64> {
+    let mut pages = Vec::new();
+    let (mut rows, mut bytes) = (0, 0);
+    for size in sizes {
+        if rows > 0 && (rows == PAGE || bytes + size > PAGE_BYTES) {
+            pages.push(rows);
+            (rows, bytes) = (0, 0);
+        }
+        rows += 1;
+        bytes += size;
+    }
+    if rows > 0 {
+        pages.push(rows);
+    }
+    pages
+}
+
+/// Copies the stored files that `issue_ids` attach and `to` lacks, with
+/// their bytes. A file never changes under its hash, so one that `to` holds
+/// is not read again.
+pub async fn refresh_files(from: &mut Conn, to: &mut Conn, issue_ids: &[String]) -> ApiResult<()> {
+    let path = llmtodo_core::images::FILES_PATH;
+    for chunk in issue_ids.chunks(100) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let at = path.len() + 1;
+        let mut q = backend::query_scalar::<String>(crate::sql!(
+            "SELECT DISTINCT substr(url, {at}) FROM attachments
+             WHERE issue_id IN ({marks}) AND url LIKE '{path}%'
+               AND substr(url, {at}) NOT IN (SELECT hash FROM files)"
+        ));
+        for id in chunk {
+            q = q.bind(id.clone());
+        }
+        for hash in q.fetch_all(&mut *to).await? {
+            replace_where(from, to, "files", "hash = ?", &[Arg::Text(Some(hash))]).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies the teams whole. A new issue or a team move advances its team's
 /// number counter, which an issue's own rows do not carry.
 pub async fn refresh_teams(from: &mut Conn, to: &mut Conn) -> ApiResult<()> {
@@ -558,4 +619,20 @@ pub async fn refresh_activity(
         &[Arg::Int(Some(seq)), Arg::Int(Some(upto))],
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_of_files_stays_small_in_rows_and_bytes() {
+        const MB: i64 = 1024 * 1024;
+        assert!(split_pages(&[]).is_empty());
+        assert_eq!(split_pages(&[1; 900]), [400, 400, 100]);
+        // Three of 12 MB do not fit in 32 MB, and a file over the limit
+        // goes alone.
+        let sizes = [12 * MB, 12 * MB, 12 * MB, 40 * MB, MB, MB];
+        assert_eq!(split_pages(&sizes), [2, 1, 1, 2]);
+    }
 }

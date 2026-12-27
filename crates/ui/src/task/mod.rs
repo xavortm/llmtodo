@@ -2,6 +2,7 @@
 
 pub mod fold_highlighter;
 pub mod history;
+pub mod images;
 pub mod panel_motion;
 pub mod panel_resize;
 pub mod parts;
@@ -11,6 +12,9 @@ pub mod sections;
 pub mod tab_bar;
 pub mod task_view;
 pub mod vim_editor;
+
+#[cfg(test)]
+mod images_tests;
 
 #[cfg(test)]
 mod wrap_tests;

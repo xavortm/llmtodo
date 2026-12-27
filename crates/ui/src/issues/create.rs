@@ -23,6 +23,10 @@ use gpui_kit::{
     Subscription, Window, actions, div, relative, rems,
 };
 use llmtodo_api_types::Priority;
+use llmtodo_core::MAX_IMAGES_BYTES;
+
+use crate::model::images::{NamedImage, NewImage, Pasted, place};
+use crate::task::images::from_clipboard;
 
 pub const CONTEXT: &str = "CreateForm";
 
@@ -74,7 +78,12 @@ pub fn priority(word: &str) -> Option<Priority> {
 pub enum CreateEvent {
     /// Create an issue from this text. The form stays open, so a refused
     /// title keeps what the owner typed.
-    Submit { text: String, description: String },
+    Submit {
+        text: String,
+        description: String,
+        /// The images the description links (LLM-976).
+        images: Vec<NamedImage>,
+    },
 }
 
 /// The team and project a new issue goes to. Kept text belongs to one.
@@ -85,11 +94,19 @@ pub type PlaceKey = (Option<SharedString>, Option<SharedString>);
 struct Kept {
     title: String,
     description: String,
+    images: Vec<NamedImage>,
 }
 
 pub struct CreateForm {
     pub input: Entity<InputState>,
     pub description: Entity<TextareaState>,
+    /// Every image pasted since the form opened. One whose link is cut stays,
+    /// because an undo can bring the link back.
+    images: Vec<NamedImage>,
+    /// How many pastes are being read, and which opening of the form they
+    /// belong to.
+    reading: usize,
+    opened: usize,
     open: bool,
     /// Where the issue goes, such as `in llmtodo, project App`.
     place: SharedString,
@@ -133,6 +150,9 @@ impl CreateForm {
         Self {
             input,
             description,
+            images: Vec::new(),
+            reading: 0,
+            opened: 0,
             open: false,
             place: "".into(),
             key: (None, None),
@@ -167,6 +187,9 @@ impl CreateForm {
         let kept = self.kept.get(&key).cloned().unwrap_or_default();
         self.key = key;
         self.notice = None;
+        self.images = kept.images;
+        self.reading = 0;
+        self.opened += 1;
         self.description.update(cx, |state, cx| {
             state.set_value(kept.description, window, cx)
         });
@@ -182,10 +205,13 @@ impl CreateForm {
         if !self.open {
             return;
         }
+        let description = self.description.read(cx).value().to_string();
         let kept = Kept {
             title: self.input.read(cx).value().to_string(),
-            description: self.description.read(cx).value().to_string(),
+            images: self.linked_images(&description),
+            description,
         };
+        self.images.clear();
         if kept.title.trim().is_empty() && kept.description.trim().is_empty() {
             self.kept.remove(&self.key);
         } else {
@@ -197,6 +223,7 @@ impl CreateForm {
     /// Closes the form after its issue went out, so the text is not kept.
     pub fn close_sent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.kept.remove(&self.key);
+        self.images.clear();
         self.hide(window, cx);
     }
 
@@ -231,8 +258,75 @@ impl CreateForm {
             self.input.update(cx, |state, cx| state.focus(window, cx));
             return;
         }
+        if self.reading > 0 {
+            self.show_notice("Wait until the pasted image is read".into(), cx);
+            return;
+        }
         let description = self.description.read(cx).value().trim().to_string();
-        cx.emit(CreateEvent::Submit { text, description });
+        // An image whose link the owner deleted stays behind.
+        let images = self.linked_images(&description);
+        cx.emit(CreateEvent::Submit {
+            text,
+            description,
+            images,
+        });
+    }
+
+    fn linked_images(&self, description: &str) -> Vec<NamedImage> {
+        self.images
+            .iter()
+            .filter(|i| description.contains(&i.url))
+            .cloned()
+            .collect()
+    }
+
+    /// Reads pasted images on a background thread, then links them.
+    fn paste_images(&mut self, pasted: Pasted, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading += 1;
+        let opened = self.opened;
+        let read = cx.background_spawn(async move { pasted.read() });
+        cx.spawn_in(window, async move |this, cx| {
+            let read = read.await;
+            this.update_in(cx, |this, window, cx| {
+                // The form closed meanwhile, and may be open for another
+                // issue now.
+                if !this.open || this.opened != opened {
+                    return;
+                }
+                this.reading -= 1;
+                match read {
+                    Ok(images) => this.link_images(images, window, cx),
+                    Err(why) => this.show_notice(why.into(), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Links images in the description, in place of the selection.
+    fn link_images(&mut self, images: Vec<NewImage>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.description.read(cx).value();
+        let held: Vec<(&str, &str)> = self
+            .images
+            .iter()
+            .map(|i| (i.name.as_str(), i.url.as_str()))
+            .collect();
+        let (links, new) = place(images, &text, &held);
+        let bytes = |images: &[NamedImage]| images.iter().map(|i| i.bytes.len()).sum::<usize>();
+        // An image pasted again after its link was cut counts again.
+        let linked = self.linked_images(&format!("{text}{links}"));
+        if bytes(&linked) + bytes(&new) > MAX_IMAGES_BYTES {
+            let limit = MAX_IMAGES_BYTES / (1024 * 1024);
+            let notice = format!(
+                "The images of a new issue can be {limit} MB together. Create it, then paste the rest"
+            );
+            return self.show_notice(notice.into(), cx);
+        }
+        self.images.extend(new);
+        self.clear_notice(cx);
+        self.description
+            .update(cx, |state, cx| state.replace(links, window, cx));
     }
 
     /// Tab and Shift-Tab move between the title and the description.
@@ -259,6 +353,7 @@ impl Render for CreateForm {
                 muted,
             ),
         };
+        let form = cx.entity().downgrade();
         let root = div()
             .absolute()
             .top_12()
@@ -311,7 +406,17 @@ impl Render for CreateForm {
                                 Textarea::new(&self.description)
                                     .h(rems(20.))
                                     .flex_shrink(1.)
-                                    .min_h_0(),
+                                    .min_h_0()
+                                    .on_paste(move |item, window, cx| {
+                                        let Some(pasted) = from_clipboard(item) else {
+                                            return false;
+                                        };
+                                        form.update(cx, |form, cx| {
+                                            form.paste_images(pasted, window, cx)
+                                        })
+                                        .ok();
+                                        true
+                                    }),
                             ),
                     )
                     .child(

@@ -299,12 +299,13 @@ Take every sub-issue of an epic out of the order
 
 ### `llmtodo issue attach`
 
-Attach an http(s) link, a PR link, a file:// URL or a local path. A relative path that exists is made absolute. Each URL once
+Attach an http(s) link, a PR link, a file:// URL or a local path. A relative path that exists is made absolute. Each URL once. --upload stores an image on the server instead of linking its path, so it shows under the description in the app. The answer's `url` is its address: name it in the description as `[title](url)`
 
 - `<key>`
-- `<url>`
-- `--title <title>`
+- `<url>`: The link or path. With --upload, the path of a PNG, JPEG, GIF or WebP image, up to 20 MB
+- `--title <title>`: The name to show. With --upload, the file's name by default
 - `--kind <kind>`
+- `--upload` (one of: true, false): Store the image at this path on the server
 
 ### `llmtodo issue detach`
 
@@ -851,9 +852,9 @@ Copy issues, comments, relations, attachments, labels, projects, documents and m
 
 ### `llmtodo file get`
 
-Save a stored file. Without --output it writes the raw bytes to stdout, which must then be a pipe or a file, not a terminal
+Save a stored file, such as an image in a description. Without --output it writes the raw bytes to stdout, which must then be a pipe or a file, not a terminal
 
-- `<hash>`
+- `<hash>`: The file's hash, or its address, such as `/v1/files/<hash>`
 - `-o, --output <output>`
 
 ### `llmtodo prune`
@@ -946,6 +947,7 @@ Send a raw API request, such as `llmtodo api GET /v1/teams`
 | POST | `/v1/issues/{issue}/relations` | `issue relation add` | Add a relation |
 | POST | `/v1/issues/{issue}/relations/remove` | `issue relation remove` | Remove a relation |
 | POST | `/v1/issues/{issue}/attachments` | `issue attach` | Attach a link or a local path |
+| POST | `/v1/issues/{issue}/images` | `issue attach --upload` | Store an image and attach it to an issue |
 | DELETE | `/v1/attachments/{id}` | `issue detach` | Remove an attachment |
 | GET | `/v1/sessions/{session}` | `session show` | Tickets a session touched, with notes |
 | POST | `/v1/sessions/{session}/notes` | `session note` | Add a note to a session |
@@ -962,7 +964,7 @@ Send a raw API request, such as `llmtodo api GET /v1/teams`
 | GET | `/v1/github/status` | `github status` | The last GitHub poll and why it is paused, if it is |
 | POST | `/v1/github/sync` | `github sync` | Poll linked GitHub repos now |
 | POST | `/v1/import/linear` | `import linear` | Import or update everything from Linear. Idempotent by Linear ID |
-| GET | `/v1/files/{hash}` | `file get` | A stored file, such as an image copied from Linear |
+| GET | `/v1/files/{hash}` | `file get` | A stored file, such as an image attached to an issue |
 | GET | `/v1/outbox` | `db outbox` | Changes made offline that wait to replay, and those the shared database refused |
 | DELETE | `/v1/outbox/{id}` | `db outbox drop` | Discard one change from the outbox. Only after the owner says so |
 | POST | `/v1/prune` | `prune` | Permanently delete trashed issues or old revisions. Owner only |

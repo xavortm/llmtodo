@@ -296,6 +296,13 @@ async fn every_route_is_called_by_its_command() {
         &["issue", "attach", "LLM-1", "https://example.com/x"],
     );
     let a = id(&a);
+    let image = h.dir.path().join("shot.png");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\n").unwrap();
+    let image = image.to_str().unwrap().to_string();
+    h.run(
+        "issue attach --upload",
+        &["issue", "attach", "LLM-1", &image, "--upload"],
+    );
     h.run("issue detach", &["issue", "detach", &a]);
     h.run("issue delete", &["issue", "delete", "LLM-2"]);
     h.run("issue restore", &["issue", "restore", "LLM-2"]);

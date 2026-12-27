@@ -9,6 +9,7 @@ pub mod attachments;
 pub mod claims;
 pub mod comments;
 pub mod documents;
+pub mod files;
 pub mod issues;
 pub mod labels;
 pub mod order;
