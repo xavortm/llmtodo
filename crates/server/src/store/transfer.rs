@@ -527,6 +527,29 @@ pub async fn refresh_issues(from: &mut Conn, to: &mut Conn, issue_ids: &[String]
     Ok(())
 }
 
+/// Copies the stored files that `issue_ids` attach and `to` lacks, with
+/// their bytes. A file never changes under its hash, so one that `to` holds
+/// is not read again.
+pub async fn refresh_files(from: &mut Conn, to: &mut Conn, issue_ids: &[String]) -> ApiResult<()> {
+    let path = llmtodo_core::images::FILES_PATH;
+    for chunk in issue_ids.chunks(100) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let at = path.len() + 1;
+        let mut q = backend::query_scalar::<String>(crate::sql!(
+            "SELECT DISTINCT substr(url, {at}) FROM attachments
+             WHERE issue_id IN ({marks}) AND url LIKE '{path}%'
+               AND substr(url, {at}) NOT IN (SELECT hash FROM files)"
+        ));
+        for id in chunk {
+            q = q.bind(id.clone());
+        }
+        for hash in q.fetch_all(&mut *to).await? {
+            replace_where(from, to, "files", "hash = ?", &[Arg::Text(Some(hash))]).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Copies the teams whole. A new issue or a team move advances its team's
 /// number counter, which an issue's own rows do not carry.
 pub async fn refresh_teams(from: &mut Conn, to: &mut Conn) -> ApiResult<()> {

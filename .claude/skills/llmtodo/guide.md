@@ -119,9 +119,20 @@ Other writes:
 ```sh
 llmtodo issue update ABC-12 --status "In Review" --add-label Area/cli --remove-label Area/app
 llmtodo issue attach ABC-12 https://github.com/owner/repo/pull/7
+llmtodo issue attach ABC-12 shot.png --upload                 # stores an image, see below
 llmtodo issue relation add ABC-12 blocked-by ABC-9
 llmtodo issue update ABC-12 --status Done                     # ends your claim
 ```
+
+### Images
+
+A description can link an image, such as `[image-1.png](/v1/files/<hash>)`. The owner pastes screenshots this way. Look at each one before you work on the ticket: save it to a temporary folder, then open the file.
+
+```sh
+llmtodo file get /v1/files/<hash> -o "$TMPDIR/image-1.png"
+```
+
+`issue view --json` lists every attached image under `attachments`, with a `metadata.mime` such as `image/png`. To add an image, run `issue attach <KEY> <path> --upload`. It prints the attachment. Link its `url` in the text as `[title](url)`. It takes PNG, JPEG, GIF and WebP up to 20 MB.
 
 When a ticket has UI work the owner can review, do not mark it Done after it lands. Write its review section first, then move it to a review status. The next section explains both.
 

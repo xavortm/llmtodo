@@ -333,6 +333,7 @@ pub async fn create(
     for (kind, other) in relations {
         relations::add(w, &id, kind, &other).await?;
     }
+    super::files::attach_images(w, &id, req.images).await?;
     Ok(id)
 }
 

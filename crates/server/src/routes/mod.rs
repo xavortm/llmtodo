@@ -101,7 +101,7 @@ fn handlers() -> Vec<(Method, &'static str, MethodRouter<AppState>)> {
         on::<ep::QueryIssues, _>(issues::query),
         on::<ep::QueryIssueIds, _>(issues::query_ids),
         on::<ep::Frontier, _>(issues::frontier),
-        on::<ep::CreateIssue, _>(issues::create),
+        with_images(on::<ep::CreateIssue, _>(issues::create)),
         on::<ep::Issue, _>(issues::view),
         on::<ep::UpdateIssue, _>(issues::update),
         on::<ep::DeleteIssue, _>(issues::delete),
@@ -124,6 +124,7 @@ fn handlers() -> Vec<(Method, &'static str, MethodRouter<AppState>)> {
         on::<ep::AddRelation, _>(relations::add_relation),
         on::<ep::RemoveRelation, _>(relations::remove_relation),
         on::<ep::Attach, _>(attachments::attach),
+        with_images(on::<ep::AttachImage, _>(attachments::attach_image)),
         on::<ep::Detach, _>(attachments::detach),
         on::<ep::Session, _>(sessions::show_session),
         on::<ep::AddSessionNote, _>(sessions::add_session_note),
@@ -159,6 +160,15 @@ fn on<E: Endpoint, T: 'static>(
         Method::Delete => delete(h),
     };
     (E::METHOD, E::PATH, m)
+}
+
+/// Lets a route read a body with images in it. The other routes keep axum's
+/// limit of 2 MB.
+fn with_images(
+    (method, path, h): (Method, &'static str, MethodRouter<AppState>),
+) -> (Method, &'static str, MethodRouter<AppState>) {
+    let limit = axum::extract::DefaultBodyLimit::max(crate::offline::BODY_LIMIT);
+    (method, path, h.layer(limit))
 }
 
 pub fn router(state: AppState) -> Router {

@@ -157,12 +157,14 @@ impl Workspace {
                     git,
                     sessions,
                     preview_build,
+                    attachments,
                 } = *parts;
                 let issue = Issue::from_api(&issue, &self.store.read(cx).catalog);
                 let id = issue.id;
                 self.store.update(cx, |store, cx| {
                     store.set_detail(id, relations, reviews, git, sessions);
                     store.set_preview_build(id, preview_build);
+                    store.set_attachments(id, attachments);
                     cx.notify();
                 });
                 self.receive_issue(issue, cx);
@@ -519,6 +521,9 @@ impl Workspace {
         }
         if kind == WriteKind::Review {
             self.review_done(&key, cx);
+        }
+        if kind == WriteKind::AttachImage {
+            self.message = format!("Attached the image to {key}").into();
         }
         if kind == WriteKind::Description {
             let id = self.store.read(cx).by_key(&key).map(|i| i.id);

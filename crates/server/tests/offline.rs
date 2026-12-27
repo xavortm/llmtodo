@@ -769,3 +769,62 @@ async fn usage_written_offline_is_sent_again_and_counted_once() {
     a.stop().await;
     b.stop().await;
 }
+
+/// LLM-976: the copy holds the images that other laptops attach, so they
+/// show offline. An image attached offline reaches the shared database on
+/// replay, with its bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn images_show_offline_and_replay_with_their_bytes() {
+    let Some(admin) = admin_url() else {
+        eprintln!("skipped: set LLMTODO_TEST_POSTGRES_URL");
+        return;
+    };
+    let db = llmtodo_server::db::create_test_database(&admin)
+        .await
+        .unwrap();
+    let (_, target) = through(&db, 0);
+    let proxy = Proxy::start(target).await;
+    let (proxied, _) = through(&db, proxy.port);
+    let a = Server::start(&proxied, "laptop-a", true).await;
+    let b = Server::start(&db, "laptop-b", false).await;
+    a.team().await;
+    let x = a.issue("No image yet", "").await;
+    a.wait_for_copy(&[&x], &["No image yet"]).await;
+
+    let png = |tail: &str| [b"\x89PNG\r\n\x1a\n", tail.as_bytes()].concat();
+    let upload =
+        |bytes: &[u8]| json!({ "data": base64::engine::general_purpose::STANDARD.encode(bytes) });
+    let file = async |s: &Server, url: &str| {
+        let res = s.http.get(format!("{}{url}", s.url)).send().await.unwrap();
+        (res.status().as_u16(), res.bytes().await.unwrap().to_vec())
+    };
+    let images = format!("/v1/issues/{x}/images");
+    let (online, offline) = (png("from laptop b"), png("made offline"));
+    let on_b = b.ok("POST", &images, upload(&online)).await;
+    b.ok(
+        "PATCH",
+        &format!("/v1/issues/{x}"),
+        json!({ "title": "Has an image" }),
+    )
+    .await;
+    a.wait_for_copy(&[&x], &["Has an image"]).await;
+
+    proxy.cut();
+    let url = on_b["url"].as_str().unwrap();
+    assert_eq!(file(&a, url).await, (200, online), "read from the copy");
+    let on_a = a.ok("POST", &images, upload(&offline)).await;
+    assert_eq!(on_a["title"], "image-2.png", "{on_a}");
+    let url = on_a["url"].as_str().unwrap();
+    assert_eq!(file(&a, url).await, (200, offline.clone()));
+    assert_eq!(file(&b, url).await.0, 404, "not shared yet");
+
+    proxy.restore();
+    a.wait_online().await;
+    assert_eq!(file(&b, url).await, (200, offline.clone()));
+    assert_eq!(file(&a, url).await, (200, offline));
+    let v = b.ok("GET", &format!("/v1/issues/{x}"), json!({})).await;
+    assert_eq!(v["attachments"].as_array().unwrap().len(), 2, "{v}");
+
+    a.stop().await;
+    b.stop().await;
+}

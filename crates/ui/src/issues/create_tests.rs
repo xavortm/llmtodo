@@ -698,3 +698,52 @@ fn the_first_issue_with_no_team_asks_for_the_first_team(cx: &mut TestAppContext)
         other => panic!("expected CreateFirstTeam, got {other:?}"),
     }
 }
+
+/// LLM-976: images pasted into a new issue's description go out with it.
+/// One whose link was deleted does not.
+#[gpui_kit::test]
+fn pasted_images_go_out_with_the_new_issue(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardItem, Image, ImageFormat};
+    let (handle, view, mut requests) = open(cx);
+    let paste = |tail: &str, cx: &mut TestAppContext| {
+        let bytes = [b"\x89PNG\r\n\x1a\n", tail.as_bytes()].concat();
+        let image = Image::from_bytes(ImageFormat::Png, bytes);
+        cx.update_window(handle, |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+            window.press("cmd-v", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("c", cx);
+        window.render_frame(cx);
+        window.input("Broken page", cx);
+        window.press("tab", cx);
+    })
+    .unwrap();
+    paste("one", cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    paste("two", cx);
+    let text = cx.read(|cx| view.read(cx).create_description(cx));
+    assert!(text.starts_with("[image-1.png](/v1/files/"), "{text}");
+    cx.update_window(handle, |_, window, cx| window.press("cmd-enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let create = created(&mut requests).expect("a create request");
+    assert_eq!(create.description, text);
+    let images: Vec<_> = create.images.iter().map(|i| i.name.as_deref()).collect();
+    assert_eq!(images, [Some("image-1.png")]);
+    let (_, expected) = crate::model::images::place(
+        vec![crate::model::images::load(None, b"\x89PNG\r\n\x1a\ntwo".to_vec()).unwrap()],
+        "",
+        &[],
+    );
+    assert!(text.contains(&expected[0].url), "{text}");
+}

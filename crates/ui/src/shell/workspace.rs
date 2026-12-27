@@ -72,6 +72,7 @@ mod agents;
 mod bars;
 mod commands;
 mod events;
+mod images;
 mod keys;
 mod render;
 mod review_batch;
@@ -709,8 +710,12 @@ impl Workspace {
                 move |_, _, cx| claims.update(cx, |_, cx| cx.notify())
             }),
             cx.subscribe_in(&create, window, |this, form, event, window, cx| {
-                let CreateEvent::Submit { text, description } = event;
-                let sent = this.create_issue(text, description, window, cx);
+                let CreateEvent::Submit {
+                    text,
+                    description,
+                    images,
+                } = event;
+                let sent = this.create_issue_with(text, description, images, window, cx);
                 let message = this.message.clone();
                 form.update(cx, |form, cx| {
                     if sent {
@@ -4247,6 +4252,18 @@ impl Workspace {
         &mut self,
         text: &str,
         description: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.create_issue_with(text, description, &[], window, cx)
+    }
+
+    /// [`Self::create_issue`] with the images the description links.
+    pub fn create_issue_with(
+        &mut self,
+        text: &str,
+        description: &str,
+        images: &[crate::model::images::NamedImage],
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -4311,6 +4328,10 @@ impl Workspace {
                 relations: Default::default(),
                 estimate_minutes: None,
                 estimate_cost_usd: None,
+                images: images
+                    .iter()
+                    .map(|i| llmtodo_client::upload_image(Some(i.name.clone()), &i.bytes))
+                    .collect(),
             })
         })();
         let mut sent = false;

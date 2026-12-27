@@ -2750,3 +2750,40 @@ async fn file_get_to_a_pipe_still_runs() {
     );
     t.stop().await;
 }
+
+/// LLM-976: `issue attach --upload` stores an image on the server under its
+/// file name, and `file get` reads it back by the address a description
+/// holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn attach_upload_stores_an_image() {
+    let t = T::new().await;
+    t.json("s1", &["team", "create", "ABC", "Acme"]);
+    t.json("s1", &["issue", "create", "-t", "One"]);
+    let bytes = b"\x89PNG\r\n\x1a\nnot a whole image";
+    let path = t.dir.path().join("Login page.png");
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_str().unwrap();
+    let a = t.json("s1", &["issue", "attach", "ABC-1", path, "--upload"]);
+    assert_eq!(a["title"], "Login page.png", "{a}");
+    assert_eq!(a["kind"], "file", "{a}");
+    let url = a["url"].as_str().unwrap();
+    let out = t.bare_cmd("s1", &["file", "get", url]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, bytes);
+
+    let text = t.dir.path().join("notes.png");
+    std::fs::write(&text, "text").unwrap();
+    let text = text.to_str().unwrap();
+    assert_eq!(
+        t.code("s1", &["issue", "attach", "ABC-1", text, "--upload"]),
+        6
+    );
+    assert_eq!(
+        t.code(
+            "s1",
+            &["issue", "attach", "ABC-1", "/no/such.png", "--upload"]
+        ),
+        2
+    );
+    t.stop().await;
+}

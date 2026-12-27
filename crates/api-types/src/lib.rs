@@ -1013,9 +1013,21 @@ pub struct Attachment {
     pub subtitle: Option<String>,
     /// `manual`, `github` or `linear`.
     pub source: String,
-    /// Extra data, such as PR state.
+    /// Extra data, such as PR state, or `mime` and `size` of a stored image.
     pub metadata: serde_json::Value,
     pub created_at: Timestamp,
+}
+
+impl Attachment {
+    /// Whether the server holds the bytes of this attachment as an image.
+    /// Its URL is then a `/v1/files/<hash>` path.
+    pub fn is_image(&self) -> bool {
+        self.kind == AttachmentKind::File
+            && self.url.starts_with(llmtodo_core::images::FILES_PATH)
+            && self.metadata["mime"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("image/"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1198,6 +1210,9 @@ pub struct CreateIssue {
     /// Estimated token cost in USD.
     #[serde(default)]
     pub estimate_cost_usd: Option<f64>,
+    /// Images to store and attach to the new issue, up to 40 MB together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<UploadImage>,
 }
 
 /// Every field is optional. Only the fields that are set change.
@@ -1450,6 +1465,19 @@ pub struct CreateAttachment {
     pub url: String,
     pub title: Option<String>,
     pub kind: Option<AttachmentKind>,
+}
+
+/// An image to store on the server and attach to an issue: PNG, JPEG, GIF
+/// or WebP, up to 20 MB.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UploadImage {
+    /// The file name, such as `login.png`. Without one, the server names
+    /// the image `image-1.png` and so on. A name the issue already uses
+    /// gets a number.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The bytes of the image, in base64.
+    pub data: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

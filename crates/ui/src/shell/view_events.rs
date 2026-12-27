@@ -86,6 +86,12 @@ pub enum ViewEvent {
         verb: String,
         other: String,
     },
+    /// Images pasted into the open editor (LLM-976).
+    PasteImages(crate::model::images::Pasted),
+    RemoveImage {
+        issue: IssueId,
+        id: llmtodo_api_types::AttachmentId,
+    },
     // Owner questions.
     AnswerQuestion {
         issue: IssueId,

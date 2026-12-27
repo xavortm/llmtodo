@@ -454,12 +454,12 @@ async fn a_file_stored_through_one_server_is_served_by_the_other() {
     let bytes = b"\x89PNG not really".to_vec();
     let hash = "ab".repeat(32);
     let mut c = a.running.state.pool().acquire().await.unwrap();
-    llmtodo_server::store::import::insert_file(
+    llmtodo_server::store::files::insert(
         &mut c,
         &hash,
         Some("image/png".into()),
         bytes.len() as i64,
-        "https://uploads.linear.app/x.png",
+        Some("https://uploads.linear.app/x.png"),
         Some(bytes.clone()),
     )
     .await

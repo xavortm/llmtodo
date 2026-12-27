@@ -33,12 +33,12 @@ pub async fn file(
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ApiError::bad_request("file hash must be 64 hex characters"));
     }
-    let mime: Option<String> = store::import::file_mime(&mut st.pool().acquire().await?, &hash)
+    let mime: Option<String> = store::files::mime(&mut st.pool().acquire().await?, &hash)
         .await?
         .flatten();
     // A shared database, a backup or a move from Postgres holds the bytes
     // in the row (LLM-458).
-    let body = match store::import::file_content(&mut st.pool().acquire().await?, &hash).await? {
+    let body = match store::files::content(&mut st.pool().acquire().await?, &hash).await? {
         Some(bytes) => axum::body::Body::from(bytes),
         None => {
             // Streamed in chunks, so a big file neither sits in memory nor

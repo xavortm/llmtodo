@@ -1339,6 +1339,7 @@ fn backend_creates_an_issue_and_names_it() {
         relations: Default::default(),
         estimate_minutes: None,
         estimate_cost_usd: None,
+        images: Vec::new(),
     };
     backend.request(Request::Create(Box::new(create(
         "From the app",
@@ -1670,6 +1671,7 @@ fn closing_a_blocker_updates_the_depth_of_its_dependents_live() {
                 relations,
                 estimate_minutes: None,
                 estimate_cost_usd: None,
+                images: Vec::new(),
             }))
             .unwrap()
             .issue
@@ -1733,6 +1735,7 @@ fn closing_the_last_step_refreshes_the_closed_steps_before_it_live() {
                 relations,
                 estimate_minutes: None,
                 estimate_cost_usd: None,
+                images: Vec::new(),
             }))
             .unwrap()
             .issue
@@ -1811,6 +1814,7 @@ fn an_order_change_refreshes_the_parents_sub_issues_live() {
                 relations: Default::default(),
                 estimate_minutes: None,
                 estimate_cost_usd: None,
+                images: Vec::new(),
             }))
             .unwrap()
             .issue
@@ -1874,6 +1878,7 @@ fn an_order_write_from_the_app_reaches_the_server_and_comes_back() {
                 relations: Default::default(),
                 estimate_minutes: None,
                 estimate_cost_usd: None,
+                images: Vec::new(),
             }))
             .unwrap()
             .issue
@@ -2715,4 +2720,45 @@ fn an_agent_stream_on_the_open_task_refreshes_it_once_per_gap() {
     assert_eq!(fetched, details.len(), "{before:?} {after:?}");
     assert_eq!((after.git - before.git) as usize, details.len());
     assert_eq!((after.history - before.history) as usize, details.len());
+}
+
+/// LLM-976: an image from the app reaches the server, and the issue comes
+/// back with it. Removing it brings the issue back without it.
+#[test]
+fn an_image_from_the_app_is_attached_and_removed() {
+    use crate::model::images::{load, place};
+    let live = Live::new();
+    let (backend, mut events) = live.backend();
+    let id = live.wait(&mut events, "snapshot", |e| match e {
+        Event::Snapshot(s) => Some(s.raw.issues[0].id),
+        _ => None,
+    });
+    // Only the open task gets its detail.
+    backend.request(Request::Open { id: Some(id) });
+    let bytes = b"\x89PNG\r\n\x1a\nfrom the app".to_vec();
+    let (_, mut images) = place(vec![load(None, bytes.clone()).unwrap()], "", &[]);
+    let image = images.remove(0);
+    let url = image.url.clone();
+    let mut attached = |write: Write, kind: WriteKind, count: usize| {
+        backend.write("LLM-1", write, kind);
+        live.wait(&mut events, "the attachments", |e| match e {
+            Event::IssueDetail(parts) if parts.attachments.len() == count => {
+                Some(parts.attachments.clone())
+            }
+            Event::WriteFailed { message, .. } => panic!("{message}"),
+            _ => None,
+        })
+    };
+    let after = attached(Write::AttachImage(image), WriteKind::AttachImage, 1);
+    assert_eq!(after[0].title.as_deref(), Some("image-1.png"));
+    assert!(after[0].is_image());
+    // The app linked the address before the server answered.
+    assert_eq!(after[0].url, url);
+    let hash = url.rsplit('/').next().unwrap();
+    let stored = live.rt.block_on(live.client(None).file(hash)).unwrap();
+    assert_eq!(stored, bytes);
+
+    let id = after[0].id.to_string();
+    attached(Write::RemoveImage { id }, WriteKind::RemoveImage, 0);
+    drop(backend);
 }

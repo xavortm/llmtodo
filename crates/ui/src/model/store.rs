@@ -76,6 +76,8 @@ pub struct IssueStore {
     /// The preview build per issue, for Try it (LLM-591). Only a
     /// single-issue fetch carries it.
     preview_builds: HashMap<IssueId, llmtodo_api_types::PreviewBuild>,
+    /// The images attached to each issue a fetch brought (LLM-976).
+    images: HashMap<IssueId, Arc<[llmtodo_api_types::Attachment]>>,
     pub catalog: Catalog,
     pub connection: Connection,
     /// Offline mode on a shared database: offline, syncing, and the changes
@@ -201,6 +203,7 @@ impl IssueStore {
             stale_detail: Default::default(),
             sessions: HashMap::new(),
             preview_builds: HashMap::new(),
+            images: HashMap::new(),
             catalog: Catalog::default(),
             connection: Connection::Connecting,
             sync: Default::default(),
@@ -497,6 +500,35 @@ impl IssueStore {
         self.preview_builds.get(&id)
     }
 
+    /// Puts in the images among the attachments of one fetch, oldest first.
+    pub fn set_attachments(&mut self, id: IssueId, all: Vec<llmtodo_api_types::Attachment>) {
+        self.note(Some(id));
+        let images: Arc<[_]> = all.into_iter().filter(|a| a.is_image()).collect();
+        if images.is_empty() {
+            self.images.remove(&id);
+        } else {
+            self.images.insert(id, images);
+        }
+    }
+
+    /// The images attached to an issue, once a fetch brought them.
+    pub fn images(&self, id: IssueId) -> Arc<[llmtodo_api_types::Attachment]> {
+        self.images.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// Takes one image off an issue, before the server answers.
+    pub fn remove_image(
+        &mut self,
+        id: IssueId,
+        image: llmtodo_api_types::AttachmentId,
+    ) -> Option<llmtodo_api_types::Attachment> {
+        let mut left = self.images.get(&id)?.to_vec();
+        let ix = left.iter().position(|a| a.id == image)?;
+        let removed = left.remove(ix);
+        self.set_attachments(id, left);
+        Some(removed)
+    }
+
     /// The agent sessions of an issue, once a fetch brought them.
     pub fn sessions(&self, id: IssueId) -> Option<&[WorkSession]> {
         self.sessions.get(&id).map(Vec::as_slice)
@@ -594,6 +626,7 @@ impl IssueStore {
         self.relations.retain(|id, _| index.contains_key(id));
         self.reviews.retain(|id, _| index.contains_key(id));
         self.preview_builds.retain(|id, _| index.contains_key(id));
+        self.images.retain(|id, _| index.contains_key(id));
         self.sessions.retain(|id, _| index.contains_key(id));
         self.stale_detail.retain(|id| index.contains_key(id));
         // The same keys keep the old revision, so prepared text stays.

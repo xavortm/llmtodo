@@ -9,6 +9,7 @@ pub mod data;
 pub mod demo;
 pub mod drafts;
 pub mod external_editor;
+pub mod images;
 pub mod install_update;
 pub mod order;
 pub mod pipeline;

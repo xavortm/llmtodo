@@ -476,6 +476,11 @@ impl<'a> Write<'a> {
         self.state.is_offline()
     }
 
+    /// The server's data folder.
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.state.data_dir
+    }
+
     /// Marks this write as bookkeeping only, so a sync push need not carry it.
     pub fn skip_sync_count(&mut self) {
         self.count_for_sync = false;

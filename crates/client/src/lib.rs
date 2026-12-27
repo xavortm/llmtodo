@@ -101,6 +101,15 @@ impl ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// An image in the form the API takes. `name` is its file name, if it has
+/// one.
+pub fn upload_image(name: Option<String>, bytes: &[u8]) -> UploadImage {
+    UploadImage {
+        name,
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    }
+}
+
 /// True for requests that may write. The route table owns this fact:
 /// query and frontier are reads sent as POST.
 pub fn is_write(method: &reqwest::Method, path: &str) -> bool {
@@ -773,6 +782,10 @@ impl Client {
     pub async fn attach(&self, r: &str, c: &CreateAttachment) -> Result<Attachment> {
         self.call::<ep::Attach, _>(r, c).await
     }
+    /// Stores an image on the server and attaches it to an issue.
+    pub async fn attach_image(&self, r: &str, image: &UploadImage) -> Result<Attachment> {
+        self.call::<ep::AttachImage, _>(r, image).await
+    }
     pub async fn detach(&self, id: &str) -> Result<serde_json::Value> {
         self.call::<ep::Detach, _>(id, &()).await
     }
@@ -859,7 +872,7 @@ impl Client {
         self.call::<ep::ImportLinear, _>((), r).await
     }
 
-    /// Downloads a stored file, such as an image copied from Linear. The
+    /// Downloads a stored file, such as an image attached to an issue. The
     /// answer is bytes, not JSON, so it skips [`Client::call`].
     pub async fn file(&self, hash: &str) -> Result<Vec<u8>> {
         let path = fill_path(ep::File::PATH, &[hash]);

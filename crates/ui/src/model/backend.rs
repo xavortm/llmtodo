@@ -147,6 +147,8 @@ pub enum WriteKind {
     Order,
     /// Approve or Request changes on a ticket in User review.
     Review,
+    AttachImage,
+    RemoveImage,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +166,12 @@ pub enum Write {
     Review(llmtodo_api_types::SubmitReview),
     /// The whole order of the parent's sub-issues. The key is the parent.
     SetOrder(llmtodo_api_types::SetOrder),
+    /// Stores an image and attaches it (LLM-976).
+    AttachImage(crate::model::images::NamedImage),
+    /// Removes an attached image, by its attachment ID.
+    RemoveImage {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +393,8 @@ pub struct DetailParts {
     /// The recorded preview build, for Try it (LLM-591). A build on this
     /// machine has its staleness read from the local repo.
     pub preview_build: Option<llmtodo_api_types::PreviewBuild>,
+    /// The links, files and images attached to the issue.
+    pub attachments: Vec<llmtodo_api_types::Attachment>,
 }
 
 /// Where the data folder is, and which binary starts a server.
@@ -842,7 +852,8 @@ async fn run(target: Target, mut requests: tmpsc::UnboundedReceiver<Request>, ev
 /// reload is the caller's to handle.
 fn refuse(request: Request, state: &mut State, events: &Events) {
     match request {
-        Request::Write { key, kind, .. } => {
+        Request::Write { key, kind, write } => {
+            let summary = image_refusal(&key, image_of(&write).as_deref(), state.nothing_saved());
             send(
                 events,
                 Event::WriteFailed {
@@ -850,7 +861,7 @@ fn refuse(request: Request, state: &mut State, events: &Events) {
                     kind,
                     message: state.nothing_saved().into(),
                     stale: false,
-                    summary: None,
+                    summary,
                 },
             );
             state.pending.owe(key);
@@ -2494,6 +2505,23 @@ async fn full_detail(client: &Client, detail: IssueDetail) -> DetailParts {
     detail_parts(detail)
 }
 
+/// The name of the image a write attaches.
+fn image_of(write: &Write) -> Option<String> {
+    match write {
+        Write::AttachImage(image) => Some(image.name.clone()),
+        _ => None,
+    }
+}
+
+/// What the owner reads when an image did not reach the server. Its link is
+/// already in the text, so the line says what to do with it.
+fn image_refusal(key: &str, image: Option<&str>, why: &str) -> Option<String> {
+    let image = image?;
+    Some(format!(
+        "Could not attach {image} to {key}: {why}. Delete its link and paste the image again"
+    ))
+}
+
 /// How a copy goes to the app.
 #[derive(Clone, Copy)]
 enum Deliver {
@@ -2525,6 +2553,7 @@ fn detail_parts(detail: IssueDetail) -> DetailParts {
         git: detail.git,
         sessions: detail.sessions,
         preview_build: detail.preview_build,
+        attachments: detail.attachments,
     }
 }
 
@@ -2849,6 +2878,7 @@ async fn apply_write(
         Write::Update(update) => update.status.clone(),
         _ => None,
     };
+    let image = image_of(&write);
     let mut detail = None;
     let mut keep = |d: IssueDetail| {
         let issue = d.issue.clone();
@@ -2865,6 +2895,17 @@ async fn apply_write(
         }
         // The live order event refreshes the sub-issues.
         Write::SetOrder(order) => match client.set_order(key, &order).await {
+            Ok(_) => client.issue(key).await.map(&mut keep),
+            Err(err) => Err(err),
+        },
+        Write::AttachImage(image) => {
+            let upload = llmtodo_client::upload_image(Some(image.name), &image.bytes);
+            match client.attach_image(key, &upload).await {
+                Ok(_) => client.issue(key).await.map(&mut keep),
+                Err(err) => Err(err),
+            }
+        }
+        Write::RemoveImage { id } => match client.detach(&id).await {
             Ok(_) => client.issue(key).await.map(&mut keep),
             Err(err) => Err(err),
         },
@@ -2932,7 +2973,8 @@ async fn apply_write(
                     kind,
                     message: err.to_string(),
                     stale: err.code() == ErrorCode::StaleVersion,
-                    summary: refusal_summary(key, status.as_deref(), &err),
+                    summary: image_refusal(key, image.as_deref(), &err.to_string())
+                        .or_else(|| refusal_summary(key, status.as_deref(), &err)),
                 },
             );
             if unreachable {
